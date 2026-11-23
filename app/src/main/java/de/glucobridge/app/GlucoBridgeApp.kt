@@ -1,6 +1,8 @@
 package de.glucobridge.app
 
 import android.app.Application
+import android.content.pm.ApplicationInfo
+import de.glucobridge.core.api.SourceLog
 import de.glucobridge.app.di.AppContainer
 
 class GlucoBridgeApp : Application() {
@@ -9,6 +11,8 @@ class GlucoBridgeApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        // Diagnose-Logs der Datenquellen nur in Debug-Builds.
+        SourceLog.enabled = (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
         container = AppContainer(this)
     }
 }

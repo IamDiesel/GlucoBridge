@@ -3,8 +3,13 @@
 
     <uses-feature android:name="android.hardware.type.watch" />
 
+    <!-- Eigener Uhr-Alarm: vibrieren + Benachrichtigung -->
+    <uses-permission android:name="android.permission.VIBRATE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
+
     <application
-        android:allowBackup="true"
+        android:allowBackup="false"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:label="@string/app_name"
@@ -24,6 +29,17 @@
             </intent-filter>
         </activity>
 
+        <!-- Alarm-Bildschirm: zeigt, warum die Uhr vibriert hat -->
+        <activity
+            android:name=".AlarmActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:launchMode="singleTop"
+            android:showWhenLocked="true"
+            android:taskAffinity=""
+            android:theme="@style/AppTheme"
+            android:turnScreenOn="true" />
+
         <!-- Data-Layer-Listener: aktualisiert Cache + Tile + Complication -->
         <service
             android:name=".GlucoseWearListenerService"
@@ -31,6 +47,11 @@
             <intent-filter>
                 <action android:name="com.google.android.gms.wearable.DATA_CHANGED" />
                 <data android:scheme="wear" android:host="*" android:pathPrefix="/glucose" />
+            </intent-filter>
+            <!-- Alarm-Nachricht vom Handy -->
+            <intent-filter>
+                <action android:name="com.google.android.gms.wearable.MESSAGE_RECEIVED" />
+                <data android:scheme="wear" android:host="*" android:pathPrefix="/glucose-alarm" />
             </intent-filter>
         </service>
 

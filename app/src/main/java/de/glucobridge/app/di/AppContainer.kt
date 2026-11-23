@@ -15,6 +15,7 @@ import de.glucobridge.data.repository.GlucoseRepositoryImpl
 import de.glucobridge.data.repository.SourceSelector
 import de.glucobridge.data.rest.LibreLinkUpRestSource
 import de.glucobridge.app.wear.WearSyncer
+import de.glucobridge.app.alarm.GlucoseAlerter
 import de.glucobridge.domain.GlucoseRepository
 
 /** Manuelles Constructor-DI (schlank). Einziger Ort, an dem konkrete Klassen verdrahtet werden. */
@@ -30,10 +31,11 @@ class AppContainer(context: Context) {
         "glucobridge.db"
     ).build()
     private val historyStore = RoomHistoryStore(db.glucoseDao())
-    private val settingsStore = SharedPrefsSettingsStore(context.applicationContext)
+    val settingsStore = SharedPrefsSettingsStore(context.applicationContext)
 
     val glucoseRepository: GlucoseRepository = GlucoseRepositoryImpl(selector, sessionStore, historyStore, settingsStore)
     val wearSyncer = WearSyncer(context.applicationContext, glucoseRepository)
+    val glucoseAlerter = GlucoseAlerter(context.applicationContext, glucoseRepository)
 
     // --- Export (Teil 2) ---
     val exportSettingsStore = ExportSettingsStore(context.applicationContext)
@@ -44,4 +46,7 @@ class AppContainer(context: Context) {
     private val exportSync = ExportSync(glucoseRepository, exportSettingsStore, healthConnectExporter, nightscoutUploader)
 
     val aleAvailable: Boolean get() = selector.aleAvailable
+
+    /** Gibt es eine gespeicherte Sitzung? (fuer den Autostart nach Neustart/Update) */
+    suspend fun hasSession(): Boolean = runCatching { sessionStore.load() != null }.getOrDefault(false)
 }

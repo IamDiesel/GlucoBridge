@@ -10,10 +10,13 @@ import de.glucobridge.core.model.Zone
 class GlucoseStore(context: Context) {
     private val p = context.applicationContext.getSharedPreferences("glucose_wear", Context.MODE_PRIVATE)
 
-    fun save(value: Int, trend: String, ts: Long, low: Int, high: Int, unit: String, mode: String = "PUSH") {
+    fun save(
+        value: Int, trend: String, ts: Long, low: Int, high: Int, unit: String,
+        mode: String = "PUSH", staleMs: Long = DEFAULT_STALE_MS
+    ) {
         p.edit().putInt("value", value).putString("trend", trend).putLong("ts", ts)
             .putInt("low", low).putInt("high", high).putString("unit", unit)
-            .putString("mode", mode).apply()
+            .putString("mode", mode).putLong("staleMs", staleMs).apply()
     }
 
     val value: Int get() = p.getInt("value", -1)
@@ -24,12 +27,21 @@ class GlucoseStore(context: Context) {
     val unit: String get() = p.getString("unit", "MG_DL") ?: "MG_DL"
     val mode: String get() = p.getString("mode", "PUSH") ?: "PUSH"
 
+    /** Ab diesem Alter gilt der Wert als veraltet (kommt vom Handy, passend zu dessen Intervallen). */
+    val staleMs: Long get() = p.getLong("staleMs", DEFAULT_STALE_MS).coerceAtLeast(60_000L)
+
     fun has(): Boolean = value >= 0
+    fun isStale(now: Long = System.currentTimeMillis()): Boolean = has() && ts > 0L && now - ts > staleMs
     fun zone(): Zone = TargetRange(low, high).zoneFor(value)
     fun display(): String =
         if (unit == GlucoseUnit.MMOL_L.name) String.format("%.1f", value / 18.0182) else value.toString()
     fun unitLabel(): String = if (unit == GlucoseUnit.MMOL_L.name) "mmol/L" else "mg/dL"
+
+    companion object { const val DEFAULT_STALE_MS = 15L * 60_000L }
 }
+
+/** Grau fuer veraltete Werte (statt Zonenfarbe). */
+internal const val STALE_COLOR_INT = 0xFF9E9E9E.toInt()
 
 internal fun arrowOf(trend: String): String =
     when (runCatching { Trend.valueOf(trend) }.getOrDefault(Trend.UNKNOWN)) {

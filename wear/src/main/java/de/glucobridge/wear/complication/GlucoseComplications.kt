@@ -14,7 +14,10 @@ import androidx.wear.watchface.complications.data.TimeDifferenceComplicationText
 import androidx.wear.watchface.complications.data.TimeDifferenceStyle
 import androidx.wear.watchface.complications.datasource.ComplicationDataSourceUpdateRequester
 import androidx.wear.watchface.complications.datasource.ComplicationRequest
-import androidx.wear.watchface.complications.datasource.SuspendingComplicationDataSourceService
+import androidx.wear.watchface.complications.datasource.ComplicationDataTimeline
+import androidx.wear.watchface.complications.datasource.SuspendingTimelineComplicationDataSourceService
+import androidx.wear.watchface.complications.datasource.TimeInterval
+import androidx.wear.watchface.complications.datasource.TimelineEntry
 import de.glucobridge.wear.GlucoseStore
 import de.glucobridge.wear.RefreshActivity
 import de.glucobridge.wear.WearRequester
@@ -24,11 +27,18 @@ import java.util.concurrent.TimeUnit
 
 private fun plain(text: String): ComplicationText = PlainComplicationText.Builder(text).build()
 
-private fun valueGlyph(store: GlucoseStore): String =
-    if (store.has()) "${store.display()}${arrowOf(store.trend)}" else "--"
+/** Veraltet: Wert in Klammern und ohne Trendpfeil - ein alter Wert darf nicht aktuell aussehen. */
+private fun valueGlyph(store: GlucoseStore, stale: Boolean): String = when {
+    !store.has() -> "--"
+    stale -> "(${store.display()})"
+    else -> "${store.display()}${arrowOf(store.trend)}"
+}
 
-private fun arrowGlyph(store: GlucoseStore): String =
-    if (store.has()) arrowOf(store.trend).ifBlank { "→" } else "--"
+private fun arrowGlyph(store: GlucoseStore, stale: Boolean): String = when {
+    !store.has() -> "--"
+    stale -> "alt"
+    else -> arrowOf(store.trend).ifBlank { "→" }
+}
 
 /** Selbst-tickendes Alter ("3m", "1h") – das System haelt es ohne Push aktuell. */
 private fun ageText(store: GlucoseStore): ComplicationText =
@@ -39,20 +49,31 @@ private fun ageText(store: GlucoseStore): ComplicationText =
     ).setMinimumTimeUnit(TimeUnit.MINUTES).build()
 
 /** Basis: SHORT_TEXT (text + optionaler title), Tap oeffnet die App. */
-abstract class BaseGlucoseComplication : SuspendingComplicationDataSourceService() {
-    protected abstract fun text(store: GlucoseStore): ComplicationText
-    protected open fun title(store: GlucoseStore): ComplicationText? = null
+abstract class BaseGlucoseComplication : SuspendingTimelineComplicationDataSourceService() {
+    protected abstract fun text(store: GlucoseStore, stale: Boolean): ComplicationText
+    protected open fun title(store: GlucoseStore, stale: Boolean): ComplicationText? = null
     protected open fun previewText(): ComplicationText = plain("112↗")
     protected open fun previewTitle(): ComplicationText? = null
 
     override fun getPreviewData(type: ComplicationType): ComplicationData? =
         if (type == ComplicationType.SHORT_TEXT) build(previewText(), previewTitle()) else null
 
-    override suspend fun onComplicationRequest(request: ComplicationRequest): ComplicationData {
+    override suspend fun onComplicationRequest(request: ComplicationRequest): ComplicationDataTimeline {
         // On-Demand: beim Rendern der Complication einen frischen Wert anfordern (no-op im Push-Modus).
         WearRequester.requestIfOnDemand(this)
         val store = GlucoseStore(this)
-        return build(text(store), title(store))
+        // Standard = "veraltet". Die frische Darstellung gilt nur bis zur Veraltet-Schwelle; danach
+        // schaltet das Zifferblatt von selbst um - ohne dass die Uhr dafuer geweckt werden muss.
+        val staleData = build(text(store, true), title(store, true))
+        if (!store.has() || store.ts <= 0L) return ComplicationDataTimeline(staleData, emptyList())
+        val now = Instant.now()
+        val staleAt = Instant.ofEpochMilli(store.ts + store.staleMs)
+        if (!staleAt.isAfter(now)) return ComplicationDataTimeline(staleData, emptyList())
+        val fresh = build(text(store, false), title(store, false))
+        return ComplicationDataTimeline(
+            staleData,
+            listOf(TimelineEntry(TimeInterval(now.minusSeconds(60), staleAt), fresh))
+        )
     }
 
     private fun build(text: ComplicationText, title: ComplicationText?): ShortTextComplicationData {
@@ -71,30 +92,32 @@ abstract class BaseGlucoseComplication : SuspendingComplicationDataSourceService
 
 /** Nur Wert (+Pfeil). */
 class ValueComplicationService : BaseGlucoseComplication() {
-    override fun text(store: GlucoseStore) = plain(valueGlyph(store))
+    override fun text(store: GlucoseStore, stale: Boolean) = plain(valueGlyph(store, stale))
     override fun previewText() = plain("112↗")
 }
 
 /** Nur Alter (+Pfeil im Titel). */
 class AgeComplicationService : BaseGlucoseComplication() {
-    override fun text(store: GlucoseStore) = ageText(store)
-    override fun title(store: GlucoseStore): ComplicationText? = if (store.has()) plain(arrowGlyph(store)) else null
+    override fun text(store: GlucoseStore, stale: Boolean) = ageText(store)
+    override fun title(store: GlucoseStore, stale: Boolean): ComplicationText? =
+        if (store.has()) plain(arrowGlyph(store, stale)) else null
     override fun previewText() = plain("3m")
     override fun previewTitle() = plain("↗")
 }
 
 /** Wert (+Pfeil) im Text, Alter im Titel. */
 class ValueAgeComplicationService : BaseGlucoseComplication() {
-    override fun text(store: GlucoseStore) = plain(valueGlyph(store))
-    override fun title(store: GlucoseStore): ComplicationText? = if (store.has()) ageText(store) else null
+    override fun text(store: GlucoseStore, stale: Boolean) = plain(valueGlyph(store, stale))
+    override fun title(store: GlucoseStore, stale: Boolean): ComplicationText? = if (store.has()) ageText(store) else null
     override fun previewText() = plain("112↗")
     override fun previewTitle() = plain("3m")
 }
 
 /** Alter im Text, Wert (+Pfeil) im Titel. */
 class AgeValueComplicationService : BaseGlucoseComplication() {
-    override fun text(store: GlucoseStore) = ageText(store)
-    override fun title(store: GlucoseStore): ComplicationText? = if (store.has()) plain(valueGlyph(store)) else null
+    override fun text(store: GlucoseStore, stale: Boolean) = ageText(store)
+    override fun title(store: GlucoseStore, stale: Boolean): ComplicationText? =
+        if (store.has()) plain(valueGlyph(store, stale)) else null
     override fun previewText() = plain("3m")
     override fun previewTitle() = plain("112↗")
 }

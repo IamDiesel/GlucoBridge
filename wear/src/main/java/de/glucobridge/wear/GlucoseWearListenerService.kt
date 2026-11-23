@@ -4,12 +4,18 @@ import androidx.wear.tiles.TileService
 import com.google.android.gms.wearable.DataEvent
 import com.google.android.gms.wearable.DataEventBuffer
 import com.google.android.gms.wearable.DataMapItem
+import com.google.android.gms.wearable.MessageEvent
 import com.google.android.gms.wearable.WearableListenerService
 import de.glucobridge.wear.complication.requestComplicationUpdates
 import de.glucobridge.wear.tile.GlucoseTileService
 
 /** Empfaengt /glucose-Updates auch ohne offene App und frischt Tile + Complication auf. */
 class GlucoseWearListenerService : WearableListenerService() {
+    /** Alarm vom Handy: Uhr vibriert selbst (unabhaengig von der Handy-Benachrichtigung). */
+    override fun onMessageReceived(event: MessageEvent) {
+        if (event.path == WatchAlarm.PATH) WatchAlarm.handle(this, event.data)
+    }
+
     override fun onDataChanged(events: DataEventBuffer) {
         var changed = false
         for (e in events) {
@@ -18,7 +24,8 @@ class GlucoseWearListenerService : WearableListenerService() {
                 GlucoseStore(this).save(
                     m.getInt("value"), m.getString("trend") ?: "UNKNOWN", m.getLong("ts"),
                     m.getInt("targetLow", 70), m.getInt("targetHigh", 180), m.getString("unit") ?: "MG_DL",
-                    m.getString("mode") ?: "PUSH"
+                    m.getString("mode") ?: "PUSH",
+                    m.getLong("staleMs", GlucoseStore.DEFAULT_STALE_MS)
                 )
                 // Verlauf in den 6h-Cache der Uhr einmischen (fuer Sparkline nach Kaltstart).
                 val hts = m.getLongArray("histTs") ?: LongArray(0)

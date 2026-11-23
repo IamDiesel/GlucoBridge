@@ -2,10 +2,13 @@ package de.glucobridge.app.ui.theme
 
 import androidx.compose.ui.graphics.Color
 
-val Purple80 = Color(0xFFD0BCFF)
-val PurpleGrey80 = Color(0xFFCCC2DC)
-val Pink80 = Color(0xFFEFB8C8)
+// Eigenes Farbschema (ruhiges Petrol). Greift, wenn die System-Farben (Android 12+) nicht
+// verfuegbar oder abgeschaltet sind. Bewusst kein Rot/Gelb/Gruen: diese Farben sind den
+// Glukose-Zonen vorbehalten.
+val Petrol40 = Color(0xFF00696B)
+val PetrolGrey40 = Color(0xFF4A6364)
+val Slate40 = Color(0xFF4B607C)
 
-val Purple40 = Color(0xFF6650a4)
-val PurpleGrey40 = Color(0xFF625b71)
-val Pink40 = Color(0xFF7D5260)
+val Petrol80 = Color(0xFF80D4D6)
+val PetrolGrey80 = Color(0xFFB0CCCD)
+val Slate80 = Color(0xFFB3C8E8)

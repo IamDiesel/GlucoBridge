@@ -4,6 +4,8 @@ import de.glucobridge.core.api.Session
 import de.glucobridge.core.model.GlucoseReading
 import de.glucobridge.core.model.GlucoseUnit
 import de.glucobridge.core.model.TargetRange
+import de.glucobridge.core.model.Trend
+import de.glucobridge.core.model.Zone
 import kotlinx.coroutines.flow.StateFlow
 
 /** Bevorzugte Datenquelle (FR-P7): ALE als Default, REST als Rueckfallebene. */
@@ -13,6 +15,14 @@ enum class DataSourceMode { ALE, REST, AUTO }
  *  ON_DEMAND = die Uhr fragt nur beim Hinschauen an (Uhr-Akku sparen). */
 enum class WearMode { PUSH, ON_DEMAND }
 
+/** Verlauf an die Uhr: FULL = bei jedem Push komplett; RECENT = nur die letzten Minuten,
+ *  komplett nur beim ersten Push und danach in groesseren Abstaenden (kleinere Payload). */
+enum class WearHistoryMode { FULL, RECENT }
+
+/** Zustellung an die Uhr: ALWAYS = jeder Push sofort; OUT_OF_RANGE = sofort nur ausserhalb des
+ *  Zielbereichs / bei schnellem Trend, sonst darf das System buendeln (kann spuerbar verzoegern). */
+enum class WearUrgency { ALWAYS, OUT_OF_RANGE }
+
 /** Nutzer-Einstellungen (FR-P1/P4/G4/G6). */
 data class Settings(
     val pollIntervalMin: Int = 3,
@@ -21,8 +31,169 @@ data class Settings(
     val dataSource: DataSourceMode = DataSourceMode.ALE,
     val staleThresholdMin: Int = 10,
     val backgroundEnabled: Boolean = false,
-    val wearMode: WearMode = WearMode.PUSH
+    val wearMode: WearMode = WearMode.PUSH,
+    // Alle folgenden Optionen sind einzeln schaltbar, Default = bisheriges Verhalten.
+    // ===== PULL: Abruf vom Server aufs Handy =====
+    /** Intervall passt sich an: ruhig -> laenger, kritisch -> kuerzer (Basis = pollIntervalMin). */
+    val adaptivePolling: Boolean = false,
+    /** Verlauf nur gelegentlich vom Server holen statt bei jedem Abruf. */
+    val sparseHistoryFetch: Boolean = false,
+    /** Nachts (nightStartHour..nightEndHour) mit nightIntervalMin abrufen, solange unkritisch. */
+    val nightMode: Boolean = false,
+    val nightStartHour: Int = 23,
+    val nightEndHour: Int = 6,
+    val nightIntervalMin: Int = 15,
+    // ===== PUSH: Handy -> Uhr (unabhaengig vom Abruf; siehe [PushPolicy]) =====
+    /** Mindestabstand zwischen zwei Pushes; 0 = jeder neue Wert. */
+    val wearPushIntervalMin: Int = 0,
+    /** Push-Abstand passt sich an: ruhig -> laenger, kritisch -> sofort. */
+    val wearAdaptive: Boolean = false,
+    /** Nachts (wearNightStartHour..wearNightEndHour) nur alle wearNightIntervalMin pushen, solange unkritisch. */
+    val wearNightMode: Boolean = false,
+    val wearNightStartHour: Int = 23,
+    val wearNightEndHour: Int = 6,
+    val wearNightIntervalMin: Int = 15,
+    /** Nur bei relevanter Aenderung an die Uhr pushen. */
+    val wearSignificantOnly: Boolean = false,
+    val wearHistoryMode: WearHistoryMode = WearHistoryMode.FULL,
+    val wearUrgency: WearUrgency = WearUrgency.ALWAYS,
+    /** Nicht pushen, solange keine Uhr verbunden ist. */
+    val wearSkipWhenDisconnected: Boolean = false,
+    // ===== ALARM (Handy-Benachrichtigung, optional auch auf der Uhr) =====
+    val alarmLowEnabled: Boolean = false,
+    val alarmLowMgDl: Int = 70,
+    val alarmHighEnabled: Boolean = false,
+    val alarmHighMgDl: Int = 250,
+    /** Alarm wiederholen, solange der Wert ausserhalb bleibt; 0 = nicht wiederholen. */
+    val alarmRepeatMin: Int = 15,
+    /** Wo alarmiert wird - unabhaengig schaltbar (auch nur Uhr oder nur Handy). */
+    val alarmOnPhone: Boolean = true,
+    val alarmOnWatch: Boolean = true
 )
+
+/**
+ * PULL: bestimmt das tatsaechliche Abrufintervall (Server -> Handy) aus Basis-Intervall,
+ * adaptivem Modus und Nachtmodus. Hat nichts mit dem Push an die Uhr zu tun (siehe [PushPolicy]).
+ * Grundsatz: in kritischen Lagen wird nie langsamer abgerufen als das eingestellte Intervall.
+ */
+object PollPolicy {
+    const val NEAR_LIMIT_MG_DL = 15        // so nah an einer Zielgrenze gilt als kritisch
+    const val CALM_MARGIN_MG_DL = 20       // Mindestabstand zu beiden Grenzen fuer "ruhig"
+    const val CALM_MAX_DELTA_MG_DL = 10    // max. Schwankung im Ruhefenster
+    // Laenger als zwei gestreckte Intervalle (2 x 15 min): sonst laege bei 15-min-Takt nur noch
+    // EIN Wert im Fenster, "ruhig" wuerde verneint und das Intervall wuerde hin- und herspringen.
+    const val CALM_WINDOW_MS = 35L * 60_000L
+    const val CALM_FACTOR = 3              // ruhig: Basis x3 ...
+    const val CALM_CAP_MIN = 15            // ... aber hoechstens 15 min (ausser Basis ist groesser)
+    const val STALE_MARGIN_MIN = 3         // Puffer ueber dem laengsten Intervall fuer "veraltet"
+
+    /** Ausserhalb/nahe am Rand des Zielbereichs oder schneller Trend. */
+    fun isCritical(s: Settings, r: GlucoseReading): Boolean =
+        s.target.zoneFor(r.valueMgDl) != Zone.IN_RANGE ||
+            r.valueMgDl - s.target.lowMgDl < NEAR_LIMIT_MG_DL ||
+            s.target.highMgDl - r.valueMgDl < NEAR_LIMIT_MG_DL ||
+            r.trend == Trend.RISING_QUICK || r.trend == Trend.FALLING_QUICK
+
+    /** Stabiler Trend, deutlich im Zielbereich und im Ruhefenster (35 min) kaum Bewegung. */
+    fun isCalm(s: Settings, r: GlucoseReading, history: List<GlucoseReading>, nowMillis: Long): Boolean {
+        if (r.trend != Trend.STABLE) return false
+        if (r.valueMgDl - s.target.lowMgDl < CALM_MARGIN_MG_DL) return false
+        if (s.target.highMgDl - r.valueMgDl < CALM_MARGIN_MG_DL) return false
+        val recent = history.filter { it.timestampEpochMillis >= nowMillis - CALM_WINDOW_MS }
+        if (recent.size < 2) return false
+        return recent.all { kotlin.math.abs(it.valueMgDl - r.valueMgDl) <= CALM_MAX_DELTA_MG_DL }
+    }
+
+    /** Liegt die Stunde im Zeitfenster? (auch ueber Mitternacht, z. B. 23 -> 6) */
+    fun inWindow(startHour: Int, endHour: Int, hourOfDay: Int): Boolean = when {
+        startHour == endHour -> false
+        startHour < endHour -> hourOfDay >= startHour && hourOfDay < endHour
+        else -> hourOfDay >= startHour || hourOfDay < endHour
+    }
+
+    /** Laengstes Intervall, das mit diesen Einstellungen auftreten kann. */
+    fun maxIntervalMin(s: Settings): Int {
+        var m = s.pollIntervalMin
+        if (s.adaptivePolling) m = maxOf(m, minOf(s.pollIntervalMin * CALM_FACTOR, CALM_CAP_MIN))
+        if (s.nightMode) m = maxOf(m, s.nightIntervalMin)
+        return m
+    }
+
+    /**
+     * Ab wann ein Wert als veraltet gilt: die eingestellte Schwelle, mindestens aber das laengste
+     * moegliche Intervall plus Puffer - sonst wuerde jeder Wert zwischen zwei Abrufen "veralten".
+     */
+    fun staleThresholdMs(s: Settings): Long =
+        maxOf(s.staleThresholdMin, maxIntervalMin(s) + STALE_MARGIN_MIN) * 60_000L
+
+    fun effectiveIntervalMin(
+        s: Settings,
+        reading: GlucoseReading?,
+        history: List<GlucoseReading>,
+        nowMillis: Long,
+        hourOfDay: Int
+    ): Int {
+        val base = s.pollIntervalMin
+        // Ohne (aktuellen) Wert kein verlaessliches Bild -> beim eingestellten Intervall bleiben.
+        if (reading == null || reading.isStale(nowMillis, staleThresholdMs(s))) return base
+        if (isCritical(s, reading)) return if (s.adaptivePolling) maxOf(1, base / 2) else base
+        var result = base
+        if (s.adaptivePolling && isCalm(s, reading, history, nowMillis)) {
+            result = maxOf(base, minOf(base * CALM_FACTOR, CALM_CAP_MIN))
+        }
+        if (s.nightMode && inWindow(s.nightStartHour, s.nightEndHour, hourOfDay)) {
+            result = maxOf(result, s.nightIntervalMin)
+        }
+        return result
+    }
+}
+
+/**
+ * PUSH: bestimmt den Mindestabstand zwischen zwei Pushes vom Handy an die Uhr. Aendert nichts am
+ * Abruf vom Server - das Handy hat weiter den aktuellen Wert, nur die Uhr wird seltener versorgt.
+ * In kritischen Lagen (und bei Unterzucker ohnehin) wird jeder neue Wert sofort gepusht.
+ */
+object PushPolicy {
+    const val SIGNIFICANT_MAX_SILENCE_MIN = 10   // "nur relevante Aenderungen": spaetestens dann senden
+
+    /** Laengster Push-Abstand, der mit diesen Einstellungen auftreten kann. */
+    fun maxGapMin(s: Settings): Int {
+        var g = s.wearPushIntervalMin
+        if (s.wearAdaptive) {
+            val base = maxOf(s.wearPushIntervalMin, s.pollIntervalMin)
+            g = maxOf(g, minOf(base * PollPolicy.CALM_FACTOR, PollPolicy.CALM_CAP_MIN))
+        }
+        if (s.wearNightMode) g = maxOf(g, s.wearNightIntervalMin)
+        if (s.wearSignificantOnly) g = maxOf(g, SIGNIFICANT_MAX_SILENCE_MIN)
+        return g
+    }
+
+    /** Ab wann die Uhr einen Wert als veraltet kennzeichnet: laengster Abruf- plus Push-Abstand plus Puffer. */
+    fun watchStaleThresholdMs(s: Settings): Long = maxOf(
+        PollPolicy.staleThresholdMs(s),
+        (PollPolicy.maxIntervalMin(s) + maxGapMin(s) + PollPolicy.STALE_MARGIN_MIN) * 60_000L
+    )
+
+    fun minGapMin(
+        s: Settings,
+        reading: GlucoseReading,
+        history: List<GlucoseReading>,
+        nowMillis: Long,
+        hourOfDay: Int
+    ): Int {
+        if (PollPolicy.isCritical(s, reading)) return 0
+        var gap = s.wearPushIntervalMin
+        if (s.wearAdaptive && PollPolicy.isCalm(s, reading, history, nowMillis)) {
+            // Basis ist das Push-Intervall; steht es auf "jeder neue Wert", zaehlt der Abruftakt.
+            val base = maxOf(s.wearPushIntervalMin, s.pollIntervalMin)
+            gap = maxOf(gap, minOf(base * PollPolicy.CALM_FACTOR, PollPolicy.CALM_CAP_MIN))
+        }
+        if (s.wearNightMode && PollPolicy.inWindow(s.wearNightStartHour, s.wearNightEndHour, hourOfDay)) {
+            gap = maxOf(gap, s.wearNightIntervalMin)
+        }
+        return gap
+    }
+}
 
 /** Erlaubte Polling-Stufen: 1..15 in 1er-, 15..60 in 5er-Schritten (FR-P1). */
 object PollInterval {
@@ -55,7 +226,8 @@ sealed interface GlucoseState {
     data object LoggedOut : GlucoseState
     data object Loading : GlucoseState
     data class Content(val reading: GlucoseReading, val history: List<GlucoseReading> = emptyList()) : GlucoseState
-    data class Error(val message: String) : GlucoseState
+    /** duringLogin = der Login selbst schlug fehl (-> Login-Formular); sonst ein Abruffehler. */
+    data class Error(val message: String, val duringLogin: Boolean = false) : GlucoseState
 }
 
 /** Zentrale, quellenunabhaengige Fassade fuer die Praesentation. */
@@ -63,8 +235,40 @@ interface GlucoseRepository {
     val state: StateFlow<GlucoseState>
     val settings: StateFlow<Settings>
     val aleAvailable: Boolean
+    /** true, wenn die Sitzung serverseitig verworfen wurde (nicht bei manuellem Logout). */
+    val sessionLost: StateFlow<Boolean>
     suspend fun login(email: String, password: String)
     suspend fun logout()
     suspend fun refreshNow()
+    /**
+     * Automatischer Takt (Poll-Schleife + Hintergrund-Alarm): holt nur, wenn seit dem letzten
+     * Abruf ein Intervall vergangen ist. Rueckgabe: Millisekunden bis zum naechsten faelligen Abruf.
+     */
+    suspend fun pollIfDue(): Long
     fun updateSettings(transform: (Settings) -> Settings)
+}
+
+enum class AlarmKind { LOW, HIGH }
+
+/** ALARM: wann ein Unter-/Ueberzucker-Alarm ausgeloest wird (reine Logik, ohne Android). */
+object AlarmPolicy {
+    /** Welcher Alarm gilt fuer diesen Wert? Veraltete Werte loesen nie aus. */
+    fun kindFor(s: Settings, r: GlucoseReading, nowMillis: Long): AlarmKind? {
+        if (r.isStale(nowMillis, PollPolicy.staleThresholdMs(s))) return null
+        return when {
+            s.alarmLowEnabled && r.valueMgDl <= s.alarmLowMgDl -> AlarmKind.LOW
+            s.alarmHighEnabled && r.valueMgDl >= s.alarmHighMgDl -> AlarmKind.HIGH
+            else -> null
+        }
+    }
+
+    /** Hoerbar ausloesen? Neu aufgetreten (oder Art gewechselt) oder Wiederholzeit abgelaufen. */
+    fun shouldFire(
+        s: Settings, kind: AlarmKind, activeKind: AlarmKind?,
+        lastFiredAtMillis: Long, snoozed: Boolean, nowMillis: Long
+    ): Boolean {
+        if (kind != activeKind) return true
+        if (snoozed) return false
+        return s.alarmRepeatMin > 0 && nowMillis - lastFiredAtMillis >= s.alarmRepeatMin * 60_000L
+    }
 }

@@ -8,19 +8,25 @@ import de.glucobridge.domain.GlucoseRepository
 import de.glucobridge.domain.GlucoseState
 import de.glucobridge.domain.HistoryStore
 import de.glucobridge.domain.PollInterval
+import de.glucobridge.domain.PollPolicy
 import de.glucobridge.domain.SessionStore
 import de.glucobridge.domain.SettingsStore
 import de.glucobridge.domain.Settings
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Waehlt die Datenquelle gemaess Settings (FR-P7): Default ALE, Fallback REST.
@@ -57,7 +63,20 @@ class GlucoseRepositoryImpl(
 
     override val aleAvailable: Boolean get() = selector.aleAvailable
 
+    private val _sessionLost = MutableStateFlow(false)
+    override val sessionLost: StateFlow<Boolean> = _sessionLost.asStateFlow()
+
     private var pollJob: Job? = null
+
+    // Serialisiert alle Abrufe (Schleife, Alarm, Uhr-Anfrage, manuell) -> nie zwei parallel.
+    private val fetchMutex = Mutex()
+    @Volatile private var lastFetchAt = 0L
+    private var expiredStrikes = 0
+    private var lastStrikeAt = 0L
+    private var lastHistoryFetchAt = 0L
+    private var consecutiveFailures = 0
+    // Weckt die Poll-Schleife, wenn eine Abruf-Einstellung geaendert wurde.
+    private val pullSettingsChanged = Channel<Unit>(Channel.CONFLATED)
 
     init {
         scope.launch {
@@ -80,67 +99,156 @@ class GlucoseRepositoryImpl(
                 if (preferred !== selector.restSource) selector.restSource.login(email, password) else throw t
             }
             sessionStore.save(session)
+            expiredStrikes = 0
+            consecutiveFailures = 0
+            lastHistoryFetchAt = 0L
+            _sessionLost.value = false
             startPolling()
         } catch (t: Throwable) {
-            _state.value = GlucoseState.Error(t.message ?: "Login fehlgeschlagen")
+            _state.value = GlucoseState.Error(t.message ?: "Login fehlgeschlagen", duringLogin = true)
         }
     }
 
     override suspend fun logout() {
         pollJob?.cancel(); pollJob = null
-        sessionStore.clear()
-        runCatching { historyStore.clear() }   // Verlauf ist accountgebunden -> beim Wechsel leeren (FR-A4)
-        _state.value = GlucoseState.LoggedOut
+        // Unter dem Abruf-Lock: ein gerade laufender Abruf (Schleife, Alarm, Uhr-Anfrage) laeuft erst
+        // zu Ende und kann den Zustand danach nicht mehr mit Daten ueberschreiben.
+        fetchMutex.withLock {
+            sessionStore.clear()
+            runCatching { historyStore.clear() }   // Verlauf ist accountgebunden -> beim Wechsel leeren (FR-A4)
+            expiredStrikes = 0
+            consecutiveFailures = 0
+            _sessionLost.value = false
+            _state.value = GlucoseState.LoggedOut
+        }
     }
 
-    override suspend fun refreshNow() = fetchOnce()
+    override suspend fun refreshNow() { fetchOnce(onlyIfDue = false) }
+
+    override suspend fun pollIfDue(): Long = fetchOnce(onlyIfDue = true)
 
     override fun updateSettings(transform: (Settings) -> Settings) {
-        val next = transform(_settings.value).let { it.copy(pollIntervalMin = PollInterval.sanitize(it.pollIntervalMin)) }
+        val prev = _settings.value
+        val next = transform(prev).let { it.copy(pollIntervalMin = PollInterval.sanitize(it.pollIntervalMin)) }
         _settings.value = next
         scope.launch { runCatching { settingsStore.save(next) } }
-        // Kein sofortiger Poll-Neustart: das neue Intervall greift ab dem naechsten Zyklus
-        // (die Poll-Schleife liest pollIntervalMin bei jedem delay neu). Verhindert API-Hammering
-        // beim Sliden und dadurch ausgeloeste transiente Fehler-/LoggedOut-Zustaende.
+        // Geaenderte Abruf-Einstellung -> Schleife wecken, damit das neue Intervall sofort gilt
+        // (frueher lief erst die alte Wartezeit ab). Kein API-Hammering beim Sliden: die Schleife
+        // wartet, bis der Regler zur Ruhe kommt, und ruft nur ab, wenn nach dem NEUEN Intervall faellig.
+        val pullChanged = prev.pollIntervalMin != next.pollIntervalMin ||
+            prev.adaptivePolling != next.adaptivePolling ||
+            prev.nightMode != next.nightMode ||
+            prev.nightStartHour != next.nightStartHour ||
+            prev.nightEndHour != next.nightEndHour ||
+            prev.nightIntervalMin != next.nightIntervalMin
+        if (pullChanged) pullSettingsChanged.trySend(Unit)
     }
 
     private fun startPolling() {
         pollJob?.cancel()
         pollJob = scope.launch {
+            var first = true
             while (isActive) {
-                fetchOnce()
-                delay(_settings.value.pollIntervalMin * 60_000L)
+                // Erster Durchlauf immer (Login/Restore), danach nur wenn faellig: der Hintergrund-Alarm
+                // kann denselben Takt bereits bedient haben.
+                val waitMs = fetchOnce(onlyIfDue = !first)
+                first = false
+                // Bis zum naechsten faelligen Abruf warten - oder bis eine Abruf-Einstellung sich aendert.
+                withTimeoutOrNull(waitMs) {
+                    pullSettingsChanged.receive()
+                    do { delay(SETTINGS_SETTLE_MS) } while (pullSettingsChanged.tryReceive().isSuccess)
+                }
             }
         }
     }
 
-    private suspend fun fetchOnce() {
+    /** Tatsaechliches Intervall: Basis-Einstellung, ggf. adaptiv/Nachtmodus (siehe [PollPolicy]). */
+    private fun intervalMs(): Long {
+        val content = _state.value as? GlucoseState.Content
+        val now = System.currentTimeMillis()
+        val hour = java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY)
+        return PollPolicy.effectiveIntervalMin(
+            _settings.value, content?.reading, content?.history.orEmpty(), now, hour
+        ) * 60_000L
+    }
+
+    /** Wartezeit nach dem letzten Abruf: das Intervall, nach Fehlern ein kurzer, wachsender Retry. */
+    private fun waitAfterFetchMs(): Long {
+        val interval = intervalMs()
+        if (consecutiveFailures <= 0) return interval
+        val retry = RETRY_BASE_MS shl (consecutiveFailures - 1).coerceAtMost(6)
+        return minOf(interval, retry)
+    }
+
+    /** @return Millisekunden bis zum naechsten faelligen automatischen Abruf. */
+    private suspend fun fetchOnce(onlyIfDue: Boolean): Long = fetchMutex.withLock {
+        val now = System.currentTimeMillis()
+        if (onlyIfDue) {
+            val since = now - lastFetchAt
+            val wait = waitAfterFetchMs()
+            if (since in 0 until (wait - DUE_SLACK_MS)) return@withLock (wait - since).coerceAtLeast(1_000L)
+        }
+        lastFetchAt = now
         val session: Session = sessionStore.load() ?: run {
-            _state.value = GlucoseState.LoggedOut; return
+            _state.value = GlucoseState.LoggedOut; return@withLock intervalMs()
         }
         try {
             val source = selector.forSession(session)
             val reading = source.latest(session)
-            val fresh = runCatching { source.history(session, 12) }.getOrDefault(emptyList())
+            // Akkusparen: Verlauf (2 weitere Anfragen) nur gelegentlich holen; die DB sammelt die
+            // Einzelwerte ohnehin, der seltene Verlaufsabruf fuellt Luecken wieder auf.
+            val wantHistory = !_settings.value.sparseHistoryFetch ||
+                now - lastHistoryFetchAt !in 0 until HISTORY_REFRESH_MS
+            val fresh = if (wantHistory) {
+                runCatching { source.history(session, 12) }
+                    .onSuccess { lastHistoryFetchAt = now }
+                    .getOrDefault(emptyList())
+            } else emptyList()
             // FR-G5: frische Werte + aktuellen Messwert persistieren, Verlauf aus der DB mergen
             val history = runCatching {
                 historyStore.upsertAll(fresh + reading)
                 historyStore.since(System.currentTimeMillis() - DISPLAY_WINDOW_MS)
             }.getOrElse { if (fresh.isEmpty()) listOf(reading) else fresh }
+            expiredStrikes = 0
+            consecutiveFailures = 0
+            _sessionLost.value = false
             _state.value = GlucoseState.Content(reading, history)
         } catch (t: Throwable) {
+            if (t is CancellationException) throw t
             if (t is SourceException.SessionExpired) {
-                // Wertlose/abgelaufene Session verwerfen -> sauber zurueck zum Login (FR-A4)
-                pollJob?.cancel(); pollJob = null
-                sessionStore.clear()
-                _state.value = GlucoseState.LoggedOut
+                // Ein einzelnes 401/403 kann transient sein -> erst nach mehreren, zeitlich getrennten
+                // Fehlversuchen die Session verwerfen (FR-A4), dann sichtbar melden (sessionLost).
+                if (now - lastStrikeAt >= STRIKE_MIN_GAP_MS || expiredStrikes == 0) {
+                    expiredStrikes++
+                    lastStrikeAt = now
+                }
+                if (expiredStrikes >= MAX_EXPIRED_STRIKES) {
+                    expiredStrikes = 0
+                    sessionStore.clear()
+                    _sessionLost.value = true
+                    _state.value = GlucoseState.LoggedOut
+                    pollJob?.cancel(); pollJob = null
+                } else {
+                    _state.value = GlucoseState.Error(
+                        "Sitzung abgelehnt – neuer Versuch ($expiredStrikes/$MAX_EXPIRED_STRIKES)"
+                    )
+                }
             } else {
+                // Netz-/Serverfehler: nicht das volle Intervall abwarten, sondern bald erneut versuchen.
+                consecutiveFailures++
                 _state.value = GlucoseState.Error(t.message ?: "Abruf fehlgeschlagen")
             }
         }
+        waitAfterFetchMs()
     }
 
     private companion object {
         const val DISPLAY_WINDOW_MS = 24L * 60 * 60 * 1000   // Anzeige-Fenster fuer den Verlauf
+        const val HISTORY_REFRESH_MS = 30L * 60_000L   // sparsamer Modus: Verlauf alle 30 min
+        const val RETRY_BASE_MS = 45_000L         // erster Wiederholversuch nach Fehler, dann verdoppelnd
+        const val SETTINGS_SETTLE_MS = 1_500L     // Regler zur Ruhe kommen lassen
+        const val DUE_SLACK_MS = 15_000L          // Toleranz, damit Schleife und Alarm sich nicht doppeln
+        const val MAX_EXPIRED_STRIKES = 3         // so viele SessionExpired in Folge bis zum Logout
+        const val STRIKE_MIN_GAP_MS = 30_000L     // Fehlversuche muessen zeitlich getrennt sein
     }
 }

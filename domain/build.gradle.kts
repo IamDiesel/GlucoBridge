@@ -9,4 +9,5 @@ dependencies {
     api(project(":core:model"))
     api(project(":core:glucose-api"))
     api(libs.kotlinx.coroutines.core)
+    testImplementation(libs.junit)
 }

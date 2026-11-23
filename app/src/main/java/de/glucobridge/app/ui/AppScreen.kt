@@ -10,6 +10,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
@@ -22,6 +23,8 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
+import de.glucobridge.app.R
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.core.content.ContextCompat
@@ -48,10 +51,14 @@ fun AppScreen(vm: GlucoseViewModel) {
                 TopAppBar(
                     title = { Text(if (showSettings) "Einstellungen" else "GlucoBridge") },
                     navigationIcon = {
-                        if (showSettings) IconButton(onClick = { showSettings = false }) { Text("←", fontSize = 20.sp) }
+                        if (showSettings) IconButton(onClick = { showSettings = false }) {
+                            Icon(painterResource(R.drawable.ic_arrow_back), contentDescription = "Zurück")
+                        }
                     },
                     actions = {
-                        if (!showSettings) IconButton(onClick = { showSettings = true }) { Text("⚙", fontSize = 20.sp) }
+                        if (!showSettings) IconButton(onClick = { showSettings = true }) {
+                            Icon(painterResource(R.drawable.ic_settings), contentDescription = "Einstellungen")
+                        }
                     }
                 )
             }
@@ -92,7 +99,7 @@ private fun BackgroundServiceController(vm: GlucoseViewModel) {
 }
 
 private fun startMonitor(ctx: Context) {
-    ContextCompat.startForegroundService(ctx, Intent(ctx, GlucoseMonitorService::class.java))
+    GlucoseMonitorService.start(ctx)
 }
 
 private fun stopMonitor(ctx: Context) {

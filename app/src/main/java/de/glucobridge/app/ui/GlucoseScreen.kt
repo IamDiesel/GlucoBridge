@@ -21,16 +21,22 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -39,6 +45,7 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.nativeCanvas
@@ -58,7 +65,9 @@ import de.glucobridge.core.model.TargetRange
 import de.glucobridge.core.model.Trend
 import de.glucobridge.core.model.Zone
 import de.glucobridge.domain.GlucoseState
+import de.glucobridge.domain.PollPolicy
 import de.glucobridge.domain.Settings
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import java.time.Instant
 import java.time.ZoneId
@@ -72,12 +81,45 @@ fun GlucoseScreen(vm: GlucoseViewModel, modifier: Modifier = Modifier) {
     val state by vm.state.collectAsStateWithLifecycle()
     val settings by vm.settings.collectAsStateWithLifecycle()
 
+    // Letzter gueltiger Stand: bleibt bei einem Abruffehler sichtbar (statt aufs Login zu springen).
+    var lastContent by remember { mutableStateOf<GlucoseState.Content?>(null) }
+    LaunchedEffect(state) {
+        when (val st = state) {
+            is GlucoseState.Content -> lastContent = st
+            GlucoseState.LoggedOut -> lastContent = null
+            else -> Unit
+        }
+    }
+
     when (val s = state) {
         GlucoseState.LoggedOut -> CenteredForm(modifier) { LoginForm(vm, null) }
-        is GlucoseState.Error -> CenteredForm(modifier) { LoginForm(vm, s.message) }
+        is GlucoseState.Error -> {
+            val last = lastContent
+            when {
+                // Nur ein fehlgeschlagener Login gehoert ins Login-Formular.
+                s.duringLogin -> CenteredForm(modifier) { LoginForm(vm, s.message) }
+                last != null -> ValueView(last, settings, vm, modifier, errorMessage = s.message)
+                else -> CenteredForm(modifier) { FetchError(vm, s.message) }
+            }
+        }
         GlucoseState.Loading -> CenteredForm(modifier) { CircularProgressIndicator() }
         is GlucoseState.Content -> ValueView(s, settings, vm, modifier)
     }
+}
+
+/** Abruffehler ohne bisherigen Wert (z. B. offline beim Start): Meldung + erneut versuchen. */
+@Composable
+private fun FetchError(vm: GlucoseViewModel, message: String) {
+    Text("Abruf fehlgeschlagen", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+    Spacer(Modifier.height(8.dp))
+    Text(message, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium)
+    Spacer(Modifier.height(20.dp))
+    Button(onClick = { vm.refresh() }) { Text("Erneut versuchen") }
+    Spacer(Modifier.height(8.dp))
+    Text(
+        "Die App versucht es auch von selbst weiter.",
+        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant
+    )
 }
 
 @Composable
@@ -146,34 +188,131 @@ private fun LoginForm(vm: GlucoseViewModel, errorMessage: String?) {
     )
 }
 
+private val CHART_RANGES_H = listOf(3, 6, 12, 24)
+
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun ValueView(s: GlucoseState.Content, settings: Settings, vm: GlucoseViewModel, modifier: Modifier) {
+private fun ValueView(
+    s: GlucoseState.Content, settings: Settings, vm: GlucoseViewModel, modifier: Modifier,
+    errorMessage: String? = null
+) {
     val zone = settings.target.zoneFor(s.reading.valueMgDl)
-    val color = zoneColor(zone)
+    // Veralteten Wert nie wie einen aktuellen zeigen: grau, ohne Trendpfeil, mit Hinweis.
+    val stale = s.reading.isStale(System.currentTimeMillis(), PollPolicy.staleThresholdMs(settings))
+    val color = if (stale) MaterialTheme.colorScheme.onSurfaceVariant else zoneColor(zone)
 
-    Column(
-        modifier = modifier.fillMaxSize().padding(horizontal = 16.dp).verticalScroll(rememberScrollState()),
-        horizontalAlignment = Alignment.CenterHorizontally
+    val scope = rememberCoroutineScope()
+    var refreshing by remember { mutableStateOf(false) }
+    var rangeHours by rememberSaveable { mutableStateOf(24) }
+    // Angezeigter Zeitraum fuer Diagramm und Kennzahlen.
+    val visible = remember(s.history, rangeHours) {
+        val from = System.currentTimeMillis() - rangeHours * 3_600_000L
+        s.history.filter { it.timestampEpochMillis >= from }
+    }
+
+    PullToRefreshBox(
+        isRefreshing = refreshing,
+        onRefresh = {
+            scope.launch {
+                refreshing = true
+                try { vm.refresh().join() } finally { refreshing = false }
+            }
+        },
+        modifier = modifier.fillMaxSize()
     ) {
-        Spacer(Modifier.height(16.dp))
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(formatGlucose(s.reading.valueMgDl, settings.unit), fontSize = 64.sp, fontWeight = FontWeight.Bold, color = color)
-            Spacer(Modifier.width(8.dp))
-            Text(trendGlyph(s.reading.trend), fontSize = 44.sp, color = color)
+        Column(
+            modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp).verticalScroll(rememberScrollState()),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Spacer(Modifier.height(16.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(formatGlucose(s.reading.valueMgDl, settings.unit), fontSize = 64.sp, fontWeight = FontWeight.Bold, color = color)
+                Spacer(Modifier.width(8.dp))
+                if (!stale) Text(trendGlyph(s.reading.trend), fontSize = 44.sp, color = color)
+            }
+            Text("${unitLabel(settings.unit)} · ${ageLabel(s.reading.timestampEpochMillis)}", style = MaterialTheme.typography.titleMedium)
+            if (stale) {
+                Text("Veraltet", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.labelLarge)
+            }
+            if (errorMessage != null) {
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    "Letzter Abruf fehlgeschlagen: $errorMessage",
+                    color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall
+                )
+            }
+
+            Spacer(Modifier.height(16.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                CHART_RANGES_H.forEach { h ->
+                    FilterChip(
+                        selected = rangeHours == h,
+                        onClick = { rangeHours = h },
+                        label = { Text("$h h") }
+                    )
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+            // key: beim Wechsel des Zeitraums Zoom/Verschiebung/Cursor des Diagramms zuruecksetzen.
+            key(rangeHours) {
+                GlucoseChart(
+                    history = visible,
+                    target = settings.target,
+                    unit = settings.unit,
+                    alarmLowMgDl = if (settings.alarmLowEnabled) settings.alarmLowMgDl else null,
+                    alarmHighMgDl = if (settings.alarmHighEnabled) settings.alarmHighMgDl else null,
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp).height(230.dp)
+                )
+            }
+
+            Spacer(Modifier.height(16.dp))
+            StatsRow(visible, settings)
+
+            Spacer(Modifier.height(16.dp))
+            Text(
+                "Zum Aktualisieren nach unten ziehen",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(Modifier.height(16.dp))
         }
-        Text("${unitLabel(settings.unit)} · ${ageLabel(s.reading.timestampEpochMillis)}", style = MaterialTheme.typography.titleMedium)
+    }
+}
 
-        Spacer(Modifier.height(20.dp))
-        GlucoseChart(
-            history = s.history,
-            target = settings.target,
-            unit = settings.unit,
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp).height(230.dp)
-        )
+/**
+ * Kennzahlen des angezeigten Zeitraums, zeitgewichtet: jeder Messpunkt gilt bis zum naechsten
+ * (hoechstens 20 min). Reines Zaehlen der Punkte waere verzerrt, weil die Werte ungleich dicht
+ * liegen (minuetliche Abrufe neben 15-min-Punkten aus dem Server-Verlauf).
+ */
+@Composable
+private fun StatsRow(readings: List<GlucoseReading>, settings: Settings) {
+    if (readings.size < 2) return
+    val sorted = readings.sortedBy { it.timestampEpochMillis }
+    var total = 0L
+    var inRange = 0L
+    var weightedSum = 0.0
+    for (i in sorted.indices) {
+        val w = if (i < sorted.lastIndex) {
+            (sorted[i + 1].timestampEpochMillis - sorted[i].timestampEpochMillis).coerceIn(0L, 20L * 60_000L)
+        } else 60_000L
+        total += w
+        if (settings.target.zoneFor(sorted[i].valueMgDl) == Zone.IN_RANGE) inRange += w
+        weightedSum += sorted[i].valueMgDl.toDouble() * w
+    }
+    if (total <= 0L) return
+    val values = sorted.map { it.valueMgDl }
+    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+        Stat("Im Ziel", "${(inRange * 100 / total).toInt()} %")
+        Stat("Ø", formatGlucose((weightedSum / total).roundToInt(), settings.unit))
+        Stat("Min", formatGlucose(values.min(), settings.unit))
+        Stat("Max", formatGlucose(values.max(), settings.unit))
+    }
+}
 
-        Spacer(Modifier.height(20.dp))
-        Button(onClick = { vm.refresh() }) { Text("Aktualisieren") }
-        Spacer(Modifier.height(16.dp))
+@Composable
+private fun Stat(label: String, value: String) {
+    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+        Text(value, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+        Text(label, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
 
@@ -182,6 +321,8 @@ private fun GlucoseChart(
     history: List<GlucoseReading>,
     target: TargetRange,
     unit: GlucoseUnit,
+    alarmLowMgDl: Int? = null,
+    alarmHighMgDl: Int? = null,
     modifier: Modifier = Modifier
 ) {
     val pts = remember(history) { history.sortedBy { it.timestampEpochMillis } }
@@ -229,9 +370,17 @@ private fun GlucoseChart(
                 val longPressTimeout = viewConfiguration.longPressTimeoutMillis
 
                 fun idxFromX(x: Float): Int {
-                    if (contentWpx <= 0f) return 0
+                    if (contentWpx <= 0f || t1 <= t0) return 0
                     val frac = ((x - plotLeftPx - offPx) / contentWpx).coerceIn(0f, 1f)
-                    return (frac * (pts.size - 1)).roundToInt().coerceIn(0, pts.size - 1)
+                    // x ist eine Zeit (nicht ein Index): naechstgelegenen Messpunkt suchen.
+                    val t = t0 + (frac * (t1 - t0)).toLong()
+                    var best = 0
+                    var bestDist = Long.MAX_VALUE
+                    for (i in pts.indices) {
+                        val d = abs(pts[i].timestampEpochMillis - t)
+                        if (d < bestDist) { bestDist = d; best = i }
+                    }
+                    return best
                 }
 
                 awaitEachGesture {
@@ -346,7 +495,10 @@ private fun GlucoseChart(
 
             fun sx(frac: Float): Float = plotLeft + off + frac * contentW
             fun sy(v: Float): Float = plotTop + plotH * (1f - (v - minV) / span)
-            fun fracOf(i: Int): Float = if (pts.size == 1) 0f else i.toFloat() / (pts.size - 1)
+            // Position nach ZEIT, nicht nach Index: die Messpunkte liegen ungleich dicht, und die
+            // Zeit-Beschriftung der x-Achse rechnet ebenfalls linear in der Zeit.
+            fun fracOf(i: Int): Float =
+                if (t1 <= t0) 0f else (pts[i].timestampEpochMillis - t0).toFloat() / (t1 - t0).toFloat()
             fun timeAtScreenX(px: Float): Long {
                 val fracData = ((px - plotLeft - off) / contentW).coerceIn(0f, 1f)
                 return t0 + (fracData * (t1 - t0)).toLong()
@@ -372,6 +524,17 @@ private fun GlucoseChart(
                 topLeft = Offset(plotLeft, bandTop),
                 size = Size(plotW, (bandBottom - bandTop).coerceAtLeast(0f))
             )
+
+            // Alarmgrenzen (gestrichelt) - nur, wenn sie im dargestellten Wertebereich liegen
+            val dash = PathEffect.dashPathEffect(floatArrayOf(12f, 10f), 0f)
+            listOf(alarmLowMgDl to Color(0xFFD32F2F), alarmHighMgDl to Color(0xFFF9A825)).forEach { (limit, c) ->
+                if (limit != null) {
+                    val y = sy(limit.toFloat())
+                    if (y in plotTop..plotBottom) {
+                        drawLine(c, Offset(plotLeft, y), Offset(plotRight, y), strokeWidth = 2f, pathEffect = dash)
+                    }
+                }
+            }
 
             // X-Grid + Zeit-Labels
             val xLabelPaint = Paint().apply {

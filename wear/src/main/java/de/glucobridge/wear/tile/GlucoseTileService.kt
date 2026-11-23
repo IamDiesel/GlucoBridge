@@ -15,6 +15,7 @@ import androidx.wear.tiles.TileBuilders
 import androidx.wear.tiles.TileService
 import com.google.common.util.concurrent.ListenableFuture
 import de.glucobridge.wear.GlucoseStore
+import de.glucobridge.wear.STALE_COLOR_INT
 import de.glucobridge.wear.ageShort
 import de.glucobridge.wear.arrowOf
 import de.glucobridge.wear.zoneColorInt
@@ -28,17 +29,59 @@ class GlucoseTileService : TileService() {
         // On-Demand: beim Anzeigen des Tiles einen frischen Wert anfordern (no-op im Push-Modus).
         de.glucobridge.wear.WearRequester.requestIfOnDemand(this)
         val store = GlucoseStore(this)
-        val big: String
-        val sub: String
-        val color: Int
-        if (store.has()) {
-            big = "${store.display()} ${arrowOf(store.trend)}".trim()
-            sub = "${store.unitLabel()} · ${ageShort(store.ts)}"
-            color = zoneColorInt(store.zone())
+        val timeline = TimelineBuilders.Timeline.Builder()
+        if (!store.has()) {
+            timeline.addTimelineEntry(entry(layout("—", "keine Daten", 0xFFFFFFFF.toInt()), null))
         } else {
-            big = "—"; sub = "keine Daten"; color = 0xFFFFFFFF.toInt()
+            val now = System.currentTimeMillis()
+            val staleAt = store.ts + store.staleMs
+            // Standard-Eintrag (ohne Gueltigkeit) = veraltet. Der frische Eintrag gilt nur bis zur
+            // Veraltet-Schwelle -> das System schaltet danach von selbst um, ohne Aufwecken.
+            timeline.addTimelineEntry(
+                entry(layout("(${store.display()})", "veraltet · ${clock(store.ts)}", STALE_COLOR_INT), null)
+            )
+            if (staleAt > now) {
+                val validity = TimelineBuilders.TimeInterval.Builder()
+                    .setStartMillis(now - 60_000L)
+                    .setEndMillis(staleAt)
+                    .build()
+                timeline.addTimelineEntry(
+                    entry(
+                        layout(
+                            "${store.display()} ${arrowOf(store.trend)}".trim(),
+                            "${store.unitLabel()} · ${ageShort(store.ts)}",
+                            zoneColorInt(store.zone())
+                        ),
+                        validity
+                    )
+                )
+            }
         }
 
+        val tile = TileBuilders.Tile.Builder()
+            .setResourcesVersion(RES_VERSION)
+            // Kein periodisches Aufwecken: das Tile wird nur bei echtem Push aktualisiert (Akku).
+            .setFreshnessIntervalMillis(0L)
+            .setTileTimeline(timeline.build())
+            .build()
+        return immediate(tile)
+    }
+
+    /** Messzeit als Uhrzeit: bleibt richtig, auch wenn der Eintrag erst spaeter angezeigt wird. */
+    private fun clock(ts: Long): String =
+        java.text.SimpleDateFormat("HH:mm", java.util.Locale.getDefault()).format(java.util.Date(ts))
+
+    private fun entry(
+        root: LayoutElementBuilders.LayoutElement,
+        validity: TimelineBuilders.TimeInterval?
+    ): TimelineBuilders.TimelineEntry {
+        val b = TimelineBuilders.TimelineEntry.Builder()
+            .setLayout(LayoutElementBuilders.Layout.Builder().setRoot(root).build())
+        if (validity != null) b.setValidity(validity)
+        return b.build()
+    }
+
+    private fun layout(big: String, sub: String, color: Int): LayoutElementBuilders.LayoutElement {
         val column = LayoutElementBuilders.Column.Builder()
             .setHorizontalAlignment(LayoutElementBuilders.HORIZONTAL_ALIGN_CENTER)
             .addContent(
@@ -67,7 +110,7 @@ class GlucoseTileService : TileService() {
                     ).build()
             ).build()
 
-        val root = LayoutElementBuilders.Box.Builder()
+        return LayoutElementBuilders.Box.Builder()
             .setWidth(DimensionBuilders.expand())
             .setHeight(DimensionBuilders.expand())
             .setHorizontalAlignment(LayoutElementBuilders.HORIZONTAL_ALIGN_CENTER)
@@ -77,14 +120,6 @@ class GlucoseTileService : TileService() {
             )
             .addContent(column)
             .build()
-
-        val tile = TileBuilders.Tile.Builder()
-            .setResourcesVersion(RES_VERSION)
-            // Kein periodisches Aufwecken: das Tile wird nur bei echtem Push aktualisiert (Akku).
-            .setFreshnessIntervalMillis(0L)
-            .setTileTimeline(TimelineBuilders.Timeline.fromLayoutElement(root))
-            .build()
-        return immediate(tile)
     }
 
     override fun onTileResourcesRequest(

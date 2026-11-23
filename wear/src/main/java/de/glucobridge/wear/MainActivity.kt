@@ -45,12 +45,16 @@ private const val PATH = "/glucose"
 class GlucoseData(
     val value: Int, val trend: String, val ts: Long,
     val targetLow: Int, val targetHigh: Int, val unit: String,
-    val histTs: LongArray = LongArray(0), val histVal: IntArray = IntArray(0)
+    val histTs: LongArray = LongArray(0), val histVal: IntArray = IntArray(0),
+    val staleMs: Long = GlucoseStore.DEFAULT_STALE_MS
 )
 
 class MainActivity : ComponentActivity(), DataClient.OnDataChangedListener {
 
     private var glucose by mutableStateOf<GlucoseData?>(null)
+    // Letzter Alarm (warum die Uhr vibriert hat) + Hinweis, falls die Uhr ihn nicht anzeigen darf.
+    private var alarm by mutableStateOf<WatchAlarm.Info?>(null)
+    private var notificationsOff by mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -59,14 +63,25 @@ class MainActivity : ComponentActivity(), DataClient.OnDataChangedListener {
             val cs = GlucoseStore(this)
             if (cs.has()) {
                 val (mts, mvl) = GlucoseHistoryStore(this).load()
-                glucose = GlucoseData(cs.value, cs.trend, cs.ts, cs.low, cs.high, cs.unit, mts, mvl)
+                glucose = GlucoseData(cs.value, cs.trend, cs.ts, cs.low, cs.high, cs.unit, mts, mvl, cs.staleMs)
             }
         }
-        setContent { WearApp(glucose) }
+        // Fuer die Alarm-Benachrichtigung der Uhr (die Vibration kommt auch ohne diese Erlaubnis).
+        if (android.os.Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            runCatching { requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 1) }
+        }
+        setContent { WearApp(glucose, alarm, notificationsOff) }
     }
 
     override fun onResume() {
         super.onResume()
+        alarm = runCatching { WatchAlarm.last(this) }.getOrNull()
+        notificationsOff = runCatching {
+            !getSystemService(android.app.NotificationManager::class.java).areNotificationsEnabled()
+        }.getOrDefault(false)
         val dc = Wearable.getDataClient(this)
         dc.addListener(this)
         dc.dataItems.addOnSuccessListener { buffer ->
@@ -98,10 +113,10 @@ class MainActivity : ComponentActivity(), DataClient.OnDataChangedListener {
         val histStore = GlucoseHistoryStore(this)
         runCatching { histStore.merge(raw.histTs, raw.histVal) }
         val (mts, mvl) = runCatching { histStore.load() }.getOrDefault(raw.histTs to raw.histVal)
-        glucose = GlucoseData(raw.value, raw.trend, raw.ts, raw.targetLow, raw.targetHigh, raw.unit, mts, mvl)
+        glucose = GlucoseData(raw.value, raw.trend, raw.ts, raw.targetLow, raw.targetHigh, raw.unit, mts, mvl, raw.staleMs)
         // Cache immer frisch halten (Tile/Complication lesen daraus) + Refresh anstossen.
         val mode = m.getString("mode") ?: "PUSH"
-        runCatching { GlucoseStore(this).save(raw.value, raw.trend, raw.ts, raw.targetLow, raw.targetHigh, raw.unit, mode) }
+        runCatching { GlucoseStore(this).save(raw.value, raw.trend, raw.ts, raw.targetLow, raw.targetHigh, raw.unit, mode, raw.staleMs) }
         runCatching { TileService.getUpdater(this).requestUpdate(GlucoseTileService::class.java) }
         requestComplicationUpdates(this)
     }
@@ -114,12 +129,13 @@ class MainActivity : ComponentActivity(), DataClient.OnDataChangedListener {
         targetHigh = m.getInt("targetHigh", 180),
         unit = m.getString("unit") ?: "MG_DL",
         histTs = m.getLongArray("histTs") ?: LongArray(0),
-        histVal = m.getLongArray("histVal")?.let { a -> IntArray(a.size) { a[it].toInt() } } ?: IntArray(0)
+        histVal = m.getLongArray("histVal")?.let { a -> IntArray(a.size) { a[it].toInt() } } ?: IntArray(0),
+        staleMs = m.getLong("staleMs", GlucoseStore.DEFAULT_STALE_MS)
     )
 }
 
 @Composable
-private fun WearApp(data: GlucoseData?) {
+private fun WearApp(data: GlucoseData?, alarm: WatchAlarm.Info? = null, notificationsOff: Boolean = false) {
     MaterialTheme {
         Scaffold(timeText = { TimeText() }) {
             Box(
@@ -131,22 +147,40 @@ private fun WearApp(data: GlucoseData?) {
                 } else {
                     val zone = TargetRange(data.targetLow, data.targetHigh).zoneFor(data.value)
                     val hasHistory = data.histVal.size >= 2
+                    // Veralteten Wert nie wie einen aktuellen zeigen: grau + Hinweis.
+                    val stale = data.ts > 0L && System.currentTimeMillis() - data.ts > data.staleMs
+                    val valueColor = if (stale) Color(0xFF9E9E9E) else zoneColor(zone)
                     var cursorIndex by remember(data) { mutableStateOf<Int?>(null) }
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp)
                     ) {
                         Text(
-                            text = "${formatVal(data.value, data.unit)} ${arrow(data.trend)}",
-                            color = zoneColor(zone),
+                            text = if (stale) formatVal(data.value, data.unit)
+                            else "${formatVal(data.value, data.unit)} ${arrow(data.trend)}",
+                            color = valueColor,
                             fontSize = if (hasHistory) 38.sp else 44.sp,
                             fontWeight = FontWeight.Bold
                         )
                         Text(
-                            text = "${unitLabel(data.unit)} · ${age(data.ts)}",
-                            color = Color.White,
+                            text = if (stale) "veraltet · ${age(data.ts)}" else "${unitLabel(data.unit)} · ${age(data.ts)}",
+                            color = if (stale) Color(0xFFFFCA28) else Color.White,
                             fontSize = 13.sp
                         )
+                        if (alarm != null) {
+                            Text(
+                                text = "Alarm ${hhmm(alarm.at)} · ${if (alarm.isLow) "Unterzucker" else "Überzucker"}",
+                                color = if (alarm.isLow) Color(0xFFEF5350) else Color(0xFFFFCA28),
+                                fontSize = 12.sp
+                            )
+                        }
+                        if (notificationsOff) {
+                            Text(
+                                text = "Benachrichtigungen aus: Alarm ohne Anzeige",
+                                color = Color(0xFFBDBDBD),
+                                fontSize = 10.sp
+                            )
+                        }
                         if (hasHistory) {
                             Spacer(Modifier.height(6.dp))
                             GlucoseSparkline(

@@ -1,5 +1,6 @@
 package de.glucobridge.data.rest
 
+import de.glucobridge.core.api.SourceLog
 import de.glucobridge.core.api.GlucoseSource
 import de.glucobridge.core.api.Session
 import de.glucobridge.core.api.SourceCapabilities
@@ -44,7 +45,7 @@ class LibreLinkUpRestSource(
 
     override suspend fun login(email: String, password: String): Session = withContext(Dispatchers.IO) {
         var base = DEFAULT_BASE
-        println("$TAG login start base=$base")
+        SourceLog.d("$TAG login start base=$base")
         repeat(2) {
             val payload = json.encodeToString(LoginRequest.serializer(), LoginRequest(email, password))
             val raw = call("$base/llu/auth/login", session = null, postBody = payload)
@@ -52,13 +53,13 @@ class LibreLinkUpRestSource(
             val data = env.data ?: throw SourceException.AuthFailed("Unerwartete Login-Antwort (status=${env.status})")
             if (data.redirect == true && !data.region.isNullOrBlank()) {
                 base = "https://api-${data.region}.libreview.io"
-                println("$TAG login redirect -> region=${data.region} base=$base")
+                SourceLog.d("$TAG login redirect -> region=${data.region} base=$base")
                 return@repeat // erneuter Login auf dem Regions-Host
             }
             val token = data.authTicket?.token
                 ?: throw SourceException.AuthFailed("Kein Token (status=${env.status}) – Zugangsdaten/AGB pruefen")
             val userId = data.user?.id ?: throw SourceException.AuthFailed("Keine User-ID in der Antwort")
-            println("$TAG login OK (token laenge=${token.length}, base=$base)")
+            SourceLog.d("$TAG login OK (token laenge=${token.length}, base=$base)")
             return@withContext Session(accountId = userId, token = token, installationId = "", region = base)
         }
         throw SourceException.AuthFailed("Login fehlgeschlagen (Region-Redirect nicht aufgeloest)")
@@ -97,13 +98,13 @@ class LibreLinkUpRestSource(
             b.header("Account-Id", sha256(session.accountId))
         }
         val method = if (postBody != null) "POST" else "GET"
-        println("$TAG --> $method $url (auth=${session != null}, product=llu.android, version=$appVersion)")
-        println("$TAG     UA=$USER_AGENT")
+        SourceLog.d("$TAG --> $method $url (auth=${session != null}, product=llu.android, version=$appVersion)")
+        SourceLog.d("$TAG     UA=$USER_AGENT")
         client.newCall(b.build()).execute().use { r ->
             val body = r.body?.string().orEmpty()
-            println("$TAG <-- ${r.code} $url")
-            println("$TAG     server=${r.header("server")} cf-ray=${r.header("cf-ray")} cf-mitigated=${r.header("cf-mitigated")} content-type=${r.header("content-type")}")
-            println("$TAG     body(600)=${body.take(600).replace("\n", " ").replace("\r", " ")}")
+            SourceLog.d("$TAG <-- ${r.code} $url")
+            SourceLog.d("$TAG     server=${r.header("server")} cf-ray=${r.header("cf-ray")} cf-mitigated=${r.header("cf-mitigated")} content-type=${r.header("content-type")}")
+            SourceLog.d("$TAG     body(600)=${body.take(600).replace("\n", " ").replace("\r", " ")}")
             if (!r.isSuccessful) {
                 when (r.code) {
                     401, 403 ->
