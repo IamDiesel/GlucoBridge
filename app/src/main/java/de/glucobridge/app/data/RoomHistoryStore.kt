@@ -13,13 +13,23 @@ class RoomHistoryStore(private val dao: GlucoseDao) : HistoryStore {
     }
 
     override suspend fun since(sinceEpochMillis: Long): List<GlucoseReading> =
-        dao.since(sinceEpochMillis).map {
-            GlucoseReading(
-                valueMgDl = it.valueMgDl,
-                trend = runCatching { Trend.valueOf(it.trend) }.getOrDefault(Trend.UNKNOWN),
-                timestampEpochMillis = it.timestampEpochMillis
-            )
-        }
+        dao.since(sinceEpochMillis).map(::toReading)
+
+    override suspend fun between(fromEpochMillis: Long, toEpochMillis: Long): List<GlucoseReading> =
+        dao.between(fromEpochMillis, toEpochMillis).map(::toReading)
+
+    override suspend fun countBetween(fromEpochMillis: Long, toEpochMillis: Long): Int =
+        dao.countBetween(fromEpochMillis, toEpochMillis)
+
+    override suspend fun oldestTimestamp(): Long? = dao.oldest()
+
+    override suspend fun deleteOlderThan(cutoffEpochMillis: Long) = dao.deleteOlderThan(cutoffEpochMillis)
 
     override suspend fun clear() = dao.clear()
+
+    private fun toReading(e: ReadingEntity) = GlucoseReading(
+        valueMgDl = e.valueMgDl,
+        trend = runCatching { Trend.valueOf(e.trend) }.getOrDefault(Trend.UNKNOWN),
+        timestampEpochMillis = e.timestampEpochMillis
+    )
 }

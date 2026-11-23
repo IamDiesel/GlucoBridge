@@ -17,4 +17,5 @@ class GlucoseViewModel(private val repo: GlucoseRepository) : ViewModel() {
     fun refresh() = viewModelScope.launch { repo.refreshNow() }
     fun updateSettings(transform: (Settings) -> Settings) = repo.updateSettings(transform)
     fun logout() = viewModelScope.launch { repo.logout() }
+    fun clearHistory() = viewModelScope.launch { repo.clearHistory() }
 }

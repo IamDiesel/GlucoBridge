@@ -50,7 +50,8 @@ class SharedPrefsSettingsStore(context: Context) : SettingsStore {
             alarmHighMgDl = prefs.getInt(K_ALARM_HIGH, d.alarmHighMgDl),
             alarmRepeatMin = prefs.getInt(K_ALARM_REPEAT, d.alarmRepeatMin).coerceIn(0, 120),
             alarmOnPhone = prefs.getBoolean(K_ALARM_PHONE, d.alarmOnPhone),
-            alarmOnWatch = prefs.getBoolean(K_ALARM_WATCH, d.alarmOnWatch)
+            alarmOnWatch = prefs.getBoolean(K_ALARM_WATCH, d.alarmOnWatch),
+            historyRetentionDays = prefs.getInt(K_RETENTION, d.historyRetentionDays).coerceAtLeast(0)
         )
     }
 
@@ -87,6 +88,7 @@ class SharedPrefsSettingsStore(context: Context) : SettingsStore {
             .putInt(K_ALARM_REPEAT, settings.alarmRepeatMin)
             .putBoolean(K_ALARM_PHONE, settings.alarmOnPhone)
             .putBoolean(K_ALARM_WATCH, settings.alarmOnWatch)
+            .putInt(K_RETENTION, settings.historyRetentionDays)
             .apply()
     }
 
@@ -122,5 +124,6 @@ class SharedPrefsSettingsStore(context: Context) : SettingsStore {
         const val K_ALARM_REPEAT = "alarm_repeat_min"
         const val K_ALARM_PHONE = "alarm_on_phone"
         const val K_ALARM_WATCH = "alarm_on_watch"
+        const val K_RETENTION = "history_retention_days"
     }
 }

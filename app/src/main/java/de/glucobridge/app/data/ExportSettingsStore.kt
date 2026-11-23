@@ -6,11 +6,20 @@ import androidx.security.crypto.MasterKey
 
 /** Export-Konfiguration. Nicht-sensibles in SharedPrefs, Nightscout-Secret verschluesselt. */
 data class ExportSettings(
+    /** Stunden zurueck; RANGE_ALL = kompletter Verlauf; RANGE_CUSTOM = customFromMs..customToMs. */
     val rangeHours: Int = 24,
+    /** Eigener Zeitraum: jeweils Tagesbeginn (lokale Zeit) von "von" und "bis". */
+    val customFromMs: Long = 0L,
+    val customToMs: Long = 0L,
     val healthConnectEnabled: Boolean = false,
     val nightscoutEnabled: Boolean = false,
     val nightscoutUrl: String = ""
-)
+) {
+    companion object {
+        const val RANGE_ALL = 0
+        const val RANGE_CUSTOM = -1
+    }
+}
 
 class ExportSettingsStore(context: Context) {
     private val app = context.applicationContext
@@ -29,6 +38,8 @@ class ExportSettingsStore(context: Context) {
         val d = ExportSettings()
         return ExportSettings(
             rangeHours = prefs.getInt(K_RANGE, d.rangeHours),
+            customFromMs = prefs.getLong(K_FROM, d.customFromMs),
+            customToMs = prefs.getLong(K_TO, d.customToMs),
             healthConnectEnabled = prefs.getBoolean(K_HC, d.healthConnectEnabled),
             nightscoutEnabled = prefs.getBoolean(K_NS, d.nightscoutEnabled),
             nightscoutUrl = prefs.getString(K_NS_URL, d.nightscoutUrl) ?: d.nightscoutUrl
@@ -38,6 +49,8 @@ class ExportSettingsStore(context: Context) {
     fun save(s: ExportSettings) {
         prefs.edit()
             .putInt(K_RANGE, s.rangeHours)
+            .putLong(K_FROM, s.customFromMs)
+            .putLong(K_TO, s.customToMs)
             .putBoolean(K_HC, s.healthConnectEnabled)
             .putBoolean(K_NS, s.nightscoutEnabled)
             .putString(K_NS_URL, s.nightscoutUrl)
@@ -50,6 +63,8 @@ class ExportSettingsStore(context: Context) {
 
     private companion object {
         const val K_RANGE = "range_hours"
+        const val K_FROM = "custom_from_ms"
+        const val K_TO = "custom_to_ms"
         const val K_HC = "hc_enabled"
         const val K_NS = "ns_enabled"
         const val K_NS_URL = "ns_url"

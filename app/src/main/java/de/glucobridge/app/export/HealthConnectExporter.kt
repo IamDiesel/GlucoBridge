@@ -40,7 +40,10 @@ class HealthConnectExporter(private val context: Context) {
                 metadata = Metadata.manualEntry()
             )
         }
-        client().insertRecords(recs)
+        // In Paketen schreiben: Health Connect begrenzt die Groesse eines einzelnen Aufrufs.
+        recs.chunked(BATCH).forEach { client().insertRecords(it) }
         return recs.size
     }
+
+    private companion object { const val BATCH = 500 }
 }

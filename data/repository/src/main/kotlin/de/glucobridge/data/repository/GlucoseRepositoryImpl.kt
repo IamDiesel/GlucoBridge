@@ -75,6 +75,7 @@ class GlucoseRepositoryImpl(
     private var lastStrikeAt = 0L
     private var lastHistoryFetchAt = 0L
     private var consecutiveFailures = 0
+    private var lastPruneAt = 0L
     // Weckt die Poll-Schleife, wenn eine Abruf-Einstellung geaendert wurde.
     private val pullSettingsChanged = Channel<Unit>(Channel.CONFLATED)
 
@@ -127,6 +128,26 @@ class GlucoseRepositoryImpl(
 
     override suspend fun pollIfDue(): Long = fetchOnce(onlyIfDue = true)
 
+    override suspend fun clearHistory() {
+        // Unter dem Abruf-Lock, damit ein laufender Abruf nicht gleichzeitig hineinschreibt.
+        fetchMutex.withLock {
+            runCatching { historyStore.clear() }
+            lastHistoryFetchAt = 0L   // naechster Abruf holt den Server-Verlauf wieder
+            (_state.value as? GlucoseState.Content)?.let {
+                _state.value = GlucoseState.Content(it.reading, listOf(it.reading))
+            }
+        }
+    }
+
+    /** Aufbewahrung durchsetzen: hoechstens stuendlich (oder sofort bei geaenderter Einstellung). */
+    private suspend fun pruneIfDue(now: Long, force: Boolean = false) {
+        val days = _settings.value.historyRetentionDays
+        if (days <= 0) return                                   // 0 = alles behalten
+        if (!force && now - lastPruneAt in 0 until PRUNE_EVERY_MS) return
+        lastPruneAt = now
+        runCatching { historyStore.deleteOlderThan(now - days * DAY_MS) }
+    }
+
     override fun updateSettings(transform: (Settings) -> Settings) {
         val prev = _settings.value
         val next = transform(prev).let { it.copy(pollIntervalMin = PollInterval.sanitize(it.pollIntervalMin)) }
@@ -142,6 +163,10 @@ class GlucoseRepositoryImpl(
             prev.nightEndHour != next.nightEndHour ||
             prev.nightIntervalMin != next.nightIntervalMin
         if (pullChanged) pullSettingsChanged.trySend(Unit)
+        // Kuerzere Aufbewahrung gilt sofort, nicht erst beim naechsten Abruf.
+        if (prev.historyRetentionDays != next.historyRetentionDays && next.historyRetentionDays > 0) {
+            scope.launch { fetchMutex.withLock { pruneIfDue(System.currentTimeMillis(), force = true) } }
+        }
     }
 
     private fun startPolling() {
@@ -207,6 +232,7 @@ class GlucoseRepositoryImpl(
             // FR-G5: frische Werte + aktuellen Messwert persistieren, Verlauf aus der DB mergen
             val history = runCatching {
                 historyStore.upsertAll(fresh + reading)
+                pruneIfDue(now)
                 historyStore.since(System.currentTimeMillis() - DISPLAY_WINDOW_MS)
             }.getOrElse { if (fresh.isEmpty()) listOf(reading) else fresh }
             expiredStrikes = 0
@@ -244,6 +270,8 @@ class GlucoseRepositoryImpl(
 
     private companion object {
         const val DISPLAY_WINDOW_MS = 24L * 60 * 60 * 1000   // Anzeige-Fenster fuer den Verlauf
+        const val DAY_MS = 24L * 60 * 60 * 1000
+        const val PRUNE_EVERY_MS = 60L * 60_000L       // Aufbewahrung hoechstens stuendlich pruefen
         const val HISTORY_REFRESH_MS = 30L * 60_000L   // sparsamer Modus: Verlauf alle 30 min
         const val RETRY_BASE_MS = 45_000L         // erster Wiederholversuch nach Fehler, dann verdoppelnd
         const val SETTINGS_SETTLE_MS = 1_500L     // Regler zur Ruhe kommen lassen

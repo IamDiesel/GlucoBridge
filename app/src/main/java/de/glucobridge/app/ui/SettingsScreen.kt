@@ -1,6 +1,7 @@
 package de.glucobridge.app.ui
 
 import android.Manifest
+import android.app.DatePickerDialog
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
@@ -36,6 +37,7 @@ import androidx.compose.material3.ScrollableTabRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -61,7 +63,9 @@ import de.glucobridge.domain.PollInterval
 import de.glucobridge.domain.WearHistoryMode
 import de.glucobridge.domain.WearMode
 import de.glucobridge.domain.WearUrgency
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import java.util.Calendar
 import kotlin.math.roundToInt
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -81,7 +85,7 @@ fun SettingsScreen(vm: GlucoseViewModel, modifier: Modifier = Modifier) {
             1 -> PullTab(vm, Modifier.fillMaxSize())
             2 -> PushTab(vm, Modifier.fillMaxSize())
             3 -> AlarmTab(vm, Modifier.fillMaxSize())
-            else -> ExportSettingsTab(Modifier.fillMaxSize())
+            else -> ExportSettingsTab(vm, Modifier.fillMaxSize())
         }
     }
 }
@@ -588,7 +592,8 @@ private fun AlarmTab(vm: GlucoseViewModel, modifier: Modifier = Modifier) {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun ExportSettingsTab(modifier: Modifier = Modifier) {
+private fun ExportSettingsTab(vm: GlucoseViewModel, modifier: Modifier = Modifier) {
+    val settings by vm.settings.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val container = remember { (context.applicationContext as GlucoBridgeApp).container }
     val store = remember { container.exportSettingsStore }
@@ -612,28 +617,158 @@ private fun ExportSettingsTab(modifier: Modifier = Modifier) {
 
     fun persist(next: ExportSettings) { cfg = next; store.save(next) }
 
+    // Was gespeichert ist / wie viel im gewaehlten Zeitraum liegt. "reload" stoesst ein Neuzaehlen an.
+    var reload by remember { mutableStateOf(0) }
+    var stored by remember { mutableStateOf<ExportManager.Stored?>(null) }
+    var inRange by remember { mutableStateOf<Int?>(null) }
+    LaunchedEffect(cfg.rangeHours, cfg.customFromMs, cfg.customToMs, settings.historyRetentionDays, reload) {
+        stored = runCatching { manager.stored() }.getOrNull()
+        inRange = runCatching { manager.count(cfg) }.getOrNull()
+    }
+    var confirmClear by remember { mutableStateOf(false) }
+    var pendingRetention by remember { mutableStateOf<Int?>(null) }
+
     fun doExport(fmt: ExportManager.Format) {
         scope.launch {
-            val rd = manager.readings(cfg.rangeHours)
-            if (rd.isEmpty()) { status = "Kein Verlauf im gewählten Zeitraum."; return@launch }
-            val intent = manager.shareIntent(fmt, manager.format(fmt, rd))
-            context.startActivity(Intent.createChooser(intent, "Export teilen"))
-            status = "${rd.size} Werte als ${fmt.name} exportiert."
+            runCatching {
+                val rd = manager.readings(cfg)
+                if (rd.isEmpty()) { status = "Kein Verlauf im gewählten Zeitraum."; return@launch }
+                val intent = manager.shareIntent(fmt, rd)
+                context.startActivity(Intent.createChooser(intent, "Export teilen"))
+                status = "${rd.size} Werte als ${fmt.name} exportiert."
+            }.onFailure { status = "Export-Fehler: ${it.message}" }
+        }
+    }
+
+    /** Datum waehlen (System-Dialog); liefert den Tagesbeginn in lokaler Zeit. */
+    fun pickDate(initialMs: Long, onPicked: (Long) -> Unit) {
+        val cal = Calendar.getInstance().apply { timeInMillis = if (initialMs > 0L) initialMs else System.currentTimeMillis() }
+        runCatching {
+            DatePickerDialog(
+                context,
+                { _, y, m, d ->
+                    val c = Calendar.getInstance()
+                    c.clear()
+                    c.set(y, m, d)
+                    onPicked(c.timeInMillis)
+                },
+                cal.get(Calendar.YEAR), cal.get(Calendar.MONTH), cal.get(Calendar.DAY_OF_MONTH)
+            ).show()
         }
     }
 
     Column(modifier.verticalScroll(rememberScrollState()).padding(20.dp)) {
-        SectionTitle("Zeitraum für Datei-Export")
+        SectionTitle("Gespeicherter Verlauf")
+        Text(
+            stored?.let { st ->
+                val oldest = st.oldestEpochMillis
+                if (st.count == 0 || oldest == null) "Noch keine Werte gespeichert."
+                else "${st.count} Werte seit ${dayLabel(oldest)}."
+            } ?: "…",
+            style = MaterialTheme.typography.bodyLarge
+        )
+        Text(
+            "Jeder abgerufene Wert wird auf dem Handy gespeichert, unabhängig vom 24-h-Diagramm. " +
+                "Beim Abmelden wird der Verlauf gelöscht.",
+            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Spacer(Modifier.height(12.dp))
+        Text("Aufbewahren", style = MaterialTheme.typography.bodyLarge)
+        Spacer(Modifier.height(4.dp))
         Row(modifier = Modifier.horizontalScroll(rememberScrollState())) {
-            listOf(6, 12, 24, 72, 168).forEach { h ->
+            RETENTION_DAYS.forEach { days ->
+                FilterChip(
+                    selected = settings.historyRetentionDays == days,
+                    onClick = {
+                        val current = settings.historyRetentionDays
+                        // Kuerzer als bisher loescht aeltere Werte -> vorher nachfragen.
+                        val shorter = days > 0 && (current == 0 || days < current)
+                        if (shorter) pendingRetention = days
+                        else vm.updateSettings { it.copy(historyRetentionDays = days) }
+                    },
+                    label = { Text(retentionLabel(days)) }
+                )
+                Spacer(Modifier.width(6.dp))
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+        OutlinedButton(
+            onClick = { confirmClear = true },
+            colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error)
+        ) { Text("Verlauf jetzt löschen") }
+
+        pendingRetention?.let { days ->
+            AlertDialog(
+                onDismissRequest = { pendingRetention = null },
+                title = { Text("Aufbewahrung verkürzen?") },
+                text = { Text("Alle Werte, die älter als ${retentionLabel(days)} sind, werden sofort und endgültig gelöscht.") },
+                confirmButton = {
+                    TextButton(onClick = {
+                        pendingRetention = null
+                        vm.updateSettings { it.copy(historyRetentionDays = days) }
+                        scope.launch { delay(800); reload++ }
+                    }) { Text("Löschen", color = MaterialTheme.colorScheme.error) }
+                },
+                dismissButton = { TextButton(onClick = { pendingRetention = null }) { Text("Abbrechen") } }
+            )
+        }
+        if (confirmClear) {
+            AlertDialog(
+                onDismissRequest = { confirmClear = false },
+                title = { Text("Verlauf löschen?") },
+                text = {
+                    Text(
+                        "Alle gespeicherten Werte werden endgültig gelöscht. Anmeldung und Einstellungen " +
+                            "bleiben. Was der Server noch liefert (etwa die letzten 12 h), kommt beim " +
+                            "nächsten Abruf wieder."
+                    )
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        confirmClear = false
+                        scope.launch { vm.clearHistory().join(); reload++; status = "Verlauf gelöscht." }
+                    }) { Text("Löschen", color = MaterialTheme.colorScheme.error) }
+                },
+                dismissButton = { TextButton(onClick = { confirmClear = false }) { Text("Abbrechen") } }
+            )
+        }
+
+        Spacer(Modifier.height(24.dp))
+
+        SectionTitle("Zeitraum für Export")
+        Row(modifier = Modifier.horizontalScroll(rememberScrollState())) {
+            EXPORT_RANGES_H.forEach { h ->
                 FilterChip(
                     selected = cfg.rangeHours == h,
-                    onClick = { persist(cfg.copy(rangeHours = h)) },
+                    onClick = {
+                        if (h == ExportSettings.RANGE_CUSTOM && cfg.customFromMs <= 0L) {
+                            // Vorbelegung: die letzten 7 Tage
+                            val today = startOfToday()
+                            persist(cfg.copy(rangeHours = h, customFromMs = today - 6 * 86_400_000L, customToMs = today))
+                        } else persist(cfg.copy(rangeHours = h))
+                    },
                     label = { Text(rangeLabel(h)) }
                 )
                 Spacer(Modifier.width(6.dp))
             }
         }
+        if (cfg.rangeHours == ExportSettings.RANGE_CUSTOM) {
+            Spacer(Modifier.height(8.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                OutlinedButton(onClick = { pickDate(cfg.customFromMs) { persist(cfg.copy(customFromMs = it)) } }) {
+                    Text("Von ${dayLabel(cfg.customFromMs)}")
+                }
+                Spacer(Modifier.width(8.dp))
+                OutlinedButton(onClick = { pickDate(cfg.customToMs) { persist(cfg.copy(customToMs = it)) } }) {
+                    Text("Bis ${dayLabel(cfg.customToMs)}")
+                }
+            }
+        }
+        Spacer(Modifier.height(6.dp))
+        Text(
+            inRange?.let { "$it Werte im gewählten Zeitraum. Gilt für Datei-Export, Health Connect und Nightscout." } ?: "…",
+            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
 
         Spacer(Modifier.height(24.dp))
 
@@ -673,7 +808,7 @@ private fun ExportSettingsTab(modifier: Modifier = Modifier) {
                 scope.launch {
                     if (!hc.available()) { status = "Health Connect nicht verfügbar."; return@launch }
                     if (!hc.hasPermission()) { status = "Bitte zuerst oben freigeben."; return@launch }
-                    val rd = manager.readings(cfg.rangeHours)
+                    val rd = manager.readings(cfg)
                     if (rd.isEmpty()) { status = "Kein Verlauf im gewählten Zeitraum."; return@launch }
                     runCatching { hc.write(rd) }
                         .onSuccess { status = "$it Werte nach Health Connect geschrieben." }
@@ -712,7 +847,7 @@ private fun ExportSettingsTab(modifier: Modifier = Modifier) {
             onClick = {
                 scope.launch {
                     if (cfg.nightscoutUrl.isBlank()) { status = "Bitte Nightscout-URL angeben."; return@launch }
-                    val rd = manager.readings(cfg.rangeHours)
+                    val rd = manager.readings(cfg)
                     if (rd.isEmpty()) { status = "Kein Verlauf im gewählten Zeitraum."; return@launch }
                     uploader.upload(cfg.nightscoutUrl, secret, rd)
                         .onSuccess { status = "$it Werte zu Nightscout hochgeladen." }
@@ -729,7 +864,27 @@ private fun ExportSettingsTab(modifier: Modifier = Modifier) {
     }
 }
 
+private val EXPORT_RANGES_H = listOf(
+    6, 12, 24, 72, 168, 720, 2160, ExportSettings.RANGE_ALL, ExportSettings.RANGE_CUSTOM
+)
+private val RETENTION_DAYS = listOf(30, 90, 365, 0)   // 0 = alles behalten
+
+private fun retentionLabel(days: Int): String = when (days) {
+    0 -> "Alles"
+    365 -> "1 Jahr"
+    else -> "$days Tage"
+}
+
+private fun dayLabel(ms: Long): String =
+    if (ms <= 0L) "–" else java.text.SimpleDateFormat("dd.MM.yyyy", java.util.Locale.getDefault()).format(java.util.Date(ms))
+
+private fun startOfToday(): Long = Calendar.getInstance().apply {
+    set(Calendar.HOUR_OF_DAY, 0); set(Calendar.MINUTE, 0); set(Calendar.SECOND, 0); set(Calendar.MILLISECOND, 0)
+}.timeInMillis
+
 private fun rangeLabel(h: Int): String = when {
+    h == ExportSettings.RANGE_ALL -> "Alles"
+    h == ExportSettings.RANGE_CUSTOM -> "Eigener"
     h < 24 -> "${h}h"
     h == 24 -> "24h"
     else -> "${h / 24}d"

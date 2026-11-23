@@ -68,7 +68,10 @@ data class Settings(
     val alarmRepeatMin: Int = 15,
     /** Wo alarmiert wird - unabhaengig schaltbar (auch nur Uhr oder nur Handy). */
     val alarmOnPhone: Boolean = true,
-    val alarmOnWatch: Boolean = true
+    val alarmOnWatch: Boolean = true,
+    // ===== VERLAUF =====
+    /** Gespeicherten Verlauf so viele Tage aufbewahren; 0 = alles behalten (bisheriges Verhalten). */
+    val historyRetentionDays: Int = 0
 )
 
 /**
@@ -212,6 +215,12 @@ interface SessionStore {
 interface HistoryStore {
     suspend fun upsertAll(readings: List<GlucoseReading>)
     suspend fun since(sinceEpochMillis: Long): List<GlucoseReading>
+    suspend fun between(fromEpochMillis: Long, toEpochMillis: Long): List<GlucoseReading>
+    suspend fun countBetween(fromEpochMillis: Long, toEpochMillis: Long): Int
+    /** Aeltester gespeicherter Zeitstempel, null wenn leer. */
+    suspend fun oldestTimestamp(): Long?
+    /** Aufbewahrung: alles vor dem Stichtag entfernen. */
+    suspend fun deleteOlderThan(cutoffEpochMillis: Long)
     suspend fun clear()
 }
 
@@ -245,6 +254,8 @@ interface GlucoseRepository {
      * Abruf ein Intervall vergangen ist. Rueckgabe: Millisekunden bis zum naechsten faelligen Abruf.
      */
     suspend fun pollIfDue(): Long
+    /** Gespeicherten Verlauf loeschen (Sitzung und Einstellungen bleiben). */
+    suspend fun clearHistory()
     fun updateSettings(transform: (Settings) -> Settings)
 }
 
