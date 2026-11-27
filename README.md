@@ -24,6 +24,8 @@ Genau diese Lücke — Interoperabilität **ohne** Entkopplung von der offiziell
 - **Nur eigene Daten / eigenes Konto.** Alles bleibt **lokal** (Session Keystore-verschlüsselt,
   kein Upload; keine Passwörter/Token in Logs).
 - **Keine herstellerspezifischen Artefakte im Repo** (git-ignoriert), **keine** Reproduktions-Anleitung.
+- **Der öffentliche Stand berechnet keine Insulindosen.** Das Tagebuch dokumentiert Mahlzeiten und
+  Insulin; eine Dosis-Rechnung ist hier nicht enthalten (nur eine leere Schnittstelle).
 - **Marken** gehören ihren Inhabern; keine Verbindung/Billigung. Nutzung „wie besehen" (as-is), auf eigenes Risiko.
 
 ## Funktionen
@@ -38,10 +40,55 @@ Genau diese Lücke — Interoperabilität **ohne** Entkopplung von der offiziell
 - Einstellungen in Reitern: Allgemein (Zielbereich, Einheit, Datenquelle), Trend, Abruf, Uhr, Alarm, Export.
 - Abruf im Hintergrund (Dienst mit dauerhafter Benachrichtigung, Autostart), Wert in Statusleiste und
   auf dem Sperrbildschirm; optionale Akkuspar-Modi – getrennt für den Abruf vom Server und den Push zur Uhr.
-- Alarme für Unter- und Überzucker, einzeln schaltbar für Handy und Uhr.
+- Alarme für Unter- und Überzucker, einzeln schaltbar für Handy und Uhr; dazu ein Alarm, wenn in
+  riskanter Lage keine Werte mehr kommen.
+- **Sensorstörungen:** vom Server nachträglich korrigierte Werte und kurze Einbrüche mit sofortiger
+  Erholung werden bereinigt, mögliche Fehlalarme gekennzeichnet und nachträglich bearbeitbar; bei
+  ausbleibenden Werten überbrückt die Vorschau (siehe „Sensorstörungen, Fehlalarme und Wertelücken").
 - Pixel Watch: App mit Verlaufskurve (Cursor per Tippen oder Krone, auch auf die Vorschau, Zeitraum
   6/3/1 h, Start- und Endzeit), Tile (Kachel) mit Mini-Kurve, Complication (Zifferblatt) – via
   Wearable Data Layer; Tile & Complication öffnen beim Antippen die Watch-App.
+- **Tagebuch** (eigener Bereich über die untere Leiste, getrennt vom Glukose-Teil): Mahlzeiten mit
+  Positionen und Kohlenhydraten, Bolus und Basal eintragen; gespeicherte Mahlzeiten mit einem Tipp;
+  Start „Neu“ mit vier Einstiegen (Foto, Gericht, Strichcode, Suchen) und den Favoriten zur Tageszeit
+  bzw. den zuletzt gegessenen Mahlzeiten; Lebensmittel und Gerichte tragen Marken (Morgens, Mittags,
+  Abends, Snacks, Getränke) und werden unter „Lebensmittel“ verwaltet;
+  Favoriten und eine eigene Datenbank aller verwendeten Lebensmittel; alles nachträglich bearbeitbar;
+  eigene Einstellungen (Tageszeiten, Insuline). Daten bleiben lokal (Dateien im App-Speicher).
+  - Lebensmittel per Strichcode (Kamera, über den Code-Scanner der Play-Dienste – ohne Kamera-Berechtigung)
+    oder Suchtext bei [Open Food Facts](https://openfoodfacts.org) nachschlagen; Treffer landen in der
+    eigenen Datenbank, ein schon bekannter Strichcode braucht keine Abfrage mehr. Abgefragt wird nur auf
+    Tippen; gesendet wird nur der Strichcode bzw. der Suchtext. Lebensmitteldaten: Open Food Facts (ODbL),
+    von Freiwilligen gepflegt – Angaben mit der Packung vergleichen.
+    Dazu ein Knopf „Bei Google nachsehen“: öffnet nur den Browser mit dem Suchtext, übernommen wird
+    nichts.
+  - Übernahme vorhandener Einträge aus einem Snaq-Bericht (.xlsx) oder einem LibreView-Export (.csv, nur
+    die selbst eingetragenen Kohlenhydrate und Insulingaben): erst Vorschau, dann speichern; doppelte
+    Einträge zwischen den Quellen werden zusammengeführt, Unklares wird gezeigt statt geraten.
+  - Foto zur Mahlzeit (Kamera-App des Geräts, die App braucht keine Kamera-Berechtigung; gespeichert im
+    privaten Speicher). Auf Geräten mit Gemini Nano erkennt die App die Lebensmittel auf dem Foto direkt
+    auf dem Gerät (ML Kit GenAI Prompt API, Beta) – das Bild verlässt das Gerät nicht. Erkannt werden
+    Namen, grobe Mengen und der Zustand (roh/gegart); jede Position bekommt ihren Wert selbsttätig aus
+    der eigenen Datenbank oder dem Bundeslebensmittelschlüssel und bleibt änderbar. Findet sich dort
+    nichts Sicheres, steht der Schätzwert des Modells in der Position – rot gekennzeichnet, mit eigenem
+    Anteil in der Summe: Schätzungen sind zu prüfen. Abschaltbar beim Bauen: `glucobridge.photo=false` in
+    `gradle.properties`.
+  - Bundeslebensmittelschlüssel (BLS) als Nachschlagetabelle für Unverpacktes: die App holt den Datensatz
+    auf Tippen beim Max Rubner-Institut (blsdb.de) – oder liest eine selbst geladene Datei – und legt
+    Namen und Hauptnährwerte lokal ab; danach ohne Internet durchsuchbar, unabhängig von Schreibweise und
+    Mehrzahl („Brokkoli“ findet „Broccoli“). Der Datensatz liegt nicht im
+    Repo und steckt nicht in der App. Quelle: Max Rubner-Institut (2025): Bundeslebensmittelschlüssel
+    (BLS), Version 4.0. Karlsruhe. DOI: 10.25826/Data20251217-134202-0. Lizenz: CC BY 4.0.
+  - Freie Notizen mit Zeit; Mahlzeiten und Insulin als Marken im Glukose-Diagramm (abschaltbar, auch am
+    Cursor); Tagebuch-Export als CSV und als Nightscout-Behandlungen (JSON).
+  - Auswertung: zu jeder Mahlzeit wird der Glukoseverlauf bis 4 h danach festgehalten. Daraus entsteht eine
+    Erfahrungskurve („so verlief es nach ähnlichen Mahlzeiten bisher": Mitte und Band), dazu eine
+    Selbstprüfung, wie gut sie trifft, und eine Liste deutlicher Anstiege ohne Eintrag. Das ist Rückschau,
+    keine Vorhersage für eine bestimmte Insulinmenge.
+- Versuch: Die Uhr meldet Zustand (ruhig / Training / schläft), Puls und Schritte ans Handy; der Reiter
+  „Uhr" schreibt mit, was wann ankommt. Daraus entstehen Bewegungs-Einträge im Tagebuch (Training, Schlaf,
+  zügiges Gehen aus dem Schrittzähler), sichtbar in der Tagesliste und als Balken im Glukose-Diagramm.
+  Vorschau und Alarme nutzen das noch nicht.
 - Export der eigenen Werte: CSV, FHIR-JSON, Nightscout (Datei + Upload) und
   Health Connect (Google Health) — pro Ziel opt-in, Zeitraum frei wählbar.
 
@@ -70,7 +117,37 @@ Alles in diesem Abschnitt wird lokal auf dem Handy berechnet; die Uhr zeigt nur 
   die App jede Minute abrufen (Reiter „Abruf", abschaltbar).
 - **Diagnose Sensor-Pfeil:** Der Reiter „Trend" zählt, welchen Pfeil die Datenquelle tatsächlich liefert.
 
-Die Logik liegt IP-frei in `:domain` (`Trend.kt`) und ist mit Unit-Tests abgedeckt:
+## Sensorstörungen, Fehlalarme und Wertelücken
+
+Ein Sensor liefert nicht nur Stoffwechsel: Druck auf den Sensor (z. B. im Liegen) lässt den Wert kurz
+einbrechen, und in schnellen Phasen meldet er manchmal minutenlang gar nichts. Grundsatz der App:
+**Alarme werden nie automatisch unterdrückt, der aktuelle Wert ist immer der gemessene.** Bereinigt
+wird nur, was zurückliegt – und jede Kennzeichnung ist ein Hinweis, kein Befund.
+
+- **Korrektur durch den Server:** Liefert der Server für eine Zeit später einen Verlauf, der dem
+  damaligen Live-Wert um mindestens 15 mg/dL widerspricht, gilt der Verlaufswert – für Diagramm,
+  Vorschau-Ausschnitt, Kennzahlen, Pfeil, Vorschau und das Lernen. Die ersetzten Messwerte bleiben im
+  Vorschau-Ausschnitt als hohle Punkte sichtbar.
+- **Einbruch mit sofortiger Erholung:** Fällt der Wert binnen Minuten um mindestens 20 mg/dL und ist
+  binnen 20 Minuten wieder am Vorniveau, lassen Pfeil und Vorschau den Einbruch aus – schon bevor
+  der Server korrigiert. Greift erst nach der Erholung, nie während des Abfalls.
+- **Kennzeichnung:** Ein sehr schneller Abfall wird in Anzeige und Alarmtext als „kann echt sein
+  oder Druck auf dem Sensor – im Zweifel blutig messen" markiert. Alarmiert wird trotzdem.
+- **Rückfrage und Nachbearbeitung:** Nach einem Tief, das vermutlich ein Fehlalarm war, fragt die
+  Hauptansicht mit Vorschau (gemessen gegen korrigiert) nach: *Fehlalarm* oder *war echt*. „War
+  echt" stellt die Messwerte wieder her. Unter „Tief-Ereignisse bearbeiten" lassen sich alle Tiefs
+  der letzten 14 Tage nachträglich einordnen – auch solche, die der Server nicht korrigiert hat.
+- **Keine neuen Werte:** Stellt ein Abruf fest, dass seit mindestens 3 Minuten nichts Neues kam,
+  zeigt die App den letzten Wert mit Alter, den Grund (Sensor meldet nichts / keine Verbindung) und
+  bis 15 Minuten eine Schätzung aus der Vorschau samt Extremfall. War die Lage riskant (fallend mit
+  der Tief-Grenze in Reichweite oder schon im Tief), ruft sie jede Minute ab und alarmiert nach
+  5 Minuten auf Handy und Uhr („Keine Werte seit … min – bitte blutig messen"; abschaltbar,
+  längstens eine Stunde). Nach der Lücke wird der Verlauf sofort nachgeladen.
+- **Export:** enthält immer die gemessenen Werte, nicht die bereinigten.
+
+Schalter dazu im Reiter „Alarm". Die Bereinigung lässt sich abschalten.
+
+Die Logik liegt IP-frei in `:domain` (`Trend.kt`, `Sensor.kt`) und ist mit Unit-Tests abgedeckt:
 
 ```bash
 ./gradlew :domain:test
@@ -154,9 +231,11 @@ Multi-Modul, Clean Architecture / MVVM, manuelle Constructor-DI, Coroutines/Flow
 :core:model       Domänenmodelle
 :core:glucose-api SPI: GlucoseSource (stabile, IP-freie Grenze)
 :domain           Ports (Repository/Session/History/Settings), Zustandsmodell, Abruf-/Push-/Alarm-Regeln,
-                  Trendpfeil + Vorschau (reines Kotlin, getestet)
+                  Trendpfeil + Vorschau, Sensorstörungen + Wertelücken, Tagebuch-Modelle + Speicherformat,
+                  Übernahme (Snaq, LibreView), Diagramm-Marken, Tagebuch-Export
+                  (reines Kotlin, getestet)
 :data:source-rest offene REST-Quelle
-:data:repository  Quellenauswahl + Repository-Implementierung
+:data:repository  Quellenauswahl + Repository-Implementierung, Tagebuch-Bestand (Dateien), xlsx-Leser
 :data:source-ale  (git-ignoriert) — NICHT im Repo
 ```
 

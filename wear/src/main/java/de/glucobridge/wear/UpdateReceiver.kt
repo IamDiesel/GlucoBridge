@@ -15,6 +15,11 @@ import de.glucobridge.wear.tile.GlucoseTileService
  */
 class UpdateReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
+        // Anmeldungen bei Health Services ueberleben weder Neustart noch Update. Schlaegt das hier fehl
+        // (kurz nach dem Start kann Health Services traege sein), holt es der naechste Glukosewert nach.
+        if (intent.action == Intent.ACTION_BOOT_COMPLETED || intent.action == Intent.ACTION_MY_PACKAGE_REPLACED) {
+            runCatching { ActivityMonitor.ensureRegistered(context, force = true) }
+        }
         if (intent.action != Intent.ACTION_MY_PACKAGE_REPLACED) return
         Log.i("GlucoTile", "App aktualisiert -> Kachel und Complications neu anfordern")
         runCatching { TileService.getUpdater(context).requestUpdate(GlucoseTileService::class.java) }

@@ -89,6 +89,29 @@ class WatchForecast(
 
 /** Stuetzstellen der Vorschau in Minuten und Breite des Zukunfts-Bereichs in den Kurven. */
 internal val FC_MINUTES = intArrayOf(5, 10, 15)
+
+/** Ab hier gilt "keine neuen Werte" (der Sensor liefert sonst jede Minute). */
+internal const val GAP_NOTICE_MIN = 3.0
+/** So beginnt der Titel des Alarms "keine Werte" vom Handy (siehe GlucoseAlerter in :app). */
+internal const val GAP_ALARM_TITLE = "Keine Werte"
+
+/**
+ * Ueberbrueckung bei ausbleibenden Werten: Linie [points] (5/10/15 min) der Vorschau, [elapsedMin] Minuten
+ * nach dem letzten Wert; null jenseits von 15 min.
+ */
+internal fun WatchForecast.at(points: IntArray, elapsedMin: Double): Int? {
+    if (elapsedMin < 0.0 || elapsedMin > FC_MINUTES.last() || points.size != FC_MINUTES.size) return null
+    var t0 = 0.0
+    var v0 = anchorValue.toDouble()
+    for (i in points.indices) {
+        val t1 = FC_MINUTES[i].toDouble()
+        val v1 = points[i].toDouble()
+        if (elapsedMin <= t1) return Math.round(v0 + (elapsedMin - t0) / (t1 - t0) * (v1 - v0)).toInt()
+        t0 = t1
+        v0 = v1
+    }
+    return points.last()
+}
 internal const val FC_FUTURE_MIN = 17f
 /** Hoechstens dieser Anteil der Kurvenbreite gehoert dem Verlauf, wenn eine Vorschau gezeichnet wird. */
 internal const val FC_MAX_HISTORY_FRACTION = 0.86f

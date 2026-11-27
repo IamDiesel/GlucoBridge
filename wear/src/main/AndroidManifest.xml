@@ -8,6 +8,16 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
 
+    <!-- Bewegung und Training ans Handy melden (Health Services, siehe ActivityMonitor.kt):
+         Zustand/Schritte, Puls (ab Wear OS 6 die feinere Erlaubnis), Puls im Hintergrund,
+         und Neuanmeldung nach einem Neustart der Uhr. -->
+    <uses-permission android:name="android.permission.ACTIVITY_RECOGNITION" />
+    <uses-permission android:name="android.permission.BODY_SENSORS" android:maxSdkVersion="35" />
+    <uses-permission android:name="android.permission.health.READ_HEART_RATE" />
+    <uses-permission android:name="android.permission.BODY_SENSORS_BACKGROUND" android:maxSdkVersion="35" />
+    <uses-permission android:name="android.permission.health.READ_HEALTH_DATA_IN_BACKGROUND" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+
     <application
         android:allowBackup="false"
         android:icon="@mipmap/ic_launcher"
@@ -41,14 +51,22 @@
             android:theme="@style/AppTheme"
             android:turnScreenOn="true" />
 
-        <!-- Nach App-Update: Kachel und Complications neu anfordern -->
+        <!-- Nach App-Update: Kachel und Complications neu anfordern.
+             Nach Update und Neustart: Anmeldung bei Health Services erneuern. -->
         <receiver
             android:name=".UpdateReceiver"
             android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
             </intent-filter>
         </receiver>
+
+        <!-- Health Services ruft diesen Dienst im Hintergrund auf (Zustand, Puls, Schritte) -->
+        <service
+            android:name=".ActivityListenerService"
+            android:exported="true"
+            android:permission="com.google.android.wearable.healthservices.permission.PASSIVE_DATA_BINDING" />
 
         <!-- Data-Layer-Listener: aktualisiert Cache + Tile + Complication -->
         <service

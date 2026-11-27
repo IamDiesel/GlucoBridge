@@ -36,6 +36,18 @@ android {
     }
 }
 
+// Foto-Erkennung auf dem Geraet (ML Kit GenAI Prompt API, Stand: Beta) - ABSCHALTBAR:
+// mit glucobridge.photo=false in gradle.properties werden die Quelle (src/photo) und die Abhaengigkeit
+// nicht gebaut. Die App laedt die Erkennung nur per Klassenname und kommt ohne sie aus.
+val photoEnabled = providers.gradleProperty("glucobridge.photo").orNull != "false"
+if (photoEnabled) {
+    // Mit dem eingebauten Kotlin von AGP 9 werden zusaetzliche Kotlin-Ordner nur uebersetzt, wenn sie am
+    // kotlin-Teil des Quellsatzes haengen (am java-Teil werden .kt-Dateien stillschweigend uebergangen).
+    android.sourceSets.named("main") {
+        kotlin.directories += "src/photo/java"
+    }
+}
+
 dependencies {
     // --- Projekt-Module ---
     implementation(project(":domain"))
@@ -47,12 +59,24 @@ dependencies {
     if (rootProject.file("data/source-ale/build.gradle.kts").exists()) {
         implementation(project(":data:source-ale"))
     }
+    // Privates Dosis-Modul (git-ignoriert): nur wenn lokal vorhanden; sonst zeigt die App keine Rechnung
+    if (rootProject.file("feature/dosing/build.gradle.kts").exists()) {
+        implementation(project(":feature:dosing"))
+    }
 
     // --- Async ---
     implementation(libs.kotlinx.coroutines.android)
 
     // --- Wear OS (Data Layer, Handy-seitiger Push) ---
     implementation(libs.play.services.wearable)
+
+    // --- Tagebuch: Strichcode lesen (Code-Scanner der Play-Dienste, ohne Kamera-Berechtigung) ---
+    implementation(libs.play.services.code.scanner)
+
+    // --- Tagebuch: Lebensmittel auf einem Foto erkennen (abschaltbar, siehe oben) ---
+    if (photoEnabled) {
+        implementation(libs.mlkit.genai.prompt)
+    }
 
     // --- Sicherheit (verschluesselte Session) ---
     implementation(libs.androidx.security.crypto)

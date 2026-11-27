@@ -37,6 +37,8 @@ class GlucoseWearListenerService : WearableListenerService() {
             }
         }
         if (changed) {
+            // Regelmaessiger Anlass, um die Anmeldung fuer Bewegung/Training zu pruefen (billig, wenn sie steht).
+            runCatching { ActivityMonitor.ensureRegistered(this) }
             runCatching { TileService.getUpdater(this).requestUpdate(GlucoseTileService::class.java) }
             requestComplicationUpdates(this)
         }

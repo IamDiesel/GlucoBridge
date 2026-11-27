@@ -92,13 +92,9 @@ class MainActivity : ComponentActivity(), DataClient.OnDataChangedListener {
                 )
             }
         }
-        // Fuer die Alarm-Benachrichtigung der Uhr (die Vibration kommt auch ohne diese Erlaubnis).
-        if (android.os.Build.VERSION.SDK_INT >= 33 &&
-            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
-            android.content.pm.PackageManager.PERMISSION_GRANTED
-        ) {
-            runCatching { requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 1) }
-        }
+        // Erlaubnisse nacheinander erfragen: Benachrichtigung (fuer den Uhr-Alarm; die Vibration kommt
+        // auch ohne), dann koerperliche Aktivitaet, Puls und Puls im Hintergrund (Bewegung ans Handy melden).
+        requestNextPermission()
         // Zurueckwischen soll sich immer gleich verhalten. Vom App-Menue gestartet legt das System die
         // App beim Zurueckwischen nur in den Hintergrund; von der Kachel gestartet hat es sie dagegen
         // BEENDET - und genau nach diesem Weg blieb die Kachel schwarz. Deshalb hier immer: in den
@@ -111,10 +107,31 @@ class MainActivity : ComponentActivity(), DataClient.OnDataChangedListener {
         setContent { WearApp(glucose, alarm, notificationsOff, nowMs) }
     }
 
+    // In diesem App-Start schon erfragte Erlaubnisse - jede hoechstens einmal.
+    private val askedPermissions = HashSet<String>()
+
+    private fun requestNextPermission() {
+        val notifications = android.Manifest.permission.POST_NOTIFICATIONS
+        val next = if (android.os.Build.VERSION.SDK_INT >= 33 && notifications !in askedPermissions &&
+            checkSelfPermission(notifications) != android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) notifications else ActivityMonitor.nextMissingPermission(this, askedPermissions)
+        if (next == null) return
+        askedPermissions.add(next)
+        runCatching { requestPermissions(arrayOf(next), 1) }
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        // Mit jeder neuen Erlaubnis die Anmeldung erneuern, dann die naechste erfragen.
+        runCatching { ActivityMonitor.ensureRegistered(this, force = true) }
+        requestNextPermission()
+    }
+
     override fun onResume() {
         super.onResume()
         ticker.removeCallbacks(tick)
         tick.run()
+        runCatching { ActivityMonitor.ensureRegistered(this) }
         alarm = runCatching { WatchAlarm.last(this) }.getOrNull()
         notificationsOff = runCatching {
             !getSystemService(android.app.NotificationManager::class.java).areNotificationsEnabled()
@@ -291,9 +308,28 @@ private fun WearApp(
                             color = if (stale) Color(0xFFFFCA28) else Color.White,
                             fontSize = 13.sp
                         )
-                        if (alarm != null) {
+                        // Keine neuen Werte: mit der Vorschau ueberbruecken, solange sie reicht (15 min).
+                        val gapMin = if (data.ts > 0L) (nowMs - data.ts) / 60_000.0 else 0.0
+                        // Nur solange das Handy "keine Werte" gemeldet hat: das blosse Alter genuegt nicht,
+                        // zwischen zwei Pushes altert jeder Wert.
+                        val gapAlarm = alarm != null && alarm.title.startsWith(GAP_ALARM_TITLE)
+                        val bridge = data.forecast?.takeIf { gapAlarm && it.anchorTs == data.ts && gapMin >= GAP_NOTICE_MIN }
+                        val bridgeLo = bridge?.at(bridge.lo, gapMin)
+                        val bridgeHi = bridge?.at(bridge.hi, gapMin)
+                        if (bridge != null && bridgeLo != null && bridgeHi != null) {
+                            val worst = bridge.extreme?.let { bridge.at(it, gapMin) }
                             Text(
-                                text = "Alarm ${hhmm(alarm.at)} · ${if (alarm.isLow) "Unterzucker" else "Überzucker"}",
+                                text = "geschätzt ${formatVal(bridgeLo, data.unit)}–${formatVal(bridgeHi, data.unit)}" +
+                                    (if (worst != null) " · extrem ${formatVal(worst, data.unit)}" else ""),
+                                color = Color(0xFFFFCA28),
+                                fontSize = 12.sp
+                            )
+                        }
+                        if (alarm != null) {
+                            // Art des Alarms aus dem Titel ("Unterzucker: …", "Keine Werte seit … min").
+                            val what = alarm.title.substringBefore(':').ifBlank { if (alarm.isLow) "Unterzucker" else "Überzucker" }
+                            Text(
+                                text = "Alarm ${hhmm(alarm.at)} · $what",
                                 color = if (alarm.isLow) Color(0xFFEF5350) else Color(0xFFFFCA28),
                                 fontSize = 12.sp
                             )

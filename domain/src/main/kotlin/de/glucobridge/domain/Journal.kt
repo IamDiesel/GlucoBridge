@@ -1,0 +1,456 @@
+package de.glucobridge.domain
+
+import kotlin.math.exp
+
+/*
+ * TAGEBUCH (reine Logik, ohne Android): Lebensmittel, Mahlzeiten, Vorlagen, Insulin, Bewegung und die
+ * Therapie-Einstellungen des Nutzers. Getrennt vom Glukose-Teil: eigene Modelle, eigener Speicher.
+ *
+ * Alle Therapie-Groessen (Faktoren, Zielwert, Wirkdauer) traegt der Nutzer selbst ein. Die Berechnung
+ * eines Insulin-Vorschlags liegt NICHT hier, sondern hinter [DoseSuggester] in einem privaten Modul.
+ */
+
+enum class DayPart(val label: String) { MORNING("morgens"), NOON("mittags"), EVENING("abends") }
+
+enum class FoodSource { OWN, BARCODE, BLS, PHOTO, IMPORT }
+
+/** Marke an einem Lebensmittel oder Gericht: wozu es passt. Mehrere moeglich; die ersten drei haengen an der Uhrzeit. */
+enum class MealTag(val label: String) {
+    MORNING("Morgens"), NOON("Mittags"), EVENING("Abends"), SNACK("Snacks"), DRINK("Getränke");
+
+    companion object {
+        fun parse(text: String): Set<MealTag> =
+            text.split(',').mapNotNull { name -> entries.firstOrNull { it.name == name.trim() } }.toSet()
+        fun text(tags: Set<MealTag>): String = entries.filter { it in tags }.joinToString(",") { it.name }
+    }
+}
+
+/** Ein Lebensmittel der eigenen Datenbank. Naehrwerte je 100 g; [portionGrams] = uebliche Portion (0 = keine). */
+data class Food(
+    val id: String,
+    val name: String,
+    val carbsPer100g: Double,
+    val portionName: String = "",
+    val portionGrams: Double = 0.0,
+    val favorite: Boolean = false,
+    val source: FoodSource = FoodSource.OWN,
+    val barcode: String = "",
+    val uses: Int = 0,
+    val lastUsed: Long = 0L,
+    val fatPer100g: Double? = null,
+    val proteinPer100g: Double? = null,
+    val kcalPer100g: Double? = null,
+    val tags: Set<MealTag> = emptySet()
+)
+
+/** Eine Position einer Mahlzeit. Werte sind kopiert - spaeteres Aendern des Lebensmittels aendert alte Eintraege nicht. */
+data class MealItem(
+    val name: String,
+    val grams: Double,
+    val carbsPer100g: Double,
+    val foodId: String = ""
+) {
+    val carbs: Double get() = grams * carbsPer100g / 100.0
+    /** Schnelleintrag "nur KH": Gramm = KH. */
+    val isPlainCarbs: Boolean get() = foodId.isEmpty() && carbsPer100g == 100.0 && name == PLAIN_CARBS
+    /** Benannte Position, von der nur die KH bekannt sind (z. B. aus einem Import): Gramm = KH, kein Gewicht. */
+    val isNamedCarbs: Boolean get() = foodId == CARBS_ONLY
+    /** Es gibt kein Gewicht, nur die KH-Menge. */
+    val carbsOnly: Boolean get() = isPlainCarbs || isNamedCarbs
+    /** KH je 100 g sind nur geschaetzt (Foto-Erkennung ohne Treffer in einer Datenbank) - der Nutzer soll pruefen. */
+    val isEstimated: Boolean get() = foodId == ESTIMATED
+
+    companion object {
+        const val PLAIN_CARBS = "KH"
+        /** Kennung statt eines Lebensmittels: Position mit Namen, aber ohne Gewicht (siehe [isNamedCarbs]). */
+        const val CARBS_ONLY = "~kh"
+        /** Kennung statt eines Lebensmittels: KH je 100 g geschaetzt, nicht aus einer Datenbank (siehe [isEstimated]). */
+        const val ESTIMATED = "~ki"
+        fun plainCarbs(carbs: Double) = MealItem(PLAIN_CARBS, carbs, 100.0)
+        fun namedCarbs(name: String, carbs: Double) = MealItem(name, carbs, 100.0, CARBS_ONLY)
+    }
+}
+
+data class Meal(
+    val id: String,
+    val time: Long,
+    val items: List<MealItem>,
+    val name: String = "",
+    val templateId: String = "",
+    val note: String = "",
+    val photo: String = "",
+    /** Fett, Eiweiss, Brennwert der ganzen Mahlzeit, falls bekannt (z. B. aus einem Import). */
+    val fat: Double? = null,
+    val protein: Double? = null,
+    val kcal: Double? = null
+) {
+    val carbs: Double get() = items.sumOf { it.carbs }
+}
+
+/** Gespeicherte Mahlzeit ("Fruehstueck") zum Wiederverwenden. */
+data class MealTemplate(
+    val id: String,
+    val name: String,
+    val items: List<MealItem>,
+    val uses: Int = 0,
+    val lastUsed: Long = 0L,
+    val tags: Set<MealTag> = emptySet(),
+    /** Auf dem Start unter den Favoriten zeigen. */
+    val favorite: Boolean = true
+) {
+    val carbs: Double get() = items.sumOf { it.carbs }
+}
+
+enum class InsulinKind { BOLUS, BASAL }
+
+/** [units] = tatsaechlich gespritzt; [calculated] = was die Rechnung ergab (null = ohne Rechnung eingetragen). */
+data class InsulinDose(
+    val id: String,
+    val time: Long,
+    val units: Double,
+    val kind: InsulinKind,
+    val mealId: String = "",
+    val calculated: Double? = null,
+    val note: String = ""
+)
+
+/**
+ * Bewegung, in der Regel von der Uhr gemeldet (siehe ActivityTracker). [end] = 0: laeuft noch.
+ * [samples]/[hrAt]: Zahl und Zeit der Pulsmessungen im Mittel; [lastAt]: letzte Meldung zu diesem Eintrag.
+ */
+data class ActivityEvent(
+    val id: String,
+    val start: Long,
+    val end: Long,
+    val type: String,
+    val avgHr: Int = 0,
+    val maxHr: Int = 0,
+    val samples: Int = 0,
+    val hrAt: Long = 0L,
+    val lastAt: Long = 0L
+) {
+    val ongoing: Boolean get() = end == 0L
+}
+
+/**
+ * Therapie-Einstellungen des Nutzers. Listen haben je einen Wert fuer morgens / mittags / abends
+ * (null = nicht eingetragen). Mahlzeiten-Faktor in IE je 10 g KH, Korrekturfaktor in mg/dL je IE.
+ */
+data class TherapySettings(
+    val noonStartMin: Int = 11 * 60,
+    val eveningStartMin: Int = 17 * 60,
+    val morningStartMin: Int = 5 * 60,
+    val carbFactor: List<Double?> = listOf(null, null, null),
+    val correctionFactor: List<Double?> = listOf(null, null, null),
+    val targetMgDl: List<Int?> = listOf(null, null, null),
+    /** Rechnung anzeigen (nur wirksam, wenn das private Dosis-Modul vorhanden ist). */
+    val suggestionEnabled: Boolean = false,
+    val correctionEnabled: Boolean = false,
+    /** Schritt des Pens - nur fuer die beiden Nachbarwerte neben dem Ergebnis; gerundet wird nicht. */
+    val penStep: Double = 1.0,
+    val maxDose: Double? = null,
+    val bolusName: String = "Fiasp",
+    val bolusPeakMin: Int = 55,
+    val bolusDurationMin: Int = 360,
+    val basalName: String = "Toujeo",
+    val basalMorning: Double? = null,
+    val basalEvening: Double? = null,
+    /** Mahlzeiten und Insulin als Marken im Glukose-Diagramm zeigen. */
+    val showInChart: Boolean = true
+) {
+    /** Tageszeit zu einer Minute des Tages (0..1439). Abends reicht ueber Mitternacht bis zum Morgen. */
+    fun dayPart(minuteOfDay: Int): DayPart = when {
+        minuteOfDay in morningStartMin until noonStartMin -> DayPart.MORNING
+        minuteOfDay in noonStartMin until eveningStartMin -> DayPart.NOON
+        else -> DayPart.EVENING
+    }
+
+    fun carbFactorAt(minuteOfDay: Int): Double? = carbFactor.getOrNull(dayPart(minuteOfDay).ordinal)
+    fun correctionFactorAt(minuteOfDay: Int): Double? = correctionFactor.getOrNull(dayPart(minuteOfDay).ordinal)
+    fun targetAt(minuteOfDay: Int): Int? = targetMgDl.getOrNull(dayPart(minuteOfDay).ordinal)
+    fun bolusCurve(): InsulinCurve = InsulinCurve(bolusPeakMin.toDouble(), bolusDurationMin.toDouble())
+}
+
+/**
+ * Wirkkurve eines Bolusinsulins: Exponentialmodell, wie es Loop verwendet (Wirkgipfel [peakMin],
+ * Wirkdauer [durationMin]). [remaining] = Anteil der Dosis, der nach t Minuten noch nicht gewirkt hat;
+ * [activity] = Anteil, der pro Minute wirkt.
+ */
+class InsulinCurve(peakMin: Double, durationMin: Double) {
+    private val td = durationMin.coerceAtLeast(120.0)
+    private val tp = peakMin.coerceIn(20.0, td / 2.0 - 1.0)
+    private val tau = tp * (1 - tp / td) / (1 - 2 * tp / td)
+    private val a = 2 * tau / td
+    private val s = 1 / (1 - a + (1 + a) * exp(-td / tau))
+
+    fun remaining(tMin: Double): Double = when {
+        tMin <= 0.0 -> 1.0
+        tMin >= td -> 0.0
+        else -> 1 - s * (1 - a) * ((tMin * tMin / (tau * td * (1 - a)) - tMin / tau - 1) * exp(-tMin / tau) + 1)
+    }
+
+    fun activity(tMin: Double): Double =
+        if (tMin <= 0.0 || tMin >= td) 0.0 else (s / (tau * tau)) * tMin * (1 - tMin / td) * exp(-tMin / tau)
+
+    /** Noch aktives Bolusinsulin (IE) zum Zeitpunkt [now] aus den eingetragenen Gaben. */
+    fun active(doses: List<InsulinDose>, now: Long): Double {
+        var sum = 0.0
+        for (d in doses) {
+            if (d.kind != InsulinKind.BOLUS || d.time > now) continue
+            sum += d.units * remaining((now - d.time) / 60_000.0)
+        }
+        return sum
+    }
+}
+
+/** Was die Dosis-Rechnung braucht. [glucoseUsable] = frischer, unauffaelliger Messwert (sonst keine Korrektur). */
+data class DoseInput(
+    val carbs: Double?,
+    val time: Long,
+    val minuteOfDay: Int,
+    val glucose: Int?,
+    val glucoseUsable: Boolean,
+    val glucoseIssue: String = "",
+    val falling: Boolean = false,
+    val doses: List<InsulinDose> = emptyList()
+)
+
+/** Eine Zeile der sichtbaren Rechnung. */
+data class DoseLine(val label: String, val detail: String, val units: Double?)
+
+/** [total] ist das ungerundete Ergebnis - gerundet wird nicht, das entscheidet der Nutzer. */
+data class DoseSuggestion(val lines: List<DoseLine>, val total: Double?, val notes: List<String>)
+
+/**
+ * Schnittstelle zur Dosis-Rechnung. Die Umsetzung liegt in einem privaten, nicht veroeffentlichten Modul;
+ * fehlt es, gibt es in der App kein Vorschlagsfeld.
+ */
+interface DoseSuggester {
+    fun suggest(input: DoseInput, settings: TherapySettings): DoseSuggestion
+}
+
+/** Freie Notiz mit Zeit (z. B. "blutig gemessen 92", "Sport"). */
+data class JournalNote(val id: String, val time: Long, val text: String)
+
+/** Der ganze Tagebuch-Bestand. Klein genug, um ihn im Speicher zu halten. */
+data class Journal(
+    val foods: List<Food> = emptyList(),
+    val templates: List<MealTemplate> = emptyList(),
+    val meals: List<Meal> = emptyList(),
+    val doses: List<InsulinDose> = emptyList(),
+    val activities: List<ActivityEvent> = emptyList(),
+    val therapy: TherapySettings = TherapySettings(),
+    /** Glukoseverlaeufe um die Mahlzeiten (siehe MealAnalysis). */
+    val episodes: List<Episode> = emptyList(),
+    val notes: List<JournalNote> = emptyList()
+)
+
+enum class JournalPart { FOODS, TEMPLATES, MEALS, DOSES, ACTIVITIES, THERAPY, EPISODES, NOTES }
+
+interface JournalStore {
+    suspend fun load(): Journal
+    /** Speichert die genannten Teile des Bestands. */
+    suspend fun save(journal: Journal, parts: Set<JournalPart>)
+}
+
+class MemoryJournalStore(private var journal: Journal = Journal()) : JournalStore {
+    override suspend fun load(): Journal = journal
+    override suspend fun save(journal: Journal, parts: Set<JournalPart>) { this.journal = journal }
+}
+
+/**
+ * Speicherformat: eine Zeile je Datensatz, Felder durch Tabulator getrennt. Bewusst schlicht und ohne
+ * Fremdbibliothek - der Bestand ist klein, und das Format laesst sich um Felder erweitern (fehlende Felder
+ * am Zeilenende bekommen ihre Vorgabe). Unlesbare Zeilen werden uebersprungen.
+ */
+object JournalCodec {
+    private const val ITEM_SEP = '\u001E'
+    private const val FIELD_SEP = '\u001F'
+
+    private fun esc(s: String): String = buildString(s.length) {
+        for (c in s) when (c) {
+            '\\' -> append("\\\\")
+            '\t' -> append("\\t")
+            '\n' -> append("\\n")
+            '\r' -> {}
+            ITEM_SEP, FIELD_SEP -> append(' ')
+            else -> append(c)
+        }
+    }
+
+    private fun unesc(s: String): String {
+        if (!s.contains('\\')) return s
+        val out = StringBuilder(s.length)
+        var i = 0
+        while (i < s.length) {
+            val c = s[i]
+            if (c == '\\' && i + 1 < s.length) {
+                when (s[i + 1]) {
+                    't' -> out.append('\t')
+                    'n' -> out.append('\n')
+                    else -> out.append(s[i + 1])
+                }
+                i += 2
+            } else {
+                out.append(c)
+                i++
+            }
+        }
+        return out.toString()
+    }
+
+    private fun num(d: Double?): String = d?.toString() ?: ""
+    private fun line(vararg fields: Any?): String = fields.joinToString("\t") { esc(it?.toString() ?: "") }
+    private fun split(line: String): List<String> = line.split('\t').map { unesc(it) }
+    private fun List<String>.s(i: Int): String = getOrNull(i) ?: ""
+    private fun List<String>.d(i: Int): Double? = getOrNull(i)?.toDoubleOrNull()
+    private fun List<String>.l(i: Int): Long = getOrNull(i)?.toLongOrNull() ?: 0L
+    private fun List<String>.n(i: Int): Int = getOrNull(i)?.toIntOrNull() ?: 0
+
+    private fun items(list: List<MealItem>): String = list.joinToString(ITEM_SEP.toString()) {
+        listOf(esc(it.name), it.grams.toString(), it.carbsPer100g.toString(), esc(it.foodId)).joinToString(FIELD_SEP.toString())
+    }
+
+    private fun parseItems(s: String): List<MealItem> =
+        if (s.isEmpty()) emptyList() else s.split(ITEM_SEP).mapNotNull { part ->
+            val f = part.split(FIELD_SEP)
+            val grams = f.getOrNull(1)?.toDoubleOrNull() ?: return@mapNotNull null
+            val c100 = f.getOrNull(2)?.toDoubleOrNull() ?: return@mapNotNull null
+            MealItem(unesc(f[0]), grams, c100, unesc(f.getOrNull(3) ?: ""))
+        }
+
+    // Die Positionen stehen als ein Feld in der Zeile; ihre Trennzeichen kommen in Namen nicht vor (esc).
+    private fun itemsField(list: List<MealItem>): String = items(list)
+
+    fun foodLine(f: Food): String = line(
+        f.id, f.name, f.carbsPer100g, f.portionName, f.portionGrams, if (f.favorite) 1 else 0, f.source.name,
+        f.barcode, f.uses, f.lastUsed, num(f.fatPer100g), num(f.proteinPer100g), num(f.kcalPer100g), MealTag.text(f.tags)
+    )
+
+    fun parseFood(line: String): Food? {
+        val f = split(line)
+        if (f.s(0).isEmpty()) return null
+        return Food(
+            f.s(0), f.s(1), f.d(2) ?: return null, f.s(3), f.d(4) ?: 0.0, f.s(5) == "1",
+            runCatching { FoodSource.valueOf(f.s(6)) }.getOrDefault(FoodSource.OWN),
+            f.s(7), f.n(8), f.l(9), f.d(10), f.d(11), f.d(12), MealTag.parse(f.s(13))
+        )
+    }
+
+    fun mealLine(m: Meal): String =
+        listOf(
+            esc(m.id), m.time.toString(), itemsField(m.items), esc(m.name), esc(m.templateId), esc(m.note), esc(m.photo),
+            num(m.fat), num(m.protein), num(m.kcal)
+        ).joinToString("\t")
+
+    fun parseMeal(line: String): Meal? {
+        val raw = line.split('\t')
+        val id = unesc(raw.getOrNull(0) ?: "")
+        val time = raw.getOrNull(1)?.toLongOrNull() ?: return null
+        if (id.isEmpty()) return null
+        return Meal(
+            id, time, parseItems(raw.getOrNull(2) ?: ""), unesc(raw.getOrNull(3) ?: ""),
+            unesc(raw.getOrNull(4) ?: ""), unesc(raw.getOrNull(5) ?: ""), unesc(raw.getOrNull(6) ?: ""),
+            raw.getOrNull(7)?.toDoubleOrNull(), raw.getOrNull(8)?.toDoubleOrNull(), raw.getOrNull(9)?.toDoubleOrNull()
+        )
+    }
+
+    fun templateLine(t: MealTemplate): String =
+        listOf(
+            esc(t.id), esc(t.name), itemsField(t.items), t.uses.toString(), t.lastUsed.toString(), MealTag.text(t.tags), if (t.favorite) "1" else "0"
+        ).joinToString("\t")
+
+    fun parseTemplate(line: String): MealTemplate? {
+        val raw = line.split('\t')
+        val id = unesc(raw.getOrNull(0) ?: "")
+        if (id.isEmpty()) return null
+        return MealTemplate(
+            id, unesc(raw.getOrNull(1) ?: ""), parseItems(raw.getOrNull(2) ?: ""),
+            raw.getOrNull(3)?.toIntOrNull() ?: 0, raw.getOrNull(4)?.toLongOrNull() ?: 0L,
+            MealTag.parse(raw.getOrNull(5) ?: ""), raw.getOrNull(6) != "0"
+        )
+    }
+
+    fun doseLine(d: InsulinDose): String = line(d.id, d.time, d.units, d.kind.name, d.mealId, num(d.calculated), d.note)
+
+    fun parseDose(line: String): InsulinDose? {
+        val f = split(line)
+        if (f.s(0).isEmpty()) return null
+        return InsulinDose(
+            f.s(0), f.getOrNull(1)?.toLongOrNull() ?: return null, f.d(2) ?: return null,
+            runCatching { InsulinKind.valueOf(f.s(3)) }.getOrNull() ?: return null, f.s(4), f.d(5), f.s(6)
+        )
+    }
+
+    fun activityLine(a: ActivityEvent): String =
+        line(a.id, a.start, a.end, a.type, a.avgHr, a.maxHr, a.samples, a.hrAt, a.lastAt)
+
+    fun parseActivity(line: String): ActivityEvent? {
+        val f = split(line)
+        if (f.s(0).isEmpty()) return null
+        return ActivityEvent(
+            f.s(0), f.getOrNull(1)?.toLongOrNull() ?: return null, f.l(2), f.s(3), f.n(4), f.n(5), f.n(6), f.l(7), f.l(8)
+        )
+    }
+
+    fun noteLine(n: JournalNote): String = line(n.id, n.time, n.text)
+
+    fun parseNote(line: String): JournalNote? {
+        val f = split(line)
+        if (f.s(0).isEmpty() || f.s(2).isBlank()) return null
+        return JournalNote(f.s(0), f.getOrNull(1)?.toLongOrNull() ?: return null, f.s(2))
+    }
+
+    fun episodeLine(e: Episode): String = line(e.mealId, e.mealTime, e.values.joinToString(","))
+
+    fun parseEpisode(line: String): Episode? {
+        val f = split(line)
+        if (f.s(0).isEmpty()) return null
+        val time = f.getOrNull(1)?.toLongOrNull() ?: return null
+        val values = f.s(2).split(',').map { it.toIntOrNull() ?: return null }
+        return if (values.size == Episodes.SIZE) Episode(f.s(0), time, values) else null
+    }
+
+    private fun triple(list: List<Any?>): String = (0..2).joinToString(";") { list.getOrNull(it)?.toString() ?: "" }
+    private fun doubles(s: String?): List<Double?> = (s ?: "").split(';').let { p -> (0..2).map { p.getOrNull(it)?.toDoubleOrNull() } }
+    private fun ints(s: String?): List<Int?> = (s ?: "").split(';').let { p -> (0..2).map { p.getOrNull(it)?.toIntOrNull() } }
+
+    /** Einstellungen als Zeilen "schluessel=wert". */
+    fun therapyLines(t: TherapySettings): List<String> = listOf(
+        "morningStartMin=${t.morningStartMin}", "noonStartMin=${t.noonStartMin}", "eveningStartMin=${t.eveningStartMin}",
+        "carbFactor=${triple(t.carbFactor)}", "correctionFactor=${triple(t.correctionFactor)}", "targetMgDl=${triple(t.targetMgDl)}",
+        "suggestionEnabled=${t.suggestionEnabled}", "correctionEnabled=${t.correctionEnabled}",
+        "penStep=${t.penStep}", "maxDose=${num(t.maxDose)}",
+        "bolusName=${esc(t.bolusName)}", "bolusPeakMin=${t.bolusPeakMin}", "bolusDurationMin=${t.bolusDurationMin}",
+        "basalName=${esc(t.basalName)}", "basalMorning=${num(t.basalMorning)}", "basalEvening=${num(t.basalEvening)}",
+        "showInChart=${t.showInChart}"
+    )
+
+    fun parseTherapy(lines: List<String>): TherapySettings {
+        val m = HashMap<String, String>()
+        for (l in lines) {
+            val i = l.indexOf('=')
+            if (i > 0) m[l.substring(0, i)] = l.substring(i + 1)
+        }
+        val d = TherapySettings()
+        return TherapySettings(
+            noonStartMin = m["noonStartMin"]?.toIntOrNull() ?: d.noonStartMin,
+            eveningStartMin = m["eveningStartMin"]?.toIntOrNull() ?: d.eveningStartMin,
+            morningStartMin = m["morningStartMin"]?.toIntOrNull() ?: d.morningStartMin,
+            carbFactor = doubles(m["carbFactor"]),
+            correctionFactor = doubles(m["correctionFactor"]),
+            targetMgDl = ints(m["targetMgDl"]),
+            suggestionEnabled = m["suggestionEnabled"] == "true",
+            correctionEnabled = m["correctionEnabled"] == "true",
+            penStep = m["penStep"]?.toDoubleOrNull()?.takeIf { it > 0.0 } ?: d.penStep,
+            maxDose = m["maxDose"]?.toDoubleOrNull(),
+            bolusName = m["bolusName"]?.let { unesc(it) } ?: d.bolusName,
+            bolusPeakMin = m["bolusPeakMin"]?.toIntOrNull() ?: d.bolusPeakMin,
+            bolusDurationMin = m["bolusDurationMin"]?.toIntOrNull() ?: d.bolusDurationMin,
+            basalName = m["basalName"]?.let { unesc(it) } ?: d.basalName,
+            basalMorning = m["basalMorning"]?.toDoubleOrNull(),
+            basalEvening = m["basalEvening"]?.toDoubleOrNull(),
+            showInChart = m["showInChart"] != "false"
+        )
+    }
+}

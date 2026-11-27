@@ -36,6 +36,10 @@ output-metadata.json
 **/cdfe*.bin
 **/*keys*.bin
 ghost_aes_key*
+# ============ Privates Dosis-Modul — nicht veroeffentlichen ============
+# Rechnet aus eigenen Faktoren eine Insulinmenge vor. Der oeffentliche Stand enthaelt nur die
+# Schnittstelle (DoseSuggester in :domain); ohne dieses Modul berechnet die App nichts.
+/feature/dosing/
 # Signatur-/Keystore-Material
 **/*.keystore
 **/*.jks

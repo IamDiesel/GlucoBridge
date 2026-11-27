@@ -18,10 +18,11 @@ import de.glucobridge.app.MainActivity
 import de.glucobridge.app.R
 import de.glucobridge.app.ui.formatGlucose
 import de.glucobridge.app.ui.unitLabel
-import de.glucobridge.core.model.GlucoseReading
 import de.glucobridge.core.model.Trend
 import de.glucobridge.domain.AlarmKind
 import de.glucobridge.domain.AlarmPolicy
+import de.glucobridge.domain.bandAt
+import de.glucobridge.domain.extremeAt
 import de.glucobridge.domain.GlucoseRepository
 import de.glucobridge.domain.GlucoseState
 import de.glucobridge.domain.Settings
@@ -37,6 +38,10 @@ import kotlinx.coroutines.launch
  *    Je Art ein eigener Kanal -> Ton, Vibration und "Nicht stoeren"-Ausnahme stellt der Nutzer
  *    in den System-Einstellungen des Kanals ein.
  *  - Uhr: Nachricht an die Uhr-App, die selbst vibriert (siehe WatchAlarm in :wear).
+ * Dazu der Alarm "keine Werte": kommen in riskanter Lage (fallend, Tief-Grenze in Reichweite oder schon
+ * im Tief) seit 5 Minuten keine Werte mehr, wird wie bei Unterzucker alarmiert - genau dann, wenn die
+ * Anzeige des Sensors ausfaellt, ist sie am wichtigsten. Alarme werden nie automatisch unterdrueckt; ein
+ * moeglicher Fehlalarm (sehr schneller Abfall) wird nur im Text gekennzeichnet.
  * Die Handy-Benachrichtigung wird NICHT auf die Uhr gespiegelt, damit beides getrennt schaltbar ist.
  */
 @SuppressLint("MissingPermission")
@@ -61,19 +66,36 @@ class GlucoseAlerter(
 
     private fun evaluate(st: GlucoseState, se: Settings) {
         if (st is GlucoseState.LoggedOut) { clear(); return }
-        // Loading/Error: nichts aendern - ein laufender Alarm bleibt stehen.
-        val r = (st as? GlucoseState.Content)?.reading ?: return
         val now = System.currentTimeMillis()
-        val kind = AlarmPolicy.kindFor(se, r, now) ?: run { clear(); return }
+        val c: GlucoseState.Content
+        val kind: AlarmKind
+        when (st) {
+            is GlucoseState.Content -> {
+                c = st
+                // "Keine Werte" in riskanter Lage hat Vorrang vor dem Alarm zum (alternden) letzten Wert.
+                kind = AlarmPolicy.gapKind(se, st.reading, st.trend, st.sensor.gap, now)
+                    ?: AlarmPolicy.kindFor(se, st.reading, now)
+                    ?: run { clear(); return }
+            }
+            is GlucoseState.Error -> {
+                // Abruffehler: ein laufender Alarm bleibt stehen. Neu hinzu kommt nur "keine Werte".
+                c = st.last ?: return
+                kind = AlarmPolicy.gapKind(se, c.reading, c.trend, c.sensor.gap, now) ?: return
+            }
+            else -> return   // Loading: nichts aendern
+        }
         val snoozed = now < snoozedUntil
         if (AlarmPolicy.shouldFire(se, kind, activeKind, lastFiredAt, snoozed, now)) {
             activeKind = kind
             lastFiredAt = now
             snoozedUntil = 0L
-            if (se.alarmOnPhone) post(kind, r, se, alert = true) else cancelPhone()
+            if (se.alarmOnPhone) post(kind, c, se, now, alert = true) else cancelPhone()
             if (se.alarmOnWatch) {
-                val (title, text) = texts(kind, r, se)
-                sendToWatch("${kind.name}\n$title\n$text")
+                val (title, text) = texts(kind, c, se, now)
+                // "Keine Werte" geht als LOW an die Uhr: starke Vibration, rote Anzeige - und auch eine
+                // noch nicht aktualisierte Uhr-App versteht es.
+                val watchKind = if (kind == AlarmKind.HIGH) "HIGH" else "LOW"
+                sendToWatch("$watchKind\n$title\n$text")
                 watchNotified = true
             }
         } else if (!snoozed) {
@@ -81,7 +103,7 @@ class GlucoseAlerter(
             // weggewischt, waere ein erneutes Posten eine neue Benachrichtigung - und damit wieder laut,
             // bei jedem neuen Wert. Dann erst zur Wiederholzeit wieder melden.
             if (!se.alarmOnPhone) cancelPhone()
-            else if (isShowing()) post(kind, r, se, alert = false)
+            else if (isShowing()) post(kind, c, se, now, alert = false)
         }
     }
 
@@ -94,11 +116,25 @@ class GlucoseAlerter(
     }
 
     /** Titel und Text des Alarms (fuer Handy-Benachrichtigung und Uhr gleich). */
-    private fun texts(kind: AlarmKind, r: GlucoseReading, se: Settings): Pair<String, String> {
+    private fun texts(kind: AlarmKind, c: GlucoseState.Content, se: Settings, now: Long): Pair<String, String> {
+        val r = c.reading
         val low = kind == AlarmKind.LOW
         val value = "${formatGlucose(r.valueMgDl, se.unit)} ${unitLabel(se.unit)} ${arrow(r.trend)}".trim()
+        if (kind == AlarmKind.NO_DATA) {
+            val minutes = (now - r.timestampEpochMillis) / 60_000L
+            val cause = if (c.sensor.gap?.serverReachable == false) "Keine Verbindung zum Server." else "Der Sensor meldet nichts."
+            // Ueberbrueckung: wo der Wert im Extremfall (sonst: am unteren Rand der Vorschau) jetzt laege.
+            val fc = c.trend?.forecast
+            val worst = fc?.extremeAt(minutes.toDouble()) ?: fc?.bandAt(minutes.toDouble())?.first
+            val estimate = if (worst != null) " Im ungünstigen Fall jetzt um ${formatGlucose(worst, se.unit)}." else ""
+            return "Keine Werte seit $minutes min" to "Zuletzt $value. $cause$estimate Bitte blutig messen."
+        }
         val limit = formatGlucose(if (low) se.alarmLowMgDl else se.alarmHighMgDl, se.unit)
-        return if (low) "Unterzucker: $value" to "Alarmgrenze ≤ $limit ${unitLabel(se.unit)}"
+        // Sehr schneller Abfall: kann echt sein oder Druck auf dem Sensor - alarmiert wird trotzdem.
+        val hint = if (low && c.sensor.suddenDrop != null) {
+            " · sehr schneller Abfall, evtl. Druck auf dem Sensor – im Zweifel blutig messen"
+        } else ""
+        return if (low) "Unterzucker: $value" to "Alarmgrenze ≤ $limit ${unitLabel(se.unit)}$hint"
         else "Überzucker: $value" to "Alarmgrenze ≥ $limit ${unitLabel(se.unit)}"
     }
 
@@ -126,9 +162,11 @@ class GlucoseAlerter(
         if (watchNotified) { watchNotified = false; sendToWatch("CLEAR") }
     }
 
-    private fun post(kind: AlarmKind, r: GlucoseReading, se: Settings, alert: Boolean) {
-        val low = kind == AlarmKind.LOW
-        val (title, text) = texts(kind, r, se)
+    private fun post(kind: AlarmKind, c: GlucoseState.Content, se: Settings, now: Long, alert: Boolean) {
+        val r = c.reading
+        // "Keine Werte" laeuft ueber den lauten Unterzucker-Kanal: es geht um ein moegliches Tief.
+        val low = kind != AlarmKind.HIGH
+        val (title, text) = texts(kind, c, se, now)
         val open = PendingIntent.getActivity(
             app, 0,
             Intent(app, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
@@ -143,6 +181,7 @@ class GlucoseAlerter(
             .setSmallIcon(R.drawable.ic_stat_glucose)
             .setContentTitle(title)
             .setContentText(text)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
             .setColor(if (low) 0xFFD32F2F.toInt() else 0xFFF9A825.toInt())
             .setWhen(r.timestampEpochMillis).setShowWhen(true)
             .setCategory(NotificationCompat.CATEGORY_ALARM)

@@ -6,6 +6,17 @@ import de.glucobridge.core.api.SourceException
 import de.glucobridge.core.model.GlucoseReading
 import de.glucobridge.core.model.Trend
 import de.glucobridge.domain.DataSourceMode
+import de.glucobridge.domain.GapPolicy
+import de.glucobridge.domain.LowDecision
+import de.glucobridge.domain.LowDecisionStore
+import de.glucobridge.domain.LowEvent
+import de.glucobridge.domain.LowEvents
+import de.glucobridge.domain.LowHint
+import de.glucobridge.domain.LowVerdict
+import de.glucobridge.domain.MemoryLowDecisionStore
+import de.glucobridge.domain.SensorCleanup
+import de.glucobridge.domain.SensorGap
+import de.glucobridge.domain.SensorInfo
 import de.glucobridge.domain.GlucoseRepository
 import de.glucobridge.domain.GlucoseState
 import de.glucobridge.domain.HistoryStore
@@ -61,6 +72,7 @@ class GlucoseRepositoryImpl(
     private val sessionStore: SessionStore,
     private val historyStore: HistoryStore,
     private val settingsStore: SettingsStore,
+    private val decisionStore: LowDecisionStore = MemoryLowDecisionStore(),
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 ) : GlucoseRepository {
 
@@ -92,10 +104,15 @@ class GlucoseRepositoryImpl(
     // Letzter Messwert, wie ihn die Quelle geliefert hat (mit Sensor-Pfeil) - fuer die Neuberechnung
     // nach geaenderten Trend-Einstellungen ohne neuen Abruf.
     private var lastRawReading: GlucoseReading? = null
+    // Letzter gueltiger Stand - bleibt bei Abruffehlern erhalten (Luecken-Anzeige und -Alarm rechnen damit).
+    @Volatile private var lastContent: GlucoseState.Content? = null
+    // Entscheidungen des Nutzers zu Tiefs (Fehlalarm / war echt). Nur unter fetchMutex aendern.
+    @Volatile private var decisions: List<LowDecision> = emptyList()
 
     init {
         scope.launch {
             _settings.value = runCatching { settingsStore.load() }.getOrDefault(Settings())
+            decisions = runCatching { decisionStore.load() }.getOrDefault(emptyList())
             if (sessionStore.load() != null) {          // FR-A3: Auto-Restore
                 _state.value = GlucoseState.Loading
                 startPolling()
@@ -133,6 +150,9 @@ class GlucoseRepositoryImpl(
             runCatching { historyStore.clear() }   // Verlauf ist accountgebunden -> beim Wechsel leeren (FR-A4)
             trendEngine.reset()
             lastRawReading = null
+            lastContent = null
+            decisions = emptyList()
+            runCatching { decisionStore.save(emptyList()) }
             expiredStrikes = 0
             consecutiveFailures = 0
             _sessionLost.value = false
@@ -144,8 +164,47 @@ class GlucoseRepositoryImpl(
 
     override suspend fun pollIfDue(): Long = fetchOnce(onlyIfDue = true)
 
+    /** Bereinigt wie der laufende Zustand (siehe [SensorCleanup]); der Export liest weiter die Messwerte. */
     override suspend fun historySince(sinceEpochMillis: Long): List<GlucoseReading> =
-        historyStore.since(sinceEpochMillis)
+        withContext(Dispatchers.Default) {
+            cleaned(historyStore.since(sinceEpochMillis), System.currentTimeMillis() - SensorCleanup.RECENT_MS).readings
+        }
+
+    private fun cleaned(raw: List<GlucoseReading>, recentFrom: Long): SensorCleanup.Result =
+        SensorCleanup.clean(raw, decisions, recentFrom, auto = _settings.value.sensorCleanup)
+
+    override suspend fun lowEvents(days: Int): List<LowEvent> = withContext(Dispatchers.Default) {
+        runCatching {
+            val since = System.currentTimeMillis() - days * DAY_MS
+            // Etwas Vorlauf, damit auch das erste Ereignis seine Schulter und Vorschau bekommt.
+            val all = historyStore.since(since - 60L * 60_000L)
+            LowEvents.find(all, decisions, LowEvents.limitFor(_settings.value), since)
+        }.getOrDefault(emptyList())
+    }
+
+    override suspend fun setLowVerdict(startTs: Long, endTs: Long, verdict: LowVerdict) {
+        fetchMutex.withLock {
+            val now = System.currentTimeMillis()
+            val kept = decisions.filter {
+                !(it.startTs <= endTs && it.endTs >= startTs) && now - it.endTs < DECISION_KEEP_MS
+            }
+            decisions = if (verdict == LowVerdict.OPEN) kept else kept + LowDecision(startTs, endTs, verdict)
+            runCatching { decisionStore.save(decisions) }
+            recompute(now)
+        }
+    }
+
+    /** Zustand ohne neuen Abruf neu aufbauen (geaenderte Einstellung oder Entscheidung). Nur unter fetchMutex. */
+    private suspend fun recompute(now: Long) {
+        val content = lastContent ?: return
+        val raw = lastRawReading?.takeIf { it.timestampEpochMillis == content.reading.timestampEpochMillis }
+            ?: return
+        val history = runCatching { historyStore.since(now - DISPLAY_WINDOW_MS) }.getOrNull() ?: return
+        // Die Luecke bleibt, wie der letzte Abrufversuch sie festgestellt hat - hier wurde nicht abgerufen.
+        val next = buildContent(raw, history, now, content.sensor.gap)
+        lastContent = next
+        if (_state.value is GlucoseState.Content) _state.value = next
+    }
 
     override suspend fun clearHistory() {
         // Unter dem Abruf-Lock, damit ein laufender Abruf nicht gleichzeitig hineinschreibt.
@@ -154,7 +213,9 @@ class GlucoseRepositoryImpl(
             trendEngine.reset()       // Gelerntes haengt am Verlauf -> mit loeschen
             lastHistoryFetchAt = 0L   // naechster Abruf holt den Server-Verlauf wieder
             (_state.value as? GlucoseState.Content)?.let {
-                _state.value = GlucoseState.Content(it.reading, listOf(it.reading))
+                val next = GlucoseState.Content(it.reading, listOf(it.reading))
+                lastContent = next
+                _state.value = next
             }
         }
     }
@@ -184,17 +245,9 @@ class GlucoseRepositoryImpl(
             prev.nightIntervalMin != next.nightIntervalMin ||
             prev.fastPollOnFall != next.fastPollOnFall
         if (pullChanged) pullSettingsChanged.trySend(Unit)
-        // Geaenderte Trend-Einstellung -> Pfeil und Vorschau sofort neu berechnen (ohne neuen Abruf).
+        // Geaenderte Trend- oder Bereinigungs-Einstellung -> Zustand sofort neu berechnen (ohne neuen Abruf).
         if (trendKey(prev) != trendKey(next)) {
-            scope.launch {
-                fetchMutex.withLock {
-                    val content = _state.value as? GlucoseState.Content ?: return@withLock
-                    val raw = lastRawReading?.takeIf {
-                        it.timestampEpochMillis == content.reading.timestampEpochMillis
-                    } ?: return@withLock
-                    _state.value = withTrend(raw, content.history, System.currentTimeMillis())
-                }
-            }
+            scope.launch { fetchMutex.withLock { recompute(System.currentTimeMillis()) } }
         }
         // Kuerzere Aufbewahrung gilt sofort, nicht erst beim naechsten Abruf.
         if (prev.historyRetentionDays != next.historyRetentionDays && next.historyRetentionDays > 0) {
@@ -205,28 +258,63 @@ class GlucoseRepositoryImpl(
     private fun trendKey(s: Settings): String = listOf(
         s.trendSource, s.trendSensitivity, s.trendFallEarlier, s.trendRiseSlight, s.trendRiseStrong,
         s.trendFallSlight, s.trendFallStrong, s.forecastEnabled, s.forecastCoverage, s.extremeEnabled,
-        s.extremeMode, s.extremeRarityPermille, s.extremeManualRate
+        s.extremeMode, s.extremeRarityPermille, s.extremeManualRate,
+        s.sensorCleanup, s.alarmLowEnabled, s.alarmLowMgDl, s.target.lowMgDl
     ).joinToString("|")
 
     /** Gelerntes Modell bei Bedarf (erstmals, danach alle 6 h) aus dem gespeicherten Verlauf aufbauen. */
     private suspend fun ensureTrendModel(now: Long) {
         if (!trendEngine.modelDue(now)) return
-        runCatching { trendEngine.rebuild(historyStore.since(now - TrendEngine.LEARN_WINDOW_MS), now) }
+        // Gelernt wird aus den bereinigten Werten: Sensorstoerungen sind kein Stoffwechsel.
+        runCatching {
+            trendEngine.rebuild(cleaned(historyStore.since(now - TrendEngine.LEARN_WINDOW_MS), Long.MAX_VALUE).readings, now)
+        }
     }
 
     /**
      * Zustand mit berechnetem Pfeil und Vorschau. Angezeigt wird je nach Einstellung der berechnete
      * oder der Sensor-Pfeil; ohne genug Live-Werte gibt es keinen berechneten Pfeil (UNKNOWN).
      */
-    private suspend fun withTrend(raw: GlucoseReading, history: List<GlucoseReading>, now: Long): GlucoseState.Content {
+    private suspend fun withTrend(
+        raw: GlucoseReading, history: List<GlucoseReading>, sensor: SensorInfo, now: Long
+    ): GlucoseState.Content {
         val s = _settings.value
         val info: TrendInfo? = runCatching {
             if (s.forecastEnabled) ensureTrendModel(now)
-            val recent = historyStore.since(raw.timestampEpochMillis - TrendEngine.RECENT_WINDOW_MS)
-            trendEngine.evaluate(recent, raw, s)
+            // Aus den bereinigten Werten: ein widerlegter Einbruch darf Pfeil und Vorschau nicht verbiegen.
+            val from = raw.timestampEpochMillis - TrendEngine.RECENT_WINDOW_MS
+            trendEngine.evaluate(history.filter { it.timestampEpochMillis >= from }, raw, s)
         }.getOrNull()
         val shown = if (s.trendSource == TrendSource.COMPUTED) raw.copy(trend = info?.computed ?: Trend.UNKNOWN) else raw
-        return GlucoseState.Content(shown, history, info)
+        return GlucoseState.Content(shown, history, info, sensor)
+    }
+
+    /**
+     * Zustand aus dem gemessenen Wert und dem gespeicherten (rohen) Verlauf: bereinigen, Auffaelligkeiten und
+     * offene Rueckfragen bestimmen, dann Pfeil und Vorschau rechnen.
+     */
+    private suspend fun buildContent(
+        raw: GlucoseReading, rawHistory: List<GlucoseReading>, now: Long, gap: SensorGap?
+    ): GlucoseState.Content {
+        val s = _settings.value
+        val recentFrom = raw.timestampEpochMillis - SensorCleanup.RECENT_MS
+        val result = runCatching { cleaned(rawHistory, recentFrom) }.getOrNull()
+        val sensor = runCatching {
+            val (ts, v) = TrendEngine.liveArrays(rawHistory.filter { it.timestampEpochMillis >= recentFrom }, raw)
+            val events = LowEvents.find(rawHistory, decisions, LowEvents.limitFor(s), now - OPEN_EVENT_WINDOW_MS)
+            SensorInfo(
+                gap = gap,
+                suddenDrop = SensorCleanup.suddenDrop(ts, v),
+                bridgedDip = result?.bridgedDip?.takeIf {
+                    raw.timestampEpochMillis - it.timestampEpochMillis <= SensorCleanup.DIP_MAX_MS
+                },
+                replaced = result?.replaced.orEmpty().filter { it.timestampEpochMillis >= recentFrom },
+                openEvents = events.filter {
+                    it.hint != LowHint.NONE && it.verdict == LowVerdict.OPEN && !it.ongoing
+                }.takeLast(MAX_OPEN_EVENTS)
+            )
+        }.getOrDefault(SensorInfo(gap = gap))
+        return withTrend(raw, result?.readings ?: rawHistory, sensor, now)
     }
 
     override suspend fun trendPreview(thresholds: TrendThresholds, days: Int): TrendPreview? =
@@ -278,10 +366,14 @@ class GlucoseRepositoryImpl(
         val content = _state.value as? GlucoseState.Content
         val now = System.currentTimeMillis()
         val hour = java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY)
+        // Luecke in riskanter Lage: auch nach Abruffehlern gilt der letzte gueltige Stand.
+        val last = lastContent
         return PollPolicy.effectiveIntervalMin(
             _settings.value, content?.reading, content?.history.orEmpty(), now, hour,
             content?.trend?.ratePerMin,
-            fastFall = content != null && PollPolicy.fastFallDue(_settings.value, content.reading, content.trend)
+            fastFall = content != null && PollPolicy.fastFallDue(_settings.value, content.reading, content.trend),
+            gapRisk = last != null &&
+                GapPolicy.fastPollDue(_settings.value, last.reading, last.trend, last.sensor.gap, now)
         ) * 60_000L
     }
 
@@ -310,7 +402,14 @@ class GlucoseRepositoryImpl(
             val reading = source.latest(session)
             // Akkusparen: Verlauf (2 weitere Anfragen) nur gelegentlich holen; die DB sammelt die
             // Einzelwerte ohnehin, der seltene Verlaufsabruf fuellt Luecken wieder auf.
-            val wantHistory = !_settings.value.sparseHistoryFetch ||
+            // Nach einer Luecke und bei Auffaelligkeiten (schneller Abfall, uebergangener Einbruch, offene
+            // Rueckfrage) sofort: dann liefert der Server die fehlenden bzw. korrigierten Werte nach.
+            val before = lastContent
+            val afterGap = before != null && reading.timestampEpochMillis > before.reading.timestampEpochMillis &&
+                reading.timestampEpochMillis - before.reading.timestampEpochMillis >= GapPolicy.NOTICE_MS
+            val noteworthy = before != null && (before.sensor.suddenDrop != null ||
+                before.sensor.bridgedDip != null || before.sensor.openEvents.isNotEmpty())
+            val wantHistory = !_settings.value.sparseHistoryFetch || afterGap || noteworthy ||
                 now - lastHistoryFetchAt !in 0 until HISTORY_REFRESH_MS
             val fresh = if (wantHistory) {
                 runCatching { source.history(session, 12) }
@@ -330,7 +429,10 @@ class GlucoseRepositoryImpl(
             consecutiveFailures = 0
             _sessionLost.value = false
             lastRawReading = reading
-            _state.value = withTrend(reading, history, now)
+            // Abruf hat geklappt: ist der Wert trotzdem alt, meldet der Sensor gerade nichts.
+            val next = buildContent(reading, history, now, GapPolicy.gapOf(reading, now, serverReachable = true))
+            lastContent = next
+            _state.value = next
         } catch (t: Throwable) {
             if (t is CancellationException) throw t
             if (t is SourceException.SessionExpired) {
@@ -348,21 +450,33 @@ class GlucoseRepositoryImpl(
                     pollJob?.cancel(); pollJob = null
                 } else {
                     _state.value = GlucoseState.Error(
-                        "Sitzung abgelehnt – neuer Versuch ($expiredStrikes/$MAX_EXPIRED_STRIKES)"
+                        "Sitzung abgelehnt – neuer Versuch ($expiredStrikes/$MAX_EXPIRED_STRIKES)",
+                        last = lastWithGap(now)
                     )
                 }
             } else {
                 // Netz-/Serverfehler: nicht das volle Intervall abwarten, sondern bald erneut versuchen.
                 consecutiveFailures++
-                _state.value = GlucoseState.Error(t.message ?: "Abruf fehlgeschlagen")
+                _state.value = GlucoseState.Error(t.message ?: "Abruf fehlgeschlagen", last = lastWithGap(now))
             }
         }
         waitAfterFetchMs()
     }
 
+    /** Letzter gueltiger Stand mit Luecken-Vermerk "Server nicht erreichbar" (fuer Anzeige und Alarm). */
+    private fun lastWithGap(now: Long): GlucoseState.Content? {
+        val c = lastContent ?: return null
+        val next = c.copy(sensor = c.sensor.copy(gap = GapPolicy.gapOf(c.reading, now, serverReachable = false)))
+        lastContent = next
+        return next
+    }
+
     private companion object {
         const val DISPLAY_WINDOW_MS = 24L * 60 * 60 * 1000   // Anzeige-Fenster fuer den Verlauf
         const val DAY_MS = 24L * 60 * 60 * 1000
+        const val OPEN_EVENT_WINDOW_MS = 24L * 60 * 60 * 1000   // Rueckfragen zu Tiefs nur fuer den letzten Tag
+        const val MAX_OPEN_EVENTS = 3
+        const val DECISION_KEEP_MS = 100L * 24 * 60 * 60 * 1000 // Entscheidungen so lange aufbewahren wie gelernt wird
         const val SELF_CHECK_DAYS = 14L                // Selbstkontrolle des Faechers ueber diesen Zeitraum
         const val PRUNE_EVERY_MS = 60L * 60_000L       // Aufbewahrung hoechstens stuendlich pruefen
         const val HISTORY_REFRESH_MS = 30L * 60_000L   // sparsamer Modus: Verlauf alle 30 min

@@ -6,6 +6,7 @@ import de.glucobridge.app.data.EncryptedSessionStore
 import de.glucobridge.app.data.GlucoBridgeDatabase
 import de.glucobridge.app.data.RoomHistoryStore
 import de.glucobridge.app.data.SharedPrefsSettingsStore
+import de.glucobridge.app.data.SharedPrefsLowDecisionStore
 import de.glucobridge.app.data.ExportSettingsStore
 import de.glucobridge.app.export.ExportManager
 import de.glucobridge.app.export.HealthConnectExporter
@@ -33,7 +34,38 @@ class AppContainer(context: Context) {
     private val historyStore = RoomHistoryStore(db.glucoseDao())
     val settingsStore = SharedPrefsSettingsStore(context.applicationContext)
 
-    val glucoseRepository: GlucoseRepository = GlucoseRepositoryImpl(selector, sessionStore, historyStore, settingsStore)
+    private val lowDecisionStore = SharedPrefsLowDecisionStore(context.applicationContext)
+
+    val glucoseRepository: GlucoseRepository =
+        GlucoseRepositoryImpl(selector, sessionStore, historyStore, settingsStore, lowDecisionStore)
+
+    // --- Tagebuch (Mahlzeiten, Insulin, Lebensmittel): eigener Bestand, getrennt vom Glukose-Verlauf ---
+    val journalRepository = de.glucobridge.data.repository.JournalRepository(
+        de.glucobridge.data.repository.FileJournalStore(java.io.File(context.applicationContext.filesDir, "journal"))
+    )
+    /** Lebensmittel online nachschlagen (Open Food Facts) - nur auf Tippen des Nutzers. */
+    val foodLookup = de.glucobridge.app.data.FoodLookup(
+        runCatching { context.packageManager.getPackageInfo(context.packageName, 0).versionName }.getOrNull() ?: "?"
+    )
+    /** Nachschlagetabelle des Bundeslebensmittelschluessels (leer, bis der Nutzer die Datei einliest). */
+    val blsStore = de.glucobridge.data.repository.BlsStore(java.io.File(context.applicationContext.filesDir, "journal"))
+    /** Fotos der Mahlzeiten (privater Speicher der App). */
+    val mealPhotos = de.glucobridge.app.data.MealPhotos(context.applicationContext)
+    /** Foto-Erkennung auf dem Geraet; null, wenn der abschaltbare Teil nicht mitgebaut ist. */
+    private val photoLoad = runCatching {
+        Class.forName("de.glucobridge.photo.GeminiPhotoRecognizer").getDeclaredConstructor().newInstance()
+            as de.glucobridge.domain.PhotoRecognizer
+    }
+    val photoRecognizer: de.glucobridge.domain.PhotoRecognizer? = photoLoad.getOrNull()
+    /** Warum die Erkennung fehlt (fuer die Anzeige) - z. B. "ClassNotFoundException", wenn der Teil nicht mitgebaut ist. */
+    val photoProblem: String? = photoLoad.exceptionOrNull()?.let { e -> (e.cause ?: e).javaClass.simpleName }
+    /** Lesen fremder Dateien (Uebernahme) und Export des Tagebuchs. */
+    val journalFiles = de.glucobridge.app.data.JournalFiles(context.applicationContext)
+    /** Dosis-Rechnung aus dem privaten Modul; null, wenn es in diesem Stand fehlt (dann keine Rechnung). */
+    val doseSuggester: de.glucobridge.domain.DoseSuggester? = runCatching {
+        Class.forName("de.glucobridge.dosing.FactorDoseSuggester").getDeclaredConstructor().newInstance()
+            as de.glucobridge.domain.DoseSuggester
+    }.getOrNull()
     val wearSyncer = WearSyncer(context.applicationContext, glucoseRepository)
     val glucoseAlerter = GlucoseAlerter(context.applicationContext, glucoseRepository)
 

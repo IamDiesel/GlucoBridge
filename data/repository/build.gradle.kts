@@ -10,4 +10,5 @@ dependencies {
     implementation(project(":core:glucose-api"))
     implementation(libs.kotlinx.coroutines.core)
     testImplementation(libs.kotlinx.coroutines.test)
+    testImplementation(libs.junit)
 }

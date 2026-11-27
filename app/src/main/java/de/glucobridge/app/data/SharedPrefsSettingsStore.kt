@@ -71,7 +71,9 @@ class SharedPrefsSettingsStore(context: Context) : SettingsStore {
             extremeRarityPermille = prefs.getInt(K_EX_RARITY, d.extremeRarityPermille).coerceIn(1, 100),
             extremeManualRate = prefs.getFloat(K_EX_RATE, d.extremeManualRate)
                 .coerceIn(TrendConfig.EXTREME_RATE_MIN, TrendConfig.EXTREME_RATE_MAX),
-            fastPollOnFall = prefs.getBoolean(K_FAST_FALL, d.fastPollOnFall)
+            fastPollOnFall = prefs.getBoolean(K_FAST_FALL, d.fastPollOnFall),
+            sensorCleanup = prefs.getBoolean(K_SENSOR_CLEANUP, d.sensorCleanup),
+            gapAlarmEnabled = prefs.getBoolean(K_GAP_ALARM, d.gapAlarmEnabled)
         )
     }
 
@@ -124,6 +126,8 @@ class SharedPrefsSettingsStore(context: Context) : SettingsStore {
             .putInt(K_EX_RARITY, settings.extremeRarityPermille)
             .putFloat(K_EX_RATE, settings.extremeManualRate)
             .putBoolean(K_FAST_FALL, settings.fastPollOnFall)
+            .putBoolean(K_SENSOR_CLEANUP, settings.sensorCleanup)
+            .putBoolean(K_GAP_ALARM, settings.gapAlarmEnabled)
             .apply()
     }
 
@@ -175,5 +179,7 @@ class SharedPrefsSettingsStore(context: Context) : SettingsStore {
         const val K_EX_RARITY = "extreme_rarity_permille"
         const val K_EX_RATE = "extreme_manual_rate"
         const val K_FAST_FALL = "fast_poll_on_fall"
+        const val K_SENSOR_CLEANUP = "sensor_cleanup"
+        const val K_GAP_ALARM = "gap_alarm_enabled"
     }
 }

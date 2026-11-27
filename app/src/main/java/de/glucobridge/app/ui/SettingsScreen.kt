@@ -458,6 +458,9 @@ private fun PushTab(vm: GlucoseViewModel, modifier: Modifier = Modifier) {
             onChange = { on -> vm.updateSettings { it.copy(wearSkipWhenDisconnected = on) } }
         )
         Spacer(Modifier.height(16.dp))
+
+        WatchActivitySection()
+        Spacer(Modifier.height(16.dp))
     }
 }
 
@@ -465,6 +468,8 @@ private fun PushTab(vm: GlucoseViewModel, modifier: Modifier = Modifier) {
 @Composable
 private fun AlarmTab(vm: GlucoseViewModel, modifier: Modifier = Modifier) {
     val settings by vm.settings.collectAsStateWithLifecycle()
+    var showLowEvents by remember { mutableStateOf(false) }
+    if (showLowEvents) LowEventsDialog(vm, settings, onDismiss = { showLowEvents = false })
     val ctx = LocalContext.current
     // Alarme sind Benachrichtigungen -> ab Android 13 braucht es die Erlaubnis dafuer.
     val notifLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
@@ -524,6 +529,14 @@ private fun AlarmTab(vm: GlucoseViewModel, modifier: Modifier = Modifier) {
             )
             OutlinedButton(onClick = { openChannel(GlucoseAlerter.CHANNEL_LOW) }) { Text("Ton & Vibration am Handy ändern") }
             Spacer(Modifier.height(16.dp))
+            SwitchRow(
+                title = "Alarm, wenn Werte ausbleiben",
+                description = "Kommen seit 5 Minuten keine Werte mehr (Sensorfehler, keine Verbindung), während " +
+                    "der Wert fiel und die Alarmgrenze in Reichweite war – oder schon im Tief –, wird wie bei " +
+                    "Unterzucker alarmiert. Wiederholt sich wie eingestellt, längstens eine Stunde.",
+                checked = settings.gapAlarmEnabled,
+                onChange = { on -> vm.updateSettings { it.copy(gapAlarmEnabled = on) } }
+            )
         }
 
         SwitchRow(
@@ -567,7 +580,7 @@ private fun AlarmTab(vm: GlucoseViewModel, modifier: Modifier = Modifier) {
         Spacer(Modifier.height(6.dp))
         Text(
             "In der Benachrichtigung lässt sich ein laufender Alarm für 30 min stummschalten. " +
-                "Veraltete Werte lösen keinen Alarm aus.",
+                "Veraltete Werte lösen keinen Alarm aus – außer dem Alarm bei ausbleibenden Werten.",
             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant
         )
         Spacer(Modifier.height(16.dp))
@@ -596,6 +609,26 @@ private fun AlarmTab(vm: GlucoseViewModel, modifier: Modifier = Modifier) {
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error
             )
         }
+
+        Spacer(Modifier.height(8.dp))
+        SectionTitle("Sensorstörungen und Fehlalarme")
+        SwitchRow(
+            title = "Sensorstörungen bereinigen",
+            description = "Live-Werte, denen der Server nachträglich widerspricht, und kurze Einbrüche mit " +
+                "sofortiger Erholung (z. B. Druck auf dem Sensor im Liegen) werden für Verlauf, Kennzahlen, " +
+                "Pfeil, Vorschau und Lernen ersetzt. Der aktuelle Wert und die Alarme bleiben unberührt: " +
+                "alarmiert wird immer, ein möglicher Fehlalarm wird nur gekennzeichnet.",
+            checked = settings.sensorCleanup,
+            onChange = { on -> vm.updateSettings { it.copy(sensorCleanup = on) } }
+        )
+        Text(
+            "Nach einem Tief, das vermutlich ein Fehlalarm war, fragt die Hauptansicht nach: Fehlalarm oder echt? " +
+                "Hier lassen sich alle Tiefs der letzten 14 Tage nachträglich bearbeiten – auch solche, die der " +
+                "Server nicht korrigiert hat.",
+            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Spacer(Modifier.height(8.dp))
+        OutlinedButton(onClick = { showLowEvents = true }) { Text("Tief-Ereignisse bearbeiten") }
     }
 }
 

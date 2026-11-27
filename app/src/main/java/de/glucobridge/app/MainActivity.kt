@@ -9,6 +9,7 @@ import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import de.glucobridge.app.ui.AppScreen
 import de.glucobridge.app.ui.GlucoseViewModel
+import de.glucobridge.app.ui.journal.JournalViewModel
 import de.glucobridge.app.ui.theme.GlucoBridgeTheme
 
 class MainActivity : ComponentActivity() {
@@ -23,7 +24,18 @@ class MainActivity : ComponentActivity() {
                         initializer { GlucoseViewModel(container.glucoseRepository) }
                     }
                 )
-                AppScreen(vm)
+                val journalVm: JournalViewModel = viewModel(
+                    factory = viewModelFactory {
+                        initializer {
+                            JournalViewModel(
+                                container.journalRepository, container.glucoseRepository, container.doseSuggester, container.journalFiles,
+                                container.foodLookup, container.mealPhotos, container.photoRecognizer,
+                                container.blsStore, container.photoProblem
+                            )
+                        }
+                    }
+                )
+                AppScreen(vm, journalVm)
             }
         }
     }

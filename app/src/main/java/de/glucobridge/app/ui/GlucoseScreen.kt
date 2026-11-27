@@ -45,6 +45,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -72,12 +73,20 @@ import de.glucobridge.core.model.GlucoseUnit
 import de.glucobridge.core.model.TargetRange
 import de.glucobridge.core.model.Trend
 import de.glucobridge.core.model.Zone
+import de.glucobridge.domain.ChartMark
+import de.glucobridge.domain.ChartSpan
 import de.glucobridge.domain.Forecast
+import de.glucobridge.domain.GapPolicy
 import de.glucobridge.domain.GlucoseState
+import de.glucobridge.domain.Journal
+import de.glucobridge.domain.JournalMarks
 import de.glucobridge.domain.PollPolicy
+import de.glucobridge.domain.bandAt
+import de.glucobridge.domain.extremeAt
 import de.glucobridge.domain.Settings
 import de.glucobridge.domain.TrendConfig
 import de.glucobridge.domain.TrendSource
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import java.time.Instant
@@ -88,7 +97,7 @@ import kotlin.math.ceil
 import kotlin.math.roundToInt
 
 @Composable
-fun GlucoseScreen(vm: GlucoseViewModel, modifier: Modifier = Modifier) {
+fun GlucoseScreen(vm: GlucoseViewModel, modifier: Modifier = Modifier, journal: Journal? = null) {
     val state by vm.state.collectAsStateWithLifecycle()
     val settings by vm.settings.collectAsStateWithLifecycle()
 
@@ -105,16 +114,17 @@ fun GlucoseScreen(vm: GlucoseViewModel, modifier: Modifier = Modifier) {
     when (val s = state) {
         GlucoseState.LoggedOut -> CenteredForm(modifier) { LoginForm(vm, null) }
         is GlucoseState.Error -> {
-            val last = lastContent
+            // Der Zustand bringt den letzten gueltigen Stand mit (samt Luecken-Vermerk).
+            val last = s.last ?: lastContent
             when {
                 // Nur ein fehlgeschlagener Login gehoert ins Login-Formular.
                 s.duringLogin -> CenteredForm(modifier) { LoginForm(vm, s.message) }
-                last != null -> ValueView(last, settings, vm, modifier, errorMessage = s.message)
+                last != null -> ValueView(last, settings, vm, modifier, errorMessage = s.message, journal = journal)
                 else -> CenteredForm(modifier) { FetchError(vm, s.message) }
             }
         }
         GlucoseState.Loading -> CenteredForm(modifier) { CircularProgressIndicator() }
-        is GlucoseState.Content -> ValueView(s, settings, vm, modifier)
+        is GlucoseState.Content -> ValueView(s, settings, vm, modifier, journal = journal)
     }
 }
 
@@ -284,12 +294,30 @@ private fun rateText(ratePerMin: Double, unit: GlucoseUnit): String {
 @Composable
 private fun ValueView(
     s: GlucoseState.Content, settings: Settings, vm: GlucoseViewModel, modifier: Modifier,
-    errorMessage: String? = null
+    errorMessage: String? = null, journal: Journal? = null
 ) {
     val zone = settings.target.zoneFor(s.reading.valueMgDl)
+    // Die Uhrzeit laeuft mit: bleiben Werte aus, muessen Alter und Ueberbrueckung von selbst weiterzaehlen.
+    val now by produceState(System.currentTimeMillis(), s.reading.timestampEpochMillis) {
+        while (true) {
+            value = System.currentTimeMillis()
+            delay(20_000L)
+        }
+    }
     // Veralteten Wert nie wie einen aktuellen zeigen: grau, ohne Trendpfeil, mit Hinweis.
-    val stale = s.reading.isStale(System.currentTimeMillis(), PollPolicy.staleThresholdMs(settings))
-    val color = if (stale) MaterialTheme.colorScheme.onSurfaceVariant else zoneColor(zone)
+    val stale = s.reading.isStale(now, PollPolicy.staleThresholdMs(settings))
+    // Luecke: ein Abrufversuch hat ergeben, dass seit mindestens 3 Minuten kein neuer Wert kam (der Sensor
+    // liefert sonst jede Minute). Das blosse Alter genuegt nicht - zwischen zwei Abrufen altert jeder Wert.
+    val gapMs = (now - s.reading.timestampEpochMillis).coerceAtLeast(0L)
+    val inGap = GapPolicy.active(s.sensor.gap, s.reading) && gapMs >= GapPolicy.NOTICE_MS
+    // Die Vorschau bleibt waehrend einer Luecke stehen, solange sie reicht (15 min) - als Ueberbrueckung.
+    val fcVisible = if (inGap) gapMs <= FORECAST_VISIBLE_MS else !stale
+    val color = when {
+        stale -> MaterialTheme.colorScheme.onSurfaceVariant
+        inGap -> zoneColor(zone).copy(alpha = 0.6f)
+        else -> zoneColor(zone)
+    }
+    var showLowEvents by remember { mutableStateOf(false) }
 
     val scope = rememberCoroutineScope()
     var refreshing by remember { mutableStateOf(false) }
@@ -311,6 +339,15 @@ private fun ValueView(
     // Fuers Zeichnen beruhigt (geglaettete Verlaufspunkte statt roher Live-Werte, wo vorhanden) und
     // ausgeduennt; die Kennzahlen darunter rechnen mit allen Werten.
     val chartPoints = remember(visible) { downsample(calmSeries(visible), MAX_CHART_POINTS) }
+    // Tagebuch-Eintraege im gezeigten Zeitraum (null = Tagebuch leer oder Anzeige abgeschaltet).
+    val chartMarks = remember(journal?.meals, journal?.doses, chartPoints) {
+        val first = chartPoints.firstOrNull()?.timestampEpochMillis
+        if (journal == null || first == null) emptyList() else JournalMarks.between(journal, first, Long.MAX_VALUE)
+    }
+    val chartSpans = remember(journal?.activities, chartPoints, now) {
+        val first = chartPoints.firstOrNull()?.timestampEpochMillis
+        if (journal == null || first == null) emptyList() else JournalMarks.spans(journal, first, Long.MAX_VALUE, now)
+    }
 
     PullToRefreshBox(
         isRefreshing = refreshing,
@@ -338,9 +375,53 @@ private fun ValueView(
                 )
             }
             Text("${unitLabel(settings.unit)} · ${ageLabel(s.reading.timestampEpochMillis)}", style = MaterialTheme.typography.titleMedium)
-            // Tempo, Vorschau und Extremfall - nur zu einem aktuellen Wert.
             val info = s.trend
-            if (!stale && info != null) {
+            if (inGap) {
+                // Keine neuen Werte: letzten Wert mit Alter zeigen und mit der Vorschau ueberbruecken.
+                val minutes = gapMs / 60_000L
+                val reachable = s.sensor.gap?.serverReachable ?: (errorMessage == null)
+                val muted = MaterialTheme.colorScheme.onSurfaceVariant
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "Keine neuen Werte seit $minutes min",
+                    color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    if (reachable) "Der Server antwortet – der Sensor meldet gerade nichts (z. B. Sensorfehler in der Libre-App)."
+                    else "Keine Verbindung zum Server.",
+                    style = MaterialTheme.typography.bodySmall, color = muted, textAlign = TextAlign.Center
+                )
+                val fc = info?.forecast
+                val band = fc?.bandAt(gapMs / 60_000.0)
+                if (fc != null && band != null) {
+                    Text(
+                        "geschätzt jetzt ${formatGlucose(band.second, settings.unit)} " +
+                            "(${formatGlucose(band.first, settings.unit)}–${formatGlucose(band.third, settings.unit)})",
+                        style = MaterialTheme.typography.bodyLarge
+                    )
+                    val ex = fc.extremeAt(gapMs / 60_000.0)
+                    if (ex != null) {
+                        Text(
+                            "im Extremfall jetzt ${formatGlucose(ex, settings.unit)}",
+                            style = MaterialTheme.typography.bodyMedium, color = zoneColor(Zone.LOW)
+                        )
+                    }
+                    Text(
+                        "Schätzung aus dem Verlauf vor der Lücke, reicht bis 15 min.",
+                        style = MaterialTheme.typography.bodySmall, color = muted
+                    )
+                } else {
+                    val risky = GapPolicy.atRisk(settings, s.reading, info)
+                    Text(
+                        if (risky) "Aktueller Wert unbekannt – bitte blutig messen." else "Aktueller Wert unbekannt.",
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = if (risky) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface
+                    )
+                }
+            }
+            // Tempo, Vorschau und Extremfall - nur zu einem aktuellen Wert.
+            if (!inGap && !stale && info != null) {
                 val muted = MaterialTheme.colorScheme.onSurfaceVariant
                 Spacer(Modifier.height(4.dp))
                 Text(rateText(info.ratePerMin, settings.unit), style = MaterialTheme.typography.bodyMedium, color = muted)
@@ -365,8 +446,28 @@ private fun ValueView(
                     }
                 }
             }
-            if (stale) {
-                Text("Veraltet", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.labelLarge)
+            // Auffaelligkeiten des Sensors: nur kennzeichnen - alarmiert wird unabhaengig davon.
+            if (!inGap) {
+                val drop = s.sensor.suddenDrop
+                if (drop != null) {
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "Sehr schneller Abfall (${formatGlucose(drop, settings.unit)} in wenigen Minuten). Kann echt sein " +
+                            "oder Druck auf dem Sensor – im Zweifel blutig messen.",
+                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error,
+                        textAlign = TextAlign.Center
+                    )
+                }
+                val dip = s.sensor.bridgedDip
+                if (dip != null) {
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "Einbruch um ${fmtTime(dip.timestampEpochMillis)} auf ${formatGlucose(dip.valueMgDl, settings.unit)} " +
+                            "hat sich sofort erholt – vermutlich eine Sensorstörung. Pfeil und Vorschau lassen ihn aus.",
+                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center
+                    )
+                }
             }
             if (errorMessage != null) {
                 Spacer(Modifier.height(6.dp))
@@ -374,6 +475,12 @@ private fun ValueView(
                     "Letzter Abruf fehlgeschlagen: $errorMessage",
                     color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall
                 )
+            }
+
+            // Rueckfragen: Tiefs, die vermutlich Fehlalarme waren (juengstes zuerst).
+            s.sensor.openEvents.asReversed().forEach { event ->
+                Spacer(Modifier.height(12.dp))
+                LowEventCard(event, settings, onVerdict = { vm.setLowVerdict(event, it) })
             }
 
             Spacer(Modifier.height(16.dp))
@@ -398,28 +505,35 @@ private fun ValueView(
                     unit = settings.unit,
                     alarmLowMgDl = if (settings.alarmLowEnabled) settings.alarmLowMgDl else null,
                     alarmHighMgDl = if (settings.alarmHighEnabled) settings.alarmHighMgDl else null,
-                    forecast = s.trend?.forecast?.takeIf { !stale },
+                    forecast = s.trend?.forecast?.takeIf { fcVisible },
+                    marks = chartMarks,
+                    spans = chartSpans,
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp).height(256.dp)
                 )
             }
 
             // Hochformat: eigener, gut lesbarer Ausschnitt fuer die Vorschau - im grossen Diagramm ist
             // sie vor allem bei langen Zeitraeumen zu klein. Im Querformat bleibt es beim Diagramm.
-            val panelForecast = s.trend?.forecast?.takeIf { !stale }
+            val panelForecast = s.trend?.forecast?.takeIf { fcVisible }
             if (panelForecast != null &&
                 LocalConfiguration.current.orientation == Configuration.ORIENTATION_PORTRAIT
             ) {
                 Spacer(Modifier.height(16.dp))
                 ForecastPanel(
                     history = s.history, fc = panelForecast, settings = settings,
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp)
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp),
+                    replaced = s.sensor.replaced,
+                    nowMs = if (inGap) now else null
                 )
             }
 
             Spacer(Modifier.height(16.dp))
             StatsRow(visible, settings)
 
-            Spacer(Modifier.height(16.dp))
+            Spacer(Modifier.height(8.dp))
+            TextButton(onClick = { showLowEvents = true }) { Text("Tief-Ereignisse bearbeiten") }
+
+            Spacer(Modifier.height(8.dp))
             Text(
                 "Zum Aktualisieren nach unten ziehen",
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -427,7 +541,11 @@ private fun ValueView(
             Spacer(Modifier.height(16.dp))
         }
     }
+    if (showLowEvents) LowEventsDialog(vm, settings, onDismiss = { showLowEvents = false })
 }
+
+// Waehrend einer Luecke bleibt die Vorschau so lange stehen, wie ihre Zeitachse reicht.
+private const val FORECAST_VISIBLE_MS = 17L * 60_000L
 
 /**
  * Kennzahlen des angezeigten Zeitraums, zeitgewichtet: jeder Messpunkt gilt bis zum naechsten
@@ -487,6 +605,8 @@ private fun GlucoseChart(
     alarmLowMgDl: Int? = null,
     alarmHighMgDl: Int? = null,
     forecast: Forecast? = null,
+    marks: List<ChartMark> = emptyList(),
+    spans: List<ChartSpan> = emptyList(),
     modifier: Modifier = Modifier
 ) {
     val pts = remember(history) { history.sortedBy { it.timestampEpochMillis } }
@@ -519,6 +639,8 @@ private fun GlucoseChart(
     // Kurve im Zielbereich in der Akzentfarbe; ausserhalb faerbt sie sich in der Zonenfarbe.
     val accent = MaterialTheme.colorScheme.primary
     val surfaceColor = MaterialTheme.colorScheme.surface
+    // Marken aus dem Tagebuch tragen dessen Farbton - so ist sichtbar, dass sie nicht vom Sensor stammen.
+    val journalColor = MaterialTheme.colorScheme.tertiary
     val axisArgb = MaterialTheme.colorScheme.onSurfaceVariant.toArgb()
     val boxBg = MaterialTheme.colorScheme.inverseSurface
     val boxTextArgb = MaterialTheme.colorScheme.inverseOnSurface.toArgb()
@@ -882,6 +1004,82 @@ private fun GlucoseChart(
                 drawCircle(colorOf(values[lastIdx]), 6.5f, lc)
             }
 
+            // Bewegung aus dem Tagebuch (Training, Gehen; Schlaf blasser): Balken direkt ueber der Zeitachse.
+            if (spans.isNotEmpty() && tAxis1 > t0) {
+                clipRect(plotLeft, plotTop, plotRight, plotBottom) {
+                    for (sp in spans) {
+                        val a = maxOf(sp.start, t0)
+                        val b = minOf(sp.end, tAxis1)
+                        if (b <= a) continue
+                        val xa = sx((a - t0).toFloat() / (tAxis1 - t0).toFloat())
+                        val xb = sx((b - t0).toFloat() / (tAxis1 - t0).toFloat())
+                        drawLine(
+                            journalColor.copy(alpha = if (sp.sleep) 0.28f else 0.8f),
+                            Offset(xa, plotBottom - 3f), Offset(maxOf(xb, xa + 3f), plotBottom - 3f), 6f
+                        )
+                    }
+                }
+            }
+
+            // Tagebuch (Mahlzeiten, Insulin): Marke am unteren Rand, Punkt auf der Kurve zur Zeit des Eintrags.
+            if (marks.isNotEmpty() && tAxis1 > t0) {
+                // Kurvenwert zu einer Zeit; null in einer Luecke des Verlaufs (dann gibt es keinen Punkt).
+                val maxGapMs = maxOf(45L * 60_000L, (t1 - t0) / 40L)
+                fun valueAt(t: Long): Float? {
+                    if (t < t0) return null
+                    if (t >= t1) return values.last().toFloat()
+                    var lo = 0
+                    var hi = pts.size - 1
+                    while (hi - lo > 1) {
+                        val mid = (lo + hi) ushr 1
+                        if (pts[mid].timestampEpochMillis <= t) lo = mid else hi = mid
+                    }
+                    val ta = pts[lo].timestampEpochMillis
+                    val gap = pts[hi].timestampEpochMillis - ta
+                    if (gap <= 0L) return values[lo].toFloat()
+                    if (gap > maxGapMs) return null
+                    return values[lo] + (values[hi] - values[lo]) * ((t - ta).toFloat() / gap.toFloat())
+                }
+                val jPaint = Paint().apply {
+                    isAntiAlias = true; color = journalColor.toArgb(); textSize = 10.sp.toPx()
+                    textAlign = Paint.Align.CENTER; isFakeBoldText = true
+                }
+                val textBase = plotBottom - 9f
+                val textTop = textBase - jPaint.textSize
+                val dotted = PathEffect.dashPathEffect(floatArrayOf(3f, 6f), 0f)
+                var lastRight = Float.NEGATIVE_INFINITY
+                clipRect(plotLeft, plotTop, plotRight, plotBottom) {
+                    for (m in marks) {
+                        // Ein Eintrag kurz nach dem letzten Messwert steht am rechten Rand.
+                        val tm = if (m.time > tAxis1 && m.time - t1 <= 20L * 60_000L) tAxis1 else m.time
+                        if (tm < t0 || tm > tAxis1) continue
+                        val x = sx((tm - t0).toFloat() / (tAxis1 - t0).toFloat())
+                        if (x < plotLeft - 4f || x > plotRight + 4f) continue
+                        val label = markLabel(m)
+                        val w = jPaint.measureText(label)
+                        val tx = x.coerceIn(plotLeft + w / 2f + 2f, maxOf(plotLeft + w / 2f + 2f, plotRight - w / 2f - 2f))
+                        // Beschriftung nur, wo Platz ist - beim Hineinzoomen erscheinen die uebrigen.
+                        val showLabel = tx - w / 2f > lastRight + 8f
+                        drawLine(journalColor, Offset(x, plotBottom), Offset(x, plotBottom - 7f), 3f)
+                        val yCurve = valueAt(tm)?.let { sy(it) }
+                        if (yCurve != null) {
+                            val lineEnd = if (showLabel) textTop - 3f else plotBottom - 9f
+                            if (yCurve + 8f < lineEnd) {
+                                drawLine(journalColor.copy(alpha = 0.45f), Offset(x, yCurve + 8f), Offset(x, lineEnd), 1.5f, pathEffect = dotted)
+                            }
+                            drawCircle(surfaceColor, 6.5f, Offset(x, yCurve))
+                            // Gefuellt = mit Mahlzeit, hohl = nur Insulin.
+                            if (m.hasMeal) drawCircle(journalColor, 4.5f, Offset(x, yCurve))
+                            else drawCircle(journalColor, 4f, Offset(x, yCurve), style = Stroke(width = 2f))
+                        }
+                        if (showLabel) {
+                            drawContext.canvas.nativeCanvas.drawText(label, tx, textBase, jPaint)
+                            lastRight = tx + w / 2f
+                        }
+                    }
+                }
+            }
+
             // Achsenrahmen
             drawLine(gridColor, Offset(plotLeft, plotTop), Offset(plotLeft, plotBottom), 1.5f)
             drawLine(gridColor, Offset(plotLeft, plotBottom), Offset(plotRight, plotBottom), 1.5f)
@@ -893,6 +1091,7 @@ private fun GlucoseChart(
             var cursorColor = lineColor
             var line1 = ""
             var line2 = ""
+            var line3 = ""          // Tagebuch-Eintrag an dieser Stelle (falls einer in der Naehe liegt)
             if (ci != null && ci in pts.indices) {
                 val p = pts[ci]
                 cursorX = sx(fracOf(ci))
@@ -901,6 +1100,13 @@ private fun GlucoseChart(
                 line1 = "${formatGlucose(p.valueMgDl, unit)} ${unitLabel(unit)}"
                 line2 = if (multiDay) "${fmtDate(p.timestampEpochMillis)} ${fmtTime(p.timestampEpochMillis)}"
                 else fmtTime(p.timestampEpochMillis)
+                if (marks.isNotEmpty()) {
+                    // So nah muss ein Eintrag am gewaehlten Messpunkt liegen (bei langen Zeitraeumen liegen die Punkte weiter auseinander).
+                    val near = maxOf(10L * 60_000L, (t1 - t0) / pts.size.coerceAtLeast(1))
+                    marks.minByOrNull { abs(it.time - p.timestampEpochMillis) }
+                        ?.takeIf { abs(it.time - p.timestampEpochMillis) <= near }
+                        ?.let { line3 = "${fmtTime(it.time)}: ${markLabel(it)}" }
+                }
             } else if (ci != null && fc != null && tAxis1 > t0 && ci - pts.size in TrendConfig.FORECAST_MINUTES.indices) {
                 val k = ci - pts.size
                 val minutes = TrendConfig.FORECAST_MINUTES[k]
@@ -922,11 +1128,11 @@ private fun GlucoseChart(
                 val boxPaint = Paint().apply {
                     isAntiAlias = true; color = boxTextArgb; textSize = 12.sp.toPx()
                 }
-                val tw = maxOf(boxPaint.measureText(line1), boxPaint.measureText(line2))
+                val tw = maxOf(boxPaint.measureText(line1), boxPaint.measureText(line2), boxPaint.measureText(line3))
                 val padH = 8f; val padV = 6f; val lineGap = 4f
                 val lineH = boxPaint.textSize
                 val boxW = tw + padH * 2
-                val boxH = lineH * 2 + lineGap + padV * 2
+                val boxH = lineH * 2 + lineGap + padV * 2 + (if (line3.isEmpty()) 0f else lineH + lineGap)
                 var boxX = pxp + 10f
                 if (boxX + boxW > plotRight) boxX = pxp - 10f - boxW
                 if (boxX < plotLeft) boxX = plotLeft + 2f
@@ -939,6 +1145,9 @@ private fun GlucoseChart(
                 )
                 drawContext.canvas.nativeCanvas.drawText(line1, boxX + padH, boxY + padV + lineH - 2f, boxPaint)
                 drawContext.canvas.nativeCanvas.drawText(line2, boxX + padH, boxY + padV + lineH * 2 + lineGap - 2f, boxPaint)
+                if (line3.isNotEmpty()) {
+                    drawContext.canvas.nativeCanvas.drawText(line3, boxX + padH, boxY + padV + lineH * 3 + lineGap * 2 - 2f, boxPaint)
+                }
             }
         }
 
@@ -972,6 +1181,16 @@ private fun GlucoseChart(
             )
         }
     }
+}
+
+/** Beschriftung einer Tagebuch-Marke: "52 g · 6 IE", Basal als "B 12". */
+private fun markLabel(m: ChartMark): String {
+    fun units(v: Double): String = if (v == Math.rint(v)) v.toLong().toString() else String.format(java.util.Locale.GERMANY, "%.1f", v)
+    val parts = ArrayList<String>(3)
+    if (m.carbs > 0.0) parts.add("${m.carbs.roundToInt()} g")
+    if (m.bolus > 0.0) parts.add("${units(m.bolus)} IE")
+    if (m.basal > 0.0) parts.add("B ${units(m.basal)}")
+    return if (parts.isEmpty()) "•" else parts.joinToString(" · ")
 }
 
 internal fun zoneColor(zone: Zone): Color = when (zone) {

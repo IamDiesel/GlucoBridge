@@ -97,7 +97,12 @@ data class Settings(
     /** Feste Extremlinie: Tempo in mg/dL pro Minute. */
     val extremeManualRate: Float = TrendConfig.EXTREME_RATE_DEFAULT,
     /** PULL: bei fallendem Pfeil und Tief-Grenze in Reichweite jede Minute abrufen (siehe PollPolicy.fastFallDue). */
-    val fastPollOnFall: Boolean = true
+    val fastPollOnFall: Boolean = true,
+    // ===== SENSORSTOERUNGEN UND LUECKEN (siehe Sensor.kt) =====
+    /** Live-Werte, denen der Server-Verlauf widerspricht, und kurze Einbrueche mit sofortiger Erholung bereinigen. */
+    val sensorCleanup: Boolean = true,
+    /** Alarm, wenn in riskanter Lage (fallend, Tief-Grenze in Reichweite) keine Werte mehr kommen. */
+    val gapAlarmEnabled: Boolean = true
 )
 
 /**
@@ -186,9 +191,12 @@ object PollPolicy {
         nowMillis: Long,
         hourOfDay: Int,
         ratePerMin: Double? = null,
-        fastFall: Boolean = false
+        fastFall: Boolean = false,
+        gapRisk: Boolean = false
     ): Int {
         val base = s.pollIntervalMin
+        // Keine neuen Werte in riskanter Lage (siehe [GapPolicy.fastPollDue]): jede Minute nachfragen.
+        if (gapRisk) return 1
         // Ohne (aktuellen) Wert kein verlaessliches Bild -> beim eingestellten Intervall bleiben.
         if (reading == null || reading.isStale(nowMillis, staleThresholdMs(s))) return base
         // Abfall mit Tief-Grenze in Reichweite (siehe [fastFallDue]): jede Minute abrufen.
@@ -289,14 +297,26 @@ interface SettingsStore {
 sealed interface GlucoseState {
     data object LoggedOut : GlucoseState
     data object Loading : GlucoseState
-    /** [trend]: berechnetes Tempo, Pfeil und Vorschau zum aktuellen Wert (null = zu wenige Live-Werte). */
+    /**
+     * [reading] ist immer der gemessene Wert. [history] ist bereinigt (siehe [SensorCleanup]).
+     * [trend]: berechnetes Tempo, Pfeil und Vorschau zum aktuellen Wert (null = zu wenige Live-Werte).
+     * [sensor]: Luecke, Auffaelligkeiten und offene Rueckfragen zu Tiefs.
+     */
     data class Content(
         val reading: GlucoseReading,
         val history: List<GlucoseReading> = emptyList(),
-        val trend: TrendInfo? = null
+        val trend: TrendInfo? = null,
+        val sensor: SensorInfo = SensorInfo()
     ) : GlucoseState
-    /** duringLogin = der Login selbst schlug fehl (-> Login-Formular); sonst ein Abruffehler. */
-    data class Error(val message: String, val duringLogin: Boolean = false) : GlucoseState
+    /**
+     * duringLogin = der Login selbst schlug fehl (-> Login-Formular); sonst ein Abruffehler.
+     * [last] = letzter gueltiger Stand (mit Luecken-Vermerk), damit Anzeige und Alarm weiterrechnen koennen.
+     */
+    data class Error(
+        val message: String,
+        val duringLogin: Boolean = false,
+        val last: Content? = null
+    ) : GlucoseState
 }
 
 /** Zentrale, quellenunabhaengige Fassade fuer die Praesentation. */
@@ -323,9 +343,14 @@ interface GlucoseRepository {
     suspend fun trendPreview(thresholds: TrendThresholds, days: Int = 14): TrendPreview? = null
     /** Reiter "Trend": Stand des gelernten Modells, aktuelle Extremlinie, Selbstkontrolle des Faechers. */
     suspend fun trendModelStatus(): TrendModelStatus? = null
+    /** Tief-Ereignisse der letzten [days] Tage (aus den gemessenen Werten), aelteste zuerst. */
+    suspend fun lowEvents(days: Int = 14): List<LowEvent> = emptyList()
+    /** Entscheidung zu einem Tief: Fehlalarm / war echt; OPEN nimmt die Entscheidung zurueck. */
+    suspend fun setLowVerdict(startTs: Long, endTs: Long, verdict: LowVerdict) {}
 }
 
-enum class AlarmKind { LOW, HIGH }
+/** NO_DATA: in riskanter Lage kommen keine Werte mehr (siehe [GapPolicy]). */
+enum class AlarmKind { LOW, HIGH, NO_DATA }
 
 /** ALARM: wann ein Unter-/Ueberzucker-Alarm ausgeloest wird (reine Logik, ohne Android). */
 object AlarmPolicy {
@@ -338,6 +363,13 @@ object AlarmPolicy {
             else -> null
         }
     }
+
+    /**
+     * Alarm "keine Werte": hat Vorrang, sobald in riskanter Lage seit 5 Minuten nichts mehr kommt - auch
+     * wenn der letzte Wert inzwischen als veraltet gilt und [kindFor] deshalb schweigt.
+     */
+    fun gapKind(s: Settings, r: GlucoseReading, info: TrendInfo?, gap: SensorGap?, nowMillis: Long): AlarmKind? =
+        if (GapPolicy.alarmDue(s, r, info, gap, nowMillis)) AlarmKind.NO_DATA else null
 
     /** Hoerbar ausloesen? Neu aufgetreten (oder Art gewechselt) oder Wiederholzeit abgelaufen. */
     fun shouldFire(

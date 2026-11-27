@@ -47,13 +47,18 @@ private const val PANEL_FUTURE_MS = 17L * 60_000L
  * Eigener Ausschnitt fuer die Vorschau (Hochformat): die Live-Werte der letzten 30 Minuten, auf denen
  * die Schaetzung beruht, und der Faecher fuer 5/10/15 Minuten mit beschrifteten Punkten. Tippen oder
  * Ziehen setzt einen Cursor - auf die gemessenen Werte ebenso wie auf die Vorschau-Punkte.
+ * [history] ist bereinigt; [replaced] sind die gemessenen Werte, die dabei ersetzt wurden (Sensorstoerung) -
+ * sie bleiben als hohle Punkte sichtbar. [nowMs] ist gesetzt, solange keine neuen Werte kommen: dann
+ * markiert eine Linie, wo "jetzt" im Faecher liegt.
  */
 @Composable
 internal fun ForecastPanel(
     history: List<GlucoseReading>,
     fc: Forecast,
     settings: Settings,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    replaced: List<GlucoseReading> = emptyList(),
+    nowMs: Long? = null
 ) {
     val unit = settings.unit
     val mins = TrendConfig.FORECAST_MINUTES
@@ -72,6 +77,11 @@ internal fun ForecastPanel(
         }
     }
     var sel by remember(fc.anchorTs) { mutableStateOf<Int?>(null) }
+    // Gemessene, aber ersetzte Werte im Ausschnitt.
+    val ghosts = remember(replaced, fc.anchorTs) {
+        replaced.filter { it.timestampEpochMillis >= tStart && it.timestampEpochMillis < fc.anchorTs }
+    }
+    val errorColor = MaterialTheme.colorScheme.error
 
     val accent = MaterialTheme.colorScheme.primary
     val onSurface = MaterialTheme.colorScheme.onSurface
@@ -130,6 +140,10 @@ internal fun ForecastPanel(
             var minV = minOf(fc.anchorValue, fc.lo.min(), fc.extreme?.min() ?: Int.MAX_VALUE)
             var maxV = maxOf(fc.anchorValue, fc.hi.max())
             for (r in live) {
+                minV = minOf(minV, r.valueMgDl)
+                maxV = maxOf(maxV, r.valueMgDl)
+            }
+            for (r in ghosts) {
                 minV = minOf(minV, r.valueMgDl)
                 maxV = maxOf(maxV, r.valueMgDl)
             }
@@ -197,11 +211,30 @@ internal fun ForecastPanel(
             for (m in listOf(-30, -20, -10, 0, 5, 10, 15)) {
                 val tx = x(fc.anchorTs + m * 60_000L)
                 val text = when {
-                    m == 0 -> "jetzt"
+                    m == 0 -> if (nowMs == null) "jetzt" else "letzter"
                     m > 0 -> "+$m"
                     else -> "$m"
                 }
                 canvas.drawText(text, tx, bottom + axisText + 4f, xLabel)
+            }
+
+            // Ersetzte Messwerte (Sensorstoerung): hohle Punkte, damit sichtbar bleibt, was gemessen wurde.
+            for (r in ghosts) {
+                drawCircle(
+                    muted, 5f, Offset(x(r.timestampEpochMillis), y(r.valueMgDl.toFloat())),
+                    style = Stroke(width = 1.8f)
+                )
+            }
+            // Luecke: wo "jetzt" im Faecher liegt.
+            if (nowMs != null && nowMs > fc.anchorTs && nowMs <= tEnd) {
+                val nx = x(nowMs)
+                drawLine(
+                    errorColor, Offset(nx, top), Offset(nx, bottom), 2.5f,
+                    pathEffect = PathEffect.dashPathEffect(floatArrayOf(8f, 6f), 0f)
+                )
+                xLabel.color = errorColor.toArgb()
+                canvas.drawText("jetzt", nx, top - 4f, xLabel)
+                xLabel.color = muted.toArgb()
             }
 
             // Gemessene Werte: Linie mit Punkten.
@@ -299,6 +332,12 @@ internal fun ForecastPanel(
                 drawLine(onSurface.copy(alpha = 0.5f), Offset(cx, top), Offset(cx, bottom), 1.5f)
                 drawCircle(onSurface, 11f, Offset(cx, cy), style = Stroke(width = 2.5f))
             }
+        }
+        if (ghosts.isNotEmpty()) {
+            Text(
+                "Hohle Punkte: gemessen, aber als Sensorstörung ersetzt.",
+                style = MaterialTheme.typography.bodySmall, color = muted
+            )
         }
     }
 }

@@ -38,4 +38,6 @@ dependencies {
     implementation(libs.androidx.wear.protolayout.material)
     implementation(libs.androidx.wear.complications.datasource.ktx)
     implementation(libs.androidx.concurrent.futures)
+    // Bewegung/Training/Puls im Hintergrund (Health Services, siehe ActivityMonitor.kt)
+    implementation(libs.androidx.health.services.client)
 }

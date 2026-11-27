@@ -36,3 +36,8 @@ include(":data:repository")
 if (file("data/source-ale/build.gradle.kts").exists()) {
     include(":data:source-ale")
 }
+
+// Privates Dosis-Modul (git-ignoriert): nur einbinden, wenn lokal vorhanden -> absent-safe Build.
+if (file("feature/dosing/build.gradle.kts").exists()) {
+    include(":feature:dosing")
+}
