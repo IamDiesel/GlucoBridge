@@ -9,6 +9,10 @@ import de.glucobridge.domain.WearHistoryMode
 import de.glucobridge.domain.WearMode
 import de.glucobridge.domain.WearUrgency
 import de.glucobridge.domain.SettingsStore
+import de.glucobridge.domain.ExtremeMode
+import de.glucobridge.domain.TrendConfig
+import de.glucobridge.domain.TrendSensitivity
+import de.glucobridge.domain.TrendSource
 
 /** Einfache, nicht-sensible Einstellungen in SharedPreferences (FR-P). */
 class SharedPrefsSettingsStore(context: Context) : SettingsStore {
@@ -51,7 +55,23 @@ class SharedPrefsSettingsStore(context: Context) : SettingsStore {
             alarmRepeatMin = prefs.getInt(K_ALARM_REPEAT, d.alarmRepeatMin).coerceIn(0, 120),
             alarmOnPhone = prefs.getBoolean(K_ALARM_PHONE, d.alarmOnPhone),
             alarmOnWatch = prefs.getBoolean(K_ALARM_WATCH, d.alarmOnWatch),
-            historyRetentionDays = prefs.getInt(K_RETENTION, d.historyRetentionDays).coerceAtLeast(0)
+            historyRetentionDays = prefs.getInt(K_RETENTION, d.historyRetentionDays).coerceAtLeast(0),
+            trendSource = runCatching { TrendSource.valueOf(prefs.getString(K_TREND_SRC, d.trendSource.name)!!) }.getOrDefault(d.trendSource),
+            trendSensitivity = runCatching { TrendSensitivity.valueOf(prefs.getString(K_TREND_SENS, d.trendSensitivity.name)!!) }.getOrDefault(d.trendSensitivity),
+            trendFallEarlier = prefs.getBoolean(K_TREND_FALL_EARLIER, d.trendFallEarlier),
+            trendRiseSlight = prefs.getFloat(K_TREND_RISE_1, d.trendRiseSlight),
+            trendRiseStrong = prefs.getFloat(K_TREND_RISE_2, d.trendRiseStrong),
+            trendFallSlight = prefs.getFloat(K_TREND_FALL_1, d.trendFallSlight),
+            trendFallStrong = prefs.getFloat(K_TREND_FALL_2, d.trendFallStrong),
+            forecastEnabled = prefs.getBoolean(K_FC_ON, d.forecastEnabled),
+            forecastOnWatch = prefs.getBoolean(K_FC_WATCH, d.forecastOnWatch),
+            forecastCoverage = if (prefs.getInt(K_FC_COVERAGE, d.forecastCoverage) >= 90) 90 else 80,
+            extremeEnabled = prefs.getBoolean(K_EX_ON, d.extremeEnabled),
+            extremeMode = runCatching { ExtremeMode.valueOf(prefs.getString(K_EX_MODE, d.extremeMode.name)!!) }.getOrDefault(d.extremeMode),
+            extremeRarityPermille = prefs.getInt(K_EX_RARITY, d.extremeRarityPermille).coerceIn(1, 100),
+            extremeManualRate = prefs.getFloat(K_EX_RATE, d.extremeManualRate)
+                .coerceIn(TrendConfig.EXTREME_RATE_MIN, TrendConfig.EXTREME_RATE_MAX),
+            fastPollOnFall = prefs.getBoolean(K_FAST_FALL, d.fastPollOnFall)
         )
     }
 
@@ -89,6 +109,21 @@ class SharedPrefsSettingsStore(context: Context) : SettingsStore {
             .putBoolean(K_ALARM_PHONE, settings.alarmOnPhone)
             .putBoolean(K_ALARM_WATCH, settings.alarmOnWatch)
             .putInt(K_RETENTION, settings.historyRetentionDays)
+            .putString(K_TREND_SRC, settings.trendSource.name)
+            .putString(K_TREND_SENS, settings.trendSensitivity.name)
+            .putBoolean(K_TREND_FALL_EARLIER, settings.trendFallEarlier)
+            .putFloat(K_TREND_RISE_1, settings.trendRiseSlight)
+            .putFloat(K_TREND_RISE_2, settings.trendRiseStrong)
+            .putFloat(K_TREND_FALL_1, settings.trendFallSlight)
+            .putFloat(K_TREND_FALL_2, settings.trendFallStrong)
+            .putBoolean(K_FC_ON, settings.forecastEnabled)
+            .putBoolean(K_FC_WATCH, settings.forecastOnWatch)
+            .putInt(K_FC_COVERAGE, settings.forecastCoverage)
+            .putBoolean(K_EX_ON, settings.extremeEnabled)
+            .putString(K_EX_MODE, settings.extremeMode.name)
+            .putInt(K_EX_RARITY, settings.extremeRarityPermille)
+            .putFloat(K_EX_RATE, settings.extremeManualRate)
+            .putBoolean(K_FAST_FALL, settings.fastPollOnFall)
             .apply()
     }
 
@@ -125,5 +160,20 @@ class SharedPrefsSettingsStore(context: Context) : SettingsStore {
         const val K_ALARM_PHONE = "alarm_on_phone"
         const val K_ALARM_WATCH = "alarm_on_watch"
         const val K_RETENTION = "history_retention_days"
+        const val K_TREND_SRC = "trend_source"
+        const val K_TREND_SENS = "trend_sensitivity"
+        const val K_TREND_FALL_EARLIER = "trend_fall_earlier"
+        const val K_TREND_RISE_1 = "trend_rise_slight"
+        const val K_TREND_RISE_2 = "trend_rise_strong"
+        const val K_TREND_FALL_1 = "trend_fall_slight"
+        const val K_TREND_FALL_2 = "trend_fall_strong"
+        const val K_FC_ON = "forecast_enabled"
+        const val K_FC_WATCH = "forecast_on_watch"
+        const val K_FC_COVERAGE = "forecast_coverage"
+        const val K_EX_ON = "extreme_enabled"
+        const val K_EX_MODE = "extreme_mode"
+        const val K_EX_RARITY = "extreme_rarity_permille"
+        const val K_EX_RATE = "extreme_manual_rate"
+        const val K_FAST_FALL = "fast_poll_on_fall"
     }
 }

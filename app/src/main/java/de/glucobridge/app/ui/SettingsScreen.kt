@@ -74,7 +74,7 @@ fun SettingsScreen(vm: GlucoseViewModel, modifier: Modifier = Modifier) {
     var tab by rememberSaveable { mutableStateOf(0) }
     Column(modifier.fillMaxSize()) {
         // Abruf (Pull) und Uhr (Push) sind bewusst getrennte Reiter.
-        val titles = listOf("Allgemein", "Abruf", "Uhr", "Alarm", "Export")
+        val titles = listOf("Allgemein", "Trend", "Abruf", "Uhr", "Alarm", "Export")
         ScrollableTabRow(selectedTabIndex = tab, edgePadding = 8.dp) {
             titles.forEachIndexed { i, title ->
                 Tab(selected = tab == i, onClick = { tab = i }, text = { Text(title) })
@@ -82,9 +82,10 @@ fun SettingsScreen(vm: GlucoseViewModel, modifier: Modifier = Modifier) {
         }
         when (tab) {
             0 -> GeneralTab(vm, Modifier.fillMaxSize())
-            1 -> PullTab(vm, Modifier.fillMaxSize())
-            2 -> PushTab(vm, Modifier.fillMaxSize())
-            3 -> AlarmTab(vm, Modifier.fillMaxSize())
+            1 -> TrendTab(vm, Modifier.fillMaxSize())
+            2 -> PullTab(vm, Modifier.fillMaxSize())
+            3 -> PushTab(vm, Modifier.fillMaxSize())
+            4 -> AlarmTab(vm, Modifier.fillMaxSize())
             else -> ExportSettingsTab(vm, Modifier.fillMaxSize())
         }
     }
@@ -271,6 +272,14 @@ private fun PullTab(vm: GlucoseViewModel, modifier: Modifier = Modifier) {
                 "(eine statt drei Anfragen pro Abruf).",
             checked = settings.sparseHistoryFetch,
             onChange = { on -> vm.updateSettings { it.copy(sparseHistoryFetch = on) } }
+        )
+        SwitchRow(
+            title = "Abruf: bei Abfall jede Minute",
+            description = "Wenn der berechnete Pfeil fällt und die Tief-Grenze (Alarmgrenze, sonst untere " +
+                "Zielgrenze) im Extremfall in 20 Minuten erreichbar ist, wird jede Minute abgerufen – unabhängig " +
+                "von Intervall und Nachtmodus. Tief-Alarm, Vorschau und Extremlinie bleiben so dicht am Wert.",
+            checked = settings.fastPollOnFall,
+            onChange = { on -> vm.updateSettings { it.copy(fastPollOnFall = on) } }
         )
         SwitchRow(
             title = "Abruf: Nachtmodus",
@@ -928,7 +937,7 @@ private fun NightWindow(
 
 /** Schalter mit Titel und erklaerender Zeile darunter. */
 @Composable
-private fun SwitchRow(title: String, description: String, checked: Boolean, onChange: (Boolean) -> Unit) {
+internal fun SwitchRow(title: String, description: String, checked: Boolean, onChange: (Boolean) -> Unit) {
     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
         Text(title, modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
         Switch(checked = checked, onCheckedChange = onChange)
@@ -938,7 +947,7 @@ private fun SwitchRow(title: String, description: String, checked: Boolean, onCh
 }
 
 @Composable
-private fun SectionTitle(text: String) {
+internal fun SectionTitle(text: String) {
     Text(text, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
     Spacer(Modifier.height(8.dp))
 }

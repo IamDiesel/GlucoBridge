@@ -71,7 +71,33 @@ data class Settings(
     val alarmOnWatch: Boolean = true,
     // ===== VERLAUF =====
     /** Gespeicherten Verlauf so viele Tage aufbewahren; 0 = alles behalten (bisheriges Verhalten). */
-    val historyRetentionDays: Int = 0
+    val historyRetentionDays: Int = 0,
+    // ===== TREND: eigener Pfeil, Vorschau, Extremlinie (siehe Trend.kt) =====
+    val trendSource: TrendSource = TrendSource.COMPUTED,
+    /** Einfacher Modus: feste Stufe; CUSTOM = die vier Grenzen darunter gelten. */
+    val trendSensitivity: TrendSensitivity = TrendSensitivity.SENSITIVE,
+    /** Einfacher Modus: Abfall-Grenzen 20 % niedriger als die Anstiegs-Grenzen. */
+    val trendFallEarlier: Boolean = true,
+    /** Erweiterter Modus: Grenzen in mg/dL pro Minute. */
+    val trendRiseSlight: Float = 0.7f,
+    val trendRiseStrong: Float = 2.0f,
+    val trendFallSlight: Float = 0.55f,
+    val trendFallStrong: Float = 1.6f,
+    /** Vorschau (Faecher fuer 5/10/15 min) berechnen und auf dem Handy zeigen. */
+    val forecastEnabled: Boolean = true,
+    /** Vorschau auch an die Uhr uebertragen (Uhr-App und Kachel). */
+    val forecastOnWatch: Boolean = true,
+    /** Breite des Faechers: 80 = 8 von 10 Faellen, 90 = 9 von 10. */
+    val forecastCoverage: Int = 80,
+    /** Extremlinie bei fallendem Pfeil zeigen. */
+    val extremeEnabled: Boolean = true,
+    val extremeMode: ExtremeMode = ExtremeMode.LEARNED,
+    /** Gelernte Extremlinie: so selten (Promille aller Zeitpunkte) ging es noch schneller runter. */
+    val extremeRarityPermille: Int = 5,
+    /** Feste Extremlinie: Tempo in mg/dL pro Minute. */
+    val extremeManualRate: Float = TrendConfig.EXTREME_RATE_DEFAULT,
+    /** PULL: bei fallendem Pfeil und Tief-Grenze in Reichweite jede Minute abrufen (siehe PollPolicy.fastFallDue). */
+    val fastPollOnFall: Boolean = true
 )
 
 /**
@@ -89,13 +115,37 @@ object PollPolicy {
     const val CALM_FACTOR = 3              // ruhig: Basis x3 ...
     const val CALM_CAP_MIN = 15            // ... aber hoechstens 15 min (ausser Basis ist groesser)
     const val STALE_MARGIN_MIN = 3         // Puffer ueber dem laengsten Intervall fuer "veraltet"
+    const val FAST_FALL_REACH_MIN = 20     // dichter Abruf, wenn die Tief-Grenze so schnell erreichbar ist
 
-    /** Ausserhalb/nahe am Rand des Zielbereichs oder schneller Trend. */
-    fun isCritical(s: Settings, r: GlucoseReading): Boolean =
+    /**
+     * Ausserhalb/nahe am Rand des Zielbereichs oder schneller Trend. Ist das berechnete Tempo bekannt
+     * ([ratePerMin], mg/dL pro Minute), zaehlt die feste Schwelle [TrendConfig.QUICK_RATE] - so aendern die
+     * einstellbaren Anzeige-Grenzen des Pfeils nichts an Abruf und Push.
+     */
+    fun isCritical(s: Settings, r: GlucoseReading, ratePerMin: Double? = null): Boolean =
         s.target.zoneFor(r.valueMgDl) != Zone.IN_RANGE ||
             r.valueMgDl - s.target.lowMgDl < NEAR_LIMIT_MG_DL ||
             s.target.highMgDl - r.valueMgDl < NEAR_LIMIT_MG_DL ||
-            r.trend == Trend.RISING_QUICK || r.trend == Trend.FALLING_QUICK
+            if (ratePerMin != null) kotlin.math.abs(ratePerMin) >= TrendConfig.QUICK_RATE
+            else r.trend == Trend.RISING_QUICK || r.trend == Trend.FALLING_QUICK
+
+    /**
+     * "Bei Abfall jede Minute abrufen": der berechnete Pfeil faellt UND die Tief-Grenze (Alarmgrenze,
+     * sonst untere Zielgrenze) ist im Extremfall binnen [FAST_FALL_REACH_MIN] Minuten erreichbar. So laeuft
+     * der dichte Abruf nur, wenn es darauf ankommt - nicht bei jedem Abfall aus grosser Hoehe.
+     */
+    fun fastFallDue(s: Settings, r: GlucoseReading, info: TrendInfo?): Boolean {
+        if (!s.fastPollOnFall || info == null) return false
+        if (info.computed != Trend.FALLING && info.computed != Trend.FALLING_QUICK) return false
+        val limit = if (s.alarmLowEnabled) s.alarmLowMgDl else s.target.lowMgDl
+        val fc = info.forecast
+        if (fc != null && fc.extreme != null) {
+            val minutes = fc.extremeMinutesTo(limit)
+            return minutes != null && minutes <= FAST_FALL_REACH_MIN
+        }
+        // Ohne Extremlinie (Vorschau aus): mit dem Vorgabe-Tempo rechnen.
+        return r.valueMgDl - limit <= TrendConfig.EXTREME_RATE_DEFAULT * FAST_FALL_REACH_MIN
+    }
 
     /** Stabiler Trend, deutlich im Zielbereich und im Ruhefenster (35 min) kaum Bewegung. */
     fun isCalm(s: Settings, r: GlucoseReading, history: List<GlucoseReading>, nowMillis: Long): Boolean {
@@ -134,12 +184,16 @@ object PollPolicy {
         reading: GlucoseReading?,
         history: List<GlucoseReading>,
         nowMillis: Long,
-        hourOfDay: Int
+        hourOfDay: Int,
+        ratePerMin: Double? = null,
+        fastFall: Boolean = false
     ): Int {
         val base = s.pollIntervalMin
         // Ohne (aktuellen) Wert kein verlaessliches Bild -> beim eingestellten Intervall bleiben.
         if (reading == null || reading.isStale(nowMillis, staleThresholdMs(s))) return base
-        if (isCritical(s, reading)) return if (s.adaptivePolling) maxOf(1, base / 2) else base
+        // Abfall mit Tief-Grenze in Reichweite (siehe [fastFallDue]): jede Minute abrufen.
+        if (fastFall) return 1
+        if (isCritical(s, reading, ratePerMin)) return if (s.adaptivePolling) maxOf(1, base / 2) else base
         var result = base
         if (s.adaptivePolling && isCalm(s, reading, history, nowMillis)) {
             result = maxOf(base, minOf(base * CALM_FACTOR, CALM_CAP_MIN))
@@ -182,9 +236,10 @@ object PushPolicy {
         reading: GlucoseReading,
         history: List<GlucoseReading>,
         nowMillis: Long,
-        hourOfDay: Int
+        hourOfDay: Int,
+        ratePerMin: Double? = null
     ): Int {
-        if (PollPolicy.isCritical(s, reading)) return 0
+        if (PollPolicy.isCritical(s, reading, ratePerMin)) return 0
         var gap = s.wearPushIntervalMin
         if (s.wearAdaptive && PollPolicy.isCalm(s, reading, history, nowMillis)) {
             // Basis ist das Push-Intervall; steht es auf "jeder neue Wert", zaehlt der Abruftakt.
@@ -234,7 +289,12 @@ interface SettingsStore {
 sealed interface GlucoseState {
     data object LoggedOut : GlucoseState
     data object Loading : GlucoseState
-    data class Content(val reading: GlucoseReading, val history: List<GlucoseReading> = emptyList()) : GlucoseState
+    /** [trend]: berechnetes Tempo, Pfeil und Vorschau zum aktuellen Wert (null = zu wenige Live-Werte). */
+    data class Content(
+        val reading: GlucoseReading,
+        val history: List<GlucoseReading> = emptyList(),
+        val trend: TrendInfo? = null
+    ) : GlucoseState
     /** duringLogin = der Login selbst schlug fehl (-> Login-Formular); sonst ein Abruffehler. */
     data class Error(val message: String, val duringLogin: Boolean = false) : GlucoseState
 }
@@ -254,9 +314,15 @@ interface GlucoseRepository {
      * Abruf ein Intervall vergangen ist. Rueckgabe: Millisekunden bis zum naechsten faelligen Abruf.
      */
     suspend fun pollIfDue(): Long
+    /** Gespeicherter Verlauf ab einem Zeitpunkt (fuer Ansichten ueber die 24 h des Zustands hinaus). */
+    suspend fun historySince(sinceEpochMillis: Long): List<GlucoseReading>
     /** Gespeicherten Verlauf loeschen (Sitzung und Einstellungen bleiben). */
     suspend fun clearHistory()
     fun updateSettings(transform: (Settings) -> Settings)
+    /** Reiter "Trend": was haetten diese Pfeil-Grenzen in den letzten [days] Tagen bewirkt? */
+    suspend fun trendPreview(thresholds: TrendThresholds, days: Int = 14): TrendPreview? = null
+    /** Reiter "Trend": Stand des gelernten Modells, aktuelle Extremlinie, Selbstkontrolle des Faechers. */
+    suspend fun trendModelStatus(): TrendModelStatus? = null
 }
 
 enum class AlarmKind { LOW, HIGH }

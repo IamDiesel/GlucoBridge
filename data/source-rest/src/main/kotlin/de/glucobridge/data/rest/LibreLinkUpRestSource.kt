@@ -2,6 +2,7 @@ package de.glucobridge.data.rest
 
 import de.glucobridge.core.api.SourceLog
 import de.glucobridge.core.api.GlucoseSource
+import de.glucobridge.core.api.SensorTrendProbe
 import de.glucobridge.core.api.Session
 import de.glucobridge.core.api.SourceCapabilities
 import de.glucobridge.core.api.SourceException
@@ -72,6 +73,7 @@ class LibreLinkUpRestSource(
         val env = json.decodeFromString(ConnectionsEnvelope.serializer(), call("$base/llu/connections", session))
         val m = env.data.firstOrNull()?.glucoseMeasurement
             ?: throw SourceException.Network("Keine Verbindung/Messung gefunden")
+        SensorTrendProbe.report(m.TrendArrow != null, m.TrendArrow)   // Diagnose: Rohwert des Pfeils
         m.toReading()
     }
 

@@ -4,6 +4,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import de.glucobridge.domain.GlucoseRepository
 import de.glucobridge.domain.Settings
+import de.glucobridge.domain.TrendThresholds
 import kotlinx.coroutines.launch
 
 class GlucoseViewModel(private val repo: GlucoseRepository) : ViewModel() {
@@ -18,4 +19,7 @@ class GlucoseViewModel(private val repo: GlucoseRepository) : ViewModel() {
     fun updateSettings(transform: (Settings) -> Settings) = repo.updateSettings(transform)
     fun logout() = viewModelScope.launch { repo.logout() }
     fun clearHistory() = viewModelScope.launch { repo.clearHistory() }
+    suspend fun historySince(sinceEpochMillis: Long) = repo.historySince(sinceEpochMillis)
+    suspend fun trendPreview(thresholds: TrendThresholds) = repo.trendPreview(thresholds)
+    suspend fun trendModelStatus() = repo.trendModelStatus()
 }

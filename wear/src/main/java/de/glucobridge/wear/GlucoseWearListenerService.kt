@@ -27,6 +27,8 @@ class GlucoseWearListenerService : WearableListenerService() {
                     m.getString("mode") ?: "PUSH",
                     m.getLong("staleMs", GlucoseStore.DEFAULT_STALE_MS)
                 )
+                GlucoseStore(this).saveAlarmLimits(m.getInt("alarmLow", 0), m.getInt("alarmHigh", 0))
+                GlucoseStore(this).saveForecast(m.getLongArray("fcFan"), m.getLongArray("fcExtreme"))
                 // Verlauf in den 6h-Cache der Uhr einmischen (fuer Sparkline nach Kaltstart).
                 val hts = m.getLongArray("histTs") ?: LongArray(0)
                 val hvl = m.getLongArray("histVal")?.let { a -> IntArray(a.size) { a[it].toInt() } } ?: IntArray(0)

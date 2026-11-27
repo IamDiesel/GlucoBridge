@@ -20,7 +20,7 @@ Genau diese Lücke — Interoperabilität **ohne** Entkopplung von der offiziell
 ## Hinweise (bitte lesen)
 
 - **Kein Medizinprodukt** — nicht für Diagnose, Therapie oder Dosierung. Maßgeblich sind das
-  offizielle Messsystem und ärztlicher Rat.
+  offizielle Messsystem und ärztlicher Rat. Das gilt auch für Trendpfeil, Vorschau, Extremlinie und Alarme.
 - **Nur eigene Daten / eigenes Konto.** Alles bleibt **lokal** (Session Keystore-verschlüsselt,
   kein Upload; keine Passwörter/Token in Logs).
 - **Keine herstellerspezifischen Artefakte im Repo** (git-ignoriert), **keine** Reproduktions-Anleitung.
@@ -29,15 +29,52 @@ Genau diese Lücke — Interoperabilität **ohne** Entkopplung von der offiziell
 ## Funktionen
 
 - Login (verschlüsselt & persistent), aktueller Wert + Trendpfeil + Zonenfarbe + Alter.
-- Interaktiver Verlaufsgraph (Cursor, Verschieben, Zoom, Grid, Zielband); persistenter Verlauf (Room).
-- Einstellungen: Pollingintervall, Zielbereich, Einheit (mg/dL ⇄ mmol/L), Datenquelle,
-  eigener Export-Tab (siehe „Export & Interoperabilität").
-- Hintergrund-Service mit dauerhafter Benachrichtigung.
-- Pixel Watch: App-Screen mit Verlaufs-Sparkline (Cursor-Auswahl) und vergrößertem Graph,
-  Tile (Kachel), Complication (Zifferblatt) — via Wearable Data Layer;
-  Tile & Complication öffnen beim Antippen die Watch-App.
+- **Eigener Trendpfeil** aus den Live-Werten, Empfindlichkeit einstellbar (getrennt für Anstieg und Abfall).
+- **Vorschau für 5, 10 und 15 Minuten** als Fächer, gelernt aus dem eigenen gespeicherten Verlauf,
+  dazu eine **Extremlinie** bei fallendem Pfeil (siehe „Trend, Vorschau und Extremlinie").
+- Interaktiver Verlaufsgraph (Cursor, Verschieben, Zoom, Grid, Zielband, mehrere Tage); im Hochformat
+  zusätzlich ein eigener Vorschau-Ausschnitt mit beschrifteten Punkten.
+- Persistenter Verlauf (Room) mit einstellbarer Aufbewahrung und Löschknopf.
+- Einstellungen in Reitern: Allgemein (Zielbereich, Einheit, Datenquelle), Trend, Abruf, Uhr, Alarm, Export.
+- Abruf im Hintergrund (Dienst mit dauerhafter Benachrichtigung, Autostart), Wert in Statusleiste und
+  auf dem Sperrbildschirm; optionale Akkuspar-Modi – getrennt für den Abruf vom Server und den Push zur Uhr.
+- Alarme für Unter- und Überzucker, einzeln schaltbar für Handy und Uhr.
+- Pixel Watch: App mit Verlaufskurve (Cursor per Tippen oder Krone, auch auf die Vorschau, Zeitraum
+  6/3/1 h, Start- und Endzeit), Tile (Kachel) mit Mini-Kurve, Complication (Zifferblatt) – via
+  Wearable Data Layer; Tile & Complication öffnen beim Antippen die Watch-App.
 - Export der eigenen Werte: CSV, FHIR-JSON, Nightscout (Datei + Upload) und
-  Health Connect (Google Health) — pro Ziel opt-in.
+  Health Connect (Google Health) — pro Ziel opt-in, Zeitraum frei wählbar.
+
+## Trend, Vorschau und Extremlinie
+
+Alles in diesem Abschnitt wird lokal auf dem Handy berechnet; die Uhr zeigt nur an.
+**Es sind Orientierungshilfen, keine Grundlage für Therapie- oder Dosierungsentscheidungen.**
+
+- **Trendpfeil:** Steigung über die Live-Werte der letzten 20 Minuten, neuere Werte zählen stärker.
+  Nötig sind mindestens drei Werte über zehn Minuten; bei wenigen Werten ist der Pfeil blass, sonst
+  fehlt er. Fünf Stufen; die Grenzen sind im Reiter „Trend" wählbar – einfach (vier Stufen plus
+  „Abfälle früher anzeigen") oder erweitert (vier Grenzen einzeln). Alternativ lässt sich der Pfeil
+  der Datenquelle anzeigen.
+- **Vorschau (Fächer):** Zur aktuellen Lage (Tempo, Glukose-Niveau, Tempoänderung, Abweichung des
+  letzten Werts) sucht die App die ähnlichsten Situationen im eigenen Verlauf der letzten 90 Tage
+  und liest ab, wo der Wert damals 5, 10 und 15 Minuten später stand. Die Mitte ist der Median, die
+  Ränder umfassen 8 oder 9 von 10 Fällen. Solange zu wenig eigener Verlauf vorliegt (etwa eine
+  Woche), gelten feste Startwerte. Es gibt kein physiologisches Modell und keine Eingaben zu
+  Mahlzeiten, Insulin oder Bewegung.
+- **Extremlinie:** erscheint bei fallendem Pfeil und zeigt den schnellsten üblichen Abfall –
+  gelernt aus dem eigenen Verlauf (wählbare Seltenheit) oder als festes Tempo. Dazu „frühestens in
+  … min unter" der Tief-Grenze. Hintergrund: Bei seltenen, echten schnellen Abfällen fällt der Wert
+  meist unten aus dem Fächer; die Extremlinie ist dafür die vorsichtigere Abschätzung.
+- **Selbstkontrolle:** Der Reiter „Trend" zeigt, wie oft der Wert zuletzt tatsächlich im Fächer lag.
+- **Abruf:** Fällt der Pfeil und ist die Tief-Grenze im Extremfall in 20 Minuten erreichbar, kann
+  die App jede Minute abrufen (Reiter „Abruf", abschaltbar).
+- **Diagnose Sensor-Pfeil:** Der Reiter „Trend" zählt, welchen Pfeil die Datenquelle tatsächlich liefert.
+
+Die Logik liegt IP-frei in `:domain` (`Trend.kt`) und ist mit Unit-Tests abgedeckt:
+
+```bash
+./gradlew :domain:test
+```
 
 ## Datenquellen
 
@@ -116,7 +153,8 @@ Multi-Modul, Clean Architecture / MVVM, manuelle Constructor-DI, Coroutines/Flow
 :wear             Wear-OS-App (Compose, Tile, Complication, Data-Layer-Empfang)
 :core:model       Domänenmodelle
 :core:glucose-api SPI: GlucoseSource (stabile, IP-freie Grenze)
-:domain           Ports (Repository/Session/History/Settings), Zustandsmodell
+:domain           Ports (Repository/Session/History/Settings), Zustandsmodell, Abruf-/Push-/Alarm-Regeln,
+                  Trendpfeil + Vorschau (reines Kotlin, getestet)
 :data:source-rest offene REST-Quelle
 :data:repository  Quellenauswahl + Repository-Implementierung
 :data:source-ale  (git-ignoriert) — NICHT im Repo

@@ -22,6 +22,7 @@
         <activity
             android:name=".MainActivity"
             android:exported="true"
+            android:launchMode="singleTask"
             android:theme="@style/AppTheme">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
@@ -39,6 +40,15 @@
             android:taskAffinity=""
             android:theme="@style/AppTheme"
             android:turnScreenOn="true" />
+
+        <!-- Nach App-Update: Kachel und Complications neu anfordern -->
+        <receiver
+            android:name=".UpdateReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
 
         <!-- Data-Layer-Listener: aktualisiert Cache + Tile + Complication -->
         <service

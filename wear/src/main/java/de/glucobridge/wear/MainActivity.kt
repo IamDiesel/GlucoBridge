@@ -2,16 +2,28 @@ package de.glucobridge.wear
 
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.input.rotary.onRotaryScrollEvent
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
@@ -46,7 +58,9 @@ class GlucoseData(
     val value: Int, val trend: String, val ts: Long,
     val targetLow: Int, val targetHigh: Int, val unit: String,
     val histTs: LongArray = LongArray(0), val histVal: IntArray = IntArray(0),
-    val staleMs: Long = GlucoseStore.DEFAULT_STALE_MS
+    val staleMs: Long = GlucoseStore.DEFAULT_STALE_MS,
+    val alarmLow: Int = 0, val alarmHigh: Int = 0,     // 0 = Alarm aus
+    val forecast: WatchForecast? = null
 )
 
 class MainActivity : ComponentActivity(), DataClient.OnDataChangedListener {
@@ -55,6 +69,15 @@ class MainActivity : ComponentActivity(), DataClient.OnDataChangedListener {
     // Letzter Alarm (warum die Uhr vibriert hat) + Hinweis, falls die Uhr ihn nicht anzeigen darf.
     private var alarm by mutableStateOf<WatchAlarm.Info?>(null)
     private var notificationsOff by mutableStateOf(false)
+    // Aktuelle Zeit als Zustand: laesst "vor X min" und "veraltet" weiterlaufen, solange die App offen ist.
+    private var nowMs by mutableStateOf(System.currentTimeMillis())
+    private val ticker = android.os.Handler(android.os.Looper.getMainLooper())
+    private val tick = object : Runnable {
+        override fun run() {
+            nowMs = System.currentTimeMillis()
+            ticker.postDelayed(this, 15_000L)
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -63,7 +86,10 @@ class MainActivity : ComponentActivity(), DataClient.OnDataChangedListener {
             val cs = GlucoseStore(this)
             if (cs.has()) {
                 val (mts, mvl) = GlucoseHistoryStore(this).load()
-                glucose = GlucoseData(cs.value, cs.trend, cs.ts, cs.low, cs.high, cs.unit, mts, mvl, cs.staleMs)
+                glucose = GlucoseData(
+                    cs.value, cs.trend, cs.ts, cs.low, cs.high, cs.unit, mts, mvl, cs.staleMs,
+                    alarmLow = cs.alarmLow, alarmHigh = cs.alarmHigh, forecast = cs.forecast()
+                )
             }
         }
         // Fuer die Alarm-Benachrichtigung der Uhr (die Vibration kommt auch ohne diese Erlaubnis).
@@ -73,11 +99,22 @@ class MainActivity : ComponentActivity(), DataClient.OnDataChangedListener {
         ) {
             runCatching { requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 1) }
         }
-        setContent { WearApp(glucose, alarm, notificationsOff) }
+        // Zurueckwischen soll sich immer gleich verhalten. Vom App-Menue gestartet legt das System die
+        // App beim Zurueckwischen nur in den Hintergrund; von der Kachel gestartet hat es sie dagegen
+        // BEENDET - und genau nach diesem Weg blieb die Kachel schwarz. Deshalb hier immer: in den
+        // Hintergrund legen statt beenden.
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                if (!moveTaskToBack(true)) finish()
+            }
+        })
+        setContent { WearApp(glucose, alarm, notificationsOff, nowMs) }
     }
 
     override fun onResume() {
         super.onResume()
+        ticker.removeCallbacks(tick)
+        tick.run()
         alarm = runCatching { WatchAlarm.last(this) }.getOrNull()
         notificationsOff = runCatching {
             !getSystemService(android.app.NotificationManager::class.java).areNotificationsEnabled()
@@ -96,6 +133,7 @@ class MainActivity : ComponentActivity(), DataClient.OnDataChangedListener {
 
     override fun onPause() {
         super.onPause()
+        ticker.removeCallbacks(tick)   // im Hintergrund nicht weiterticken (Akku)
         Wearable.getDataClient(this).removeListener(this)
     }
 
@@ -113,10 +151,15 @@ class MainActivity : ComponentActivity(), DataClient.OnDataChangedListener {
         val histStore = GlucoseHistoryStore(this)
         runCatching { histStore.merge(raw.histTs, raw.histVal) }
         val (mts, mvl) = runCatching { histStore.load() }.getOrDefault(raw.histTs to raw.histVal)
-        glucose = GlucoseData(raw.value, raw.trend, raw.ts, raw.targetLow, raw.targetHigh, raw.unit, mts, mvl, raw.staleMs)
+        glucose = GlucoseData(
+            raw.value, raw.trend, raw.ts, raw.targetLow, raw.targetHigh, raw.unit, mts, mvl, raw.staleMs,
+            alarmLow = raw.alarmLow, alarmHigh = raw.alarmHigh, forecast = raw.forecast
+        )
+        runCatching { GlucoseStore(this).saveAlarmLimits(raw.alarmLow, raw.alarmHigh) }
         // Cache immer frisch halten (Tile/Complication lesen daraus) + Refresh anstossen.
         val mode = m.getString("mode") ?: "PUSH"
         runCatching { GlucoseStore(this).save(raw.value, raw.trend, raw.ts, raw.targetLow, raw.targetHigh, raw.unit, mode, raw.staleMs) }
+        runCatching { GlucoseStore(this).saveForecast(m.getLongArray("fcFan"), m.getLongArray("fcExtreme")) }
         runCatching { TileService.getUpdater(this).requestUpdate(GlucoseTileService::class.java) }
         requestComplicationUpdates(this)
     }
@@ -130,27 +173,108 @@ class MainActivity : ComponentActivity(), DataClient.OnDataChangedListener {
         unit = m.getString("unit") ?: "MG_DL",
         histTs = m.getLongArray("histTs") ?: LongArray(0),
         histVal = m.getLongArray("histVal")?.let { a -> IntArray(a.size) { a[it].toInt() } } ?: IntArray(0),
-        staleMs = m.getLong("staleMs", GlucoseStore.DEFAULT_STALE_MS)
+        staleMs = m.getLong("staleMs", GlucoseStore.DEFAULT_STALE_MS),
+        alarmLow = m.getInt("alarmLow", 0),
+        alarmHigh = m.getInt("alarmHigh", 0),
+        forecast = WatchForecast.of(m.getLong("ts"), m.getInt("value"), m.getLongArray("fcFan"), m.getLongArray("fcExtreme"))
     )
 }
 
+private const val ROTARY_PX_PER_STEP = 30f
+private const val CURSOR_STOP_MS = 450L   // so lange haelt der Cursor am aktuellen Wert, bevor die Vorschau beginnt
+
+/** Ausschnitt der letzten `hours` Stunden (bezogen auf den neuesten Wert); zu wenig Daten -> alles. */
+private fun lastHours(ts: LongArray, values: IntArray, hours: Int): Pair<LongArray, IntArray> {
+    if (ts.size != values.size || ts.size < 2) return ts to values
+    val cutoff = ts.last() - hours * 3_600_000L
+    val from = ts.indexOfFirst { it >= cutoff }.coerceAtLeast(0)
+    if (ts.size - from < 2) return ts to values
+    return ts.copyOfRange(from, ts.size) to values.copyOfRange(from, values.size)
+}
+
+@OptIn(ExperimentalComposeUiApi::class)
 @Composable
-private fun WearApp(data: GlucoseData?, alarm: WatchAlarm.Info? = null, notificationsOff: Boolean = false) {
+private fun WearApp(
+    data: GlucoseData?, alarm: WatchAlarm.Info? = null, notificationsOff: Boolean = false,
+    nowMs: Long = System.currentTimeMillis()
+) {
+    // Angezeigter Zeitraum (Tipp auf die Zeile unter der Kurve schaltet um) und Cursor.
+    var rangeHours by remember { mutableStateOf(6) }
+    val visible = remember(data, rangeHours) {
+        if (data == null) LongArray(0) to IntArray(0) else lastHours(data.histTs, data.histVal, rangeHours)
+    }
+    val visTs = visible.first
+    val visVal = visible.second
+    var cursorIndex by remember(data, rangeHours) { mutableStateOf<Int?>(null) }
+
+    // Krone: bewegt den Cursor durch den Verlauf. Dafuer braucht die Flaeche den Fokus.
+    val focusRequester = remember { FocusRequester() }
+    val rotaryRest = remember { floatArrayOf(0f) }
+    LaunchedEffect(Unit) { runCatching { focusRequester.requestFocus() } }
+    // Vorschau nur zu einem frischen Wert, der auch der letzte Punkt der Kurve ist. Der Cursor kann
+    // dann ueber den aktuellen Wert hinaus auf ihre drei Punkte (5/10/15 min).
+    val staleNow = data != null && data.ts > 0L && nowMs - data.ts > data.staleMs
+    val fcActive = if (data == null || staleNow) null
+    else forecastFor(data.forecast, visTs, visVal.size)?.takeIf { nowMs - it.anchorTs < FC_MAX_AGE_MS }
+    val haptic = LocalHapticFeedback.current
+    val stopUntil = remember { longArrayOf(0L) }
+
     MaterialTheme {
         Scaffold(timeText = { TimeText() }) {
             Box(
-                modifier = Modifier.fillMaxSize().background(Color.Black),
+                modifier = Modifier.fillMaxSize().background(Color.Black)
+                    .onRotaryScrollEvent { ev ->
+                        val n = visVal.size
+                        if (n < 2) return@onRotaryScrollEvent false
+                        rotaryRest[0] += ev.verticalScrollPixels
+                        val steps = (rotaryRest[0] / ROTARY_PX_PER_STEP).toInt()
+                        if (steps != 0) {
+                            rotaryRest[0] -= steps * ROTARY_PX_PER_STEP
+                            val last = n - 1
+                            val maxIdx = if (fcActive != null) last + 3 else last
+                            val current = cursorIndex
+                            val cur = (current ?: last).coerceIn(0, maxIdx)
+                            val uptime = android.os.SystemClock.uptimeMillis()
+                            if (fcActive != null && current == null && steps > 0) {
+                                // Erster Dreh nach vorn: Cursor auf den aktuellen Wert setzen und kurz halten.
+                                cursorIndex = last
+                                stopUntil[0] = uptime + CURSOR_STOP_MS
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            } else if (cur == last && uptime < stopUntil[0]) {
+                                // Kurzer Halt am aktuellen Wert: Weiterdrehen wird einen Moment lang verschluckt,
+                                // damit klar ist, dass danach die Vorschau beginnt.
+                            } else {
+                                val stride = maxOf(1, n / 60)      // viele Punkte -> groessere Schritte
+                                var next = if (cur > last || (cur == last && steps > 0)) {
+                                    cur + (if (steps > 0) 1 else -1)   // Vorschau: Punkt fuer Punkt
+                                } else cur + steps * stride
+                                // Uebergang Verlauf <-> Vorschau: am aktuellen Wert anhalten.
+                                if ((cur < last && next >= last) || (cur > last && next <= last)) {
+                                    next = last
+                                    if (fcActive != null) {
+                                        stopUntil[0] = uptime + CURSOR_STOP_MS
+                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    }
+                                }
+                                cursorIndex = next.coerceIn(0, maxIdx)
+                            }
+                        }
+                        true
+                    }
+                    .focusRequester(focusRequester)
+                    .focusable(),
                 contentAlignment = Alignment.Center
             ) {
                 if (data == null) {
                     Text("Warte auf Daten…", color = Color.White, fontSize = 15.sp)
                 } else {
                     val zone = TargetRange(data.targetLow, data.targetHigh).zoneFor(data.value)
-                    val hasHistory = data.histVal.size >= 2
+                    val hasHistory = visVal.size >= 2
                     // Veralteten Wert nie wie einen aktuellen zeigen: grau + Hinweis.
-                    val stale = data.ts > 0L && System.currentTimeMillis() - data.ts > data.staleMs
+                    val stale = data.ts > 0L && nowMs - data.ts > data.staleMs
                     val valueColor = if (stale) Color(0xFF9E9E9E) else zoneColor(zone)
-                    var cursorIndex by remember(data) { mutableStateOf<Int?>(null) }
+                    // Vorschau nur zu einem frischen Wert zeigen.
+                    val fcShown = fcActive
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp)
@@ -163,7 +287,7 @@ private fun WearApp(data: GlucoseData?, alarm: WatchAlarm.Info? = null, notifica
                             fontWeight = FontWeight.Bold
                         )
                         Text(
-                            text = if (stale) "veraltet · ${age(data.ts)}" else "${unitLabel(data.unit)} · ${age(data.ts)}",
+                            text = if (stale) "veraltet · ${age(data.ts, nowMs)}" else "${unitLabel(data.unit)} · ${age(data.ts, nowMs)}",
                             color = if (stale) Color(0xFFFFCA28) else Color.White,
                             fontSize = 13.sp
                         )
@@ -184,32 +308,49 @@ private fun WearApp(data: GlucoseData?, alarm: WatchAlarm.Info? = null, notifica
                         if (hasHistory) {
                             Spacer(Modifier.height(6.dp))
                             GlucoseSparkline(
-                                values = data.histVal,
+                                values = visVal,
+                                times = visTs,
                                 targetLow = data.targetLow,
                                 targetHigh = data.targetHigh,
-                                lineColor = zoneColor(zone),
+                                // Ruhiger Akzent im Zielbereich; ausserhalb faerbt die Kurve sich selbst.
+                                lineColor = if (stale) Color(0xFF9E9E9E) else Color(0xFF8AB4F8),
+                                valueLabel = { formatVal(it, data.unit) },
                                 cursorIndex = cursorIndex,
+                                alarmLow = data.alarmLow.takeIf { it > 0 },
+                                alarmHigh = data.alarmHigh.takeIf { it > 0 },
+                                forecast = fcShown,
                                 onCursor = { cursorIndex = it },
-                                modifier = Modifier.fillMaxWidth().height(72.dp)
+                                // Etwas schmaler als der Bildschirm: die Ecken der Kurve laegen sonst im Rund.
+                                modifier = Modifier.fillMaxWidth(0.9f).height(78.dp)
                             )
-                            Spacer(Modifier.height(2.dp))
+                            // Eine einzige, mittig gesetzte Zeile: am unteren Rand ist das runde Display
+                            // schmal, Texte am linken/rechten Rand wuerden abgeschnitten.
+                            // Tippen: Cursor ausblenden, sonst Zeitraum 6 h -> 3 h -> 1 h.
                             val ci = cursorIndex
-                            if (ci != null && ci in data.histVal.indices) {
-                                Text(
-                                    text = "${hhmm(data.histTs.getOrElse(ci) { 0L })} · " +
-                                        formatVal(data.histVal[ci], data.unit),
-                                    color = Color.White,
-                                    fontSize = 13.sp
-                                )
-                            } else {
-                                Text(
-                                    text = "↓${formatVal(data.histVal.min(), data.unit)}  " +
-                                        "↑${formatVal(data.histVal.max(), data.unit)}  " +
-                                        "Ø${formatVal(data.histVal.average().toInt(), data.unit)}",
-                                    color = Color(0xFFBDBDBD),
-                                    fontSize = 12.sp
-                                )
-                            }
+                            Text(
+                                text = if (ci != null && ci in visVal.indices) {
+                                    "${hhmm(visTs.getOrElse(ci) { 0L })} · ${formatVal(visVal[ci], data.unit)}"
+                                } else if (ci != null && fcShown != null && ci - visVal.size in 0..2) {
+                                    // Cursor auf einem Punkt der Vorschau.
+                                    val k = ci - visVal.size
+                                    "in ${FC_MINUTES[k]} min · ${formatVal(fcShown.mid[k], data.unit)} " +
+                                        "(${formatVal(fcShown.lo[k], data.unit)}–${formatVal(fcShown.hi[k], data.unit)})"
+                                } else if (fcShown != null) {
+                                    // Vorschau statt Durchschnitt; mit Extremlinie ohne Zeitraum (Platz).
+                                    val mid15 = formatVal(fcShown.mid[2], data.unit)
+                                    val ex = fcShown.extreme
+                                    if (ex != null) "15 min: $mid15 · extrem ${formatVal(ex[2], data.unit)}"
+                                    else "${spanLabel(visTs)} · 15 min: $mid15"
+                                } else {
+                                    "${spanLabel(visTs)} · Ø ${formatVal(visVal.average().toInt(), data.unit)}"
+                                },
+                                color = if (ci != null) Color.White else Color(0xFFBDBDBD),
+                                fontSize = 12.sp,
+                                modifier = Modifier.clickable {
+                                    if (cursorIndex != null) cursorIndex = null
+                                    else rangeHours = when (rangeHours) { 6 -> 3; 3 -> 1; else -> 6 }
+                                }.padding(horizontal = 10.dp, vertical = 2.dp)
+                            )
                         }
                     }
                 }
@@ -242,8 +383,15 @@ private fun zoneColor(zone: Zone): Color = when (zone) {
     Zone.IN_RANGE -> Color(0xFF66BB6A)
 }
 
-private fun age(ts: Long): String {
-    val m = (System.currentTimeMillis() - ts) / 60_000L
+/** Dargestellter Zeitraum, z. B. "6 h" oder "40 min". */
+private fun spanLabel(ts: LongArray): String {
+    if (ts.size < 2) return ""
+    val min = ((ts.last() - ts.first()) / 60_000L).coerceAtLeast(0L)
+    return if (min < 90) "$min min" else "${(min + 30) / 60} h"
+}
+
+private fun age(ts: Long, now: Long = System.currentTimeMillis()): String {
+    val m = (now - ts) / 60_000L
     return when {
         m < 1 -> "gerade eben"
         m == 1L -> "vor 1 min"

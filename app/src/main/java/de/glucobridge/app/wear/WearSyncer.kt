@@ -11,6 +11,7 @@ import de.glucobridge.domain.GlucoseState
 import de.glucobridge.domain.PollPolicy
 import de.glucobridge.domain.PushPolicy
 import de.glucobridge.domain.Settings
+import de.glucobridge.domain.TrendConfig
 import de.glucobridge.domain.WearHistoryMode
 import de.glucobridge.domain.WearMode
 import de.glucobridge.domain.WearUrgency
@@ -45,8 +46,12 @@ class WearSyncer(
             combine(repo.state, repo.settings) { st, se -> st to se }.collect { (st, se) ->
                 val content = st as? GlucoseState.Content ?: return@collect
                 val r = content.reading
-                val valueKey = "${r.valueMgDl}|${r.timestampEpochMillis}"
-                val configKey = "${se.target.lowMgDl}|${se.target.highMgDl}|${se.unit.name}"
+                // Pfeil gehoert dazu: aendert er sich durch neue Trend-Einstellungen, soll die Uhr ihn bekommen.
+                val valueKey = "${r.valueMgDl}|${r.timestampEpochMillis}|${r.trend.name}"
+                // Auch die Vorschau-Schalter gehoeren dazu: ein-/ausschalten soll sofort auf der Uhr ankommen.
+                val configKey = "${se.target.lowMgDl}|${se.target.highMgDl}|${se.unit.name}|" +
+                    "${alarmLowFor(se)}|${alarmHighFor(se)}|${se.forecastEnabled && se.forecastOnWatch}|" +
+                    "${se.extremeEnabled}|${se.trendSource.name}"
                 val modeChanged = se.wearMode != lastMode
                 lastMode = se.wearMode
                 val isLow = r.valueMgDl < se.target.lowMgDl
@@ -60,7 +65,7 @@ class WearSyncer(
                     valueKey == lastValueKey -> false
                     // Kritisch (ausserhalb, nahe an einer Grenze, schneller Trend): jeder neue Wert sofort,
                     // unabhaengig von Push-Intervall und "nur relevante Aenderungen".
-                    PollPolicy.isCritical(se, r) -> true
+                    PollPolicy.isCritical(se, r, content.trend?.ratePerMin) -> true
                     !pushGapElapsed(content, se) -> false
                     se.wearSignificantOnly -> isSignificant(r, se)
                     else -> true
@@ -85,10 +90,15 @@ class WearSyncer(
     private fun pushGapElapsed(content: GlucoseState.Content, se: Settings): Boolean {
         val now = System.currentTimeMillis()
         val hour = java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY)
-        val gapMs = PushPolicy.minGapMin(se, content.reading, content.history, now, hour) * 60_000L
+        val gapMs = PushPolicy.minGapMin(
+            se, content.reading, content.history, now, hour, content.trend?.ratePerMin
+        ) * 60_000L
         if (gapMs <= 0L) return true
         return now - lastPushAt !in 0 until (gapMs - GAP_SLACK_MS)
     }
+
+    private fun alarmLowFor(se: Settings): Int = if (se.alarmLowEnabled) se.alarmLowMgDl else 0
+    private fun alarmHighFor(se: Settings): Int = if (se.alarmHighEnabled) se.alarmHighMgDl else 0
 
     /** Relevante Aenderung gegenueber dem zuletzt gesendeten Stand? */
     private fun isSignificant(r: GlucoseReading, se: Settings): Boolean {
@@ -122,8 +132,15 @@ class WearSyncer(
         val full = se.wearHistoryMode == WearHistoryMode.FULL || now - lastFullHistoryAt !in 0 until FULL_RESYNC_MS
         val hist = (if (full) sorted else sorted.filter { it.timestampEpochMillis >= now - RECENT_WINDOW_MS })
             .takeLast(MAX_HISTORY_POINTS)
+        val rate = content.trend?.ratePerMin
         val urgent = forceUrgent || se.wearUrgency == WearUrgency.ALWAYS || zone != Zone.IN_RANGE ||
-            r.trend == Trend.RISING_QUICK || r.trend == Trend.FALLING_QUICK
+            if (rate != null) abs(rate) >= TrendConfig.QUICK_RATE
+            else r.trend == Trend.RISING_QUICK || r.trend == Trend.FALLING_QUICK
+        // Vorschau fuer die Uhr: je 3 Werte (5/10/15 min) fuer Mitte, unteren und oberen Rand, optional
+        // die Extremlinie. Leere Arrays = keine Vorschau (die Uhr loescht dann ihre alte).
+        val fc = content.trend?.forecast?.takeIf { se.forecastOnWatch }
+        val fcFan = if (fc == null) IntArray(0) else (fc.mid + fc.lo + fc.hi).toIntArray()
+        val fcExtreme = fc?.extreme?.toIntArray() ?: IntArray(0)
         runCatching {
             val req = PutDataMapRequest.create(PATH).apply {
                 dataMap.putInt("value", r.valueMgDl)
@@ -135,6 +152,14 @@ class WearSyncer(
                 dataMap.putString("mode", se.wearMode.name)
                 // Ab diesem Alter kennzeichnet die Uhr den Wert als veraltet.
                 dataMap.putLong("staleMs", PushPolicy.watchStaleThresholdMs(se))
+                // Alarmgrenzen fuer die Linien im Verlauf der Uhr (0 = Alarm aus).
+                dataMap.putInt("alarmLow", alarmLowFor(se))
+                dataMap.putInt("alarmHigh", alarmHighFor(se))
+                // Berechnetes Tempo (mg/dL pro Minute; NaN = unbekannt) und Vorschau.
+                dataMap.putFloat("rate", rate?.toFloat() ?: Float.NaN)
+                dataMap.putBoolean("rateWeak", content.trend?.weak == true)
+                dataMap.putLongArray("fcFan", LongArray(fcFan.size) { fcFan[it].toLong() })
+                dataMap.putLongArray("fcExtreme", LongArray(fcExtreme.size) { fcExtreme[it].toLong() })
                 // Nonce -> Bytes aendern sich immer, onDataChanged feuert auch bei gleichem Wert (Cache-Antwort).
                 dataMap.putLong("pushedAt", now)
                 dataMap.putLongArray("histTs", LongArray(hist.size) { hist[it].timestampEpochMillis })
