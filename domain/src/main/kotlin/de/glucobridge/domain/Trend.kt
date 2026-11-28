@@ -3,10 +3,12 @@ package de.glucobridge.domain
 import de.glucobridge.core.model.GlucoseReading
 import de.glucobridge.core.model.Trend
 import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.exp
 import kotlin.math.floor
 import kotlin.math.pow
 import kotlin.math.roundToInt
+import kotlin.math.sin
 
 /** Woher der angezeigte Trendpfeil kommt: selbst berechnet (Standard) oder unveraendert vom Sensor. */
 enum class TrendSource { COMPUTED, SENSOR }
@@ -235,42 +237,48 @@ data class TrendInfo(
 class FanDeltas(val mid: FloatArray, val lo: FloatArray, val hi: FloatArray, val samples: Int)
 
 /**
- * Lernt aus dem gespeicherten Verlauf: zu jedem frueheren Live-Wert sind Tempo, Niveau, Tempoaenderung
- * und Abweichung von der Ausgleichsgeraden gespeichert - und wie es 5/10/15 Minuten spaeter stand.
+ * Lernt aus dem gespeicherten Verlauf: zu jedem frueheren Live-Wert sind Tempo, Niveau, Tempoaenderung,
+ * Abweichung von der Ausgleichsgeraden und die Tageszeit gespeichert - und wie es 5/10/15 Minuten spaeter stand.
  * Fuer die Vorschau werden die [NEIGHBOURS] aehnlichsten Situationen herangezogen.
+ * Tageszeit: als Punkt auf dem 24-Stunden-Kreis (23:50 und 00:10 liegen nebeneinander), Ortszeit des Geraets.
  */
 class ForecastModel private constructor(
-    private val feat: FloatArray,      // size * 4, skaliert
+    private val feat: FloatArray,      // size * DIM, skaliert
     private val outc: FloatArray,      // size * 3, NaN = unbekannt
     private val tsMin: IntArray,       // Zeitpunkt in Minuten (fuer die Selbstkontrolle)
     val size: Int,
     val builtAt: Long,
-    private val allFalls: Array<FloatArray>   // je Horizont: alle Aenderungen, aufsteigend sortiert
+    private val allFalls: Array<FloatArray>,  // je Horizont: alle Aenderungen, aufsteigend sortiert
+    private val dayWeight: Double
 ) {
     /** Genug eigene Daten fuer eine gelernte Vorschau? (entspricht grob einer Woche) */
     val learned: Boolean get() = size >= MIN_SAMPLES
 
-    fun fan(rate: Double, value: Int, prevRate: Double?, fitted: Double, coverage: Int): FanDeltas? {
-        val q = FloatArray(4)
-        fill(q, 0, rate, value, prevRate, fitted)
-        return fanFor(q[0], q[1], q[2], q[3], coverage, -1)
+    /** [minuteOfDay]: Ortszeit in Minuten seit Mitternacht (siehe [minuteOfDay]). */
+    fun fan(rate: Double, value: Int, prevRate: Double?, fitted: Double, coverage: Int, minuteOfDay: Int): FanDeltas? {
+        val q = FloatArray(DIM)
+        fill(q, 0, rate, value, prevRate, fitted, minuteOfDay, dayWeight)
+        return fanFor(q, 0, coverage, -1, EXCLUDE_MIN)
     }
 
-    private fun fanFor(q0: Float, q1: Float, q2: Float, q3: Float, coverage: Int, excludeMin: Int): FanDeltas? {
+    private fun fanFor(q: FloatArray, qo: Int, coverage: Int, excludeMin: Int, excludeSpan: Int): FanDeltas? {
         if (size < MIN_NEIGHBOURS) return null
+        val q0 = q[qo]; val q1 = q[qo + 1]; val q2 = q[qo + 2]; val q3 = q[qo + 3]; val q4 = q[qo + 4]; val q5 = q[qo + 5]
         val d = FloatArray(size)
         var usable = 0
         for (i in 0 until size) {
-            if (excludeMin >= 0 && abs(tsMin[i] - excludeMin) <= EXCLUDE_MIN) {
+            if (excludeMin >= 0 && abs(tsMin[i] - excludeMin) <= excludeSpan) {
                 d[i] = Float.MAX_VALUE
                 continue
             }
-            val o = i * 4
+            val o = i * DIM
             val a = feat[o] - q0
             val b = feat[o + 1] - q1
             val c = feat[o + 2] - q2
             val e = feat[o + 3] - q3
-            d[i] = a * a + b * b + c * c + e * e
+            val f = feat[o + 4] - q4
+            val g = feat[o + 5] - q5
+            d[i] = a * a + b * b + c * c + e * e + f * f + g * g
             usable++
         }
         val k = minOf(NEIGHBOURS, usable)
@@ -326,8 +334,7 @@ class ForecastModel private constructor(
         var p = 0
         while (p < idx.size) {
             val i = idx[p]
-            val o = i * 4
-            val f = fanFor(feat[o], feat[o + 1], feat[o + 2], feat[o + 3], coverage, tsMin[i])
+            val f = fanFor(feat, i * DIM, coverage, tsMin[i], EXCLUDE_MIN)
             if (f != null) {
                 val y = outc[i * 3 + 2]
                 if (y >= f.lo[2] && y <= f.hi[2]) inside++
@@ -338,7 +345,41 @@ class ForecastModel private constructor(
         return if (total < 20) null else (inside * 100.0 / total).roundToInt() to total
     }
 
+    /**
+     * Guete des Faechers an den eigenen Daten (fuer Tests und Auswertungen): mittlerer Pinball-Verlust je Horizont
+     * ueber unteren Rand, Mitte und oberen Rand - kleiner ist besser. Die Umgebung jedes Pruefpunkts
+     * (+-[excludeSpan] min) zaehlt nicht als "aehnliche Situation". @return je Horizont der Verlust, dahinter der
+     * Anteil im Faecher nach 15 Minuten (0..1); null bei zu wenig Daten.
+     */
+    internal fun pinball(coverage: Int, excludeSpan: Int, stride: Int): DoubleArray? {
+        val loQ = (100 - coverage.coerceIn(50, 98)) / 200.0
+        val sum = DoubleArray(3)
+        val count = IntArray(3)
+        var inside = 0
+        var i = 0
+        while (i < size) {
+            val f = fanFor(feat, i * DIM, coverage, tsMin[i], excludeSpan)
+            if (f != null) {
+                for (h in 0 until 3) {
+                    val y = outc[i * 3 + h]
+                    if (y.isNaN()) continue
+                    fun loss(q: Double, pred: Float): Double = if (y >= pred) q * (y - pred) else (1 - q) * (pred - y)
+                    sum[h] += (loss(loQ, f.lo[h]) + loss(0.5, f.mid[h]) + loss(1 - loQ, f.hi[h])) / 3.0
+                    count[h]++
+                    if (h == 2 && y >= f.lo[2] && y <= f.hi[2]) inside++
+                }
+            }
+            i += maxOf(1, stride)
+        }
+        if (count[2] < 20) return null
+        return doubleArrayOf(sum[0] / count[0], sum[1] / count[1], sum[2] / count[2], inside.toDouble() / count[2])
+    }
+
     companion object {
+        /** Merkmale je Situation: Tempo, Niveau, Tempoaenderung, Abweichung, Tageszeit (zwei Koordinaten). */
+        const val DIM = 6
+        /** Gewicht der Tageszeit: 12 Stunden Abstand zaehlen so viel wie [DAY_WEIGHT] * 2 Einheiten der anderen Merkmale. */
+        const val DAY_WEIGHT = 0.5
         const val NEIGHBOURS = 200
         const val MIN_NEIGHBOURS = 30
         const val MIN_SAMPLES = 1500
@@ -350,11 +391,20 @@ class ForecastModel private constructor(
         private const val PREV_MAX_MS = 14L * 60_000L        // ... hoechstens 14 Minuten alt
 
         /** Merkmale skaliert ablegen (gleiche Skalierung fuer Aufbau und Abfrage). */
-        internal fun fill(dst: FloatArray, off: Int, rate: Double, value: Int, prevRate: Double?, fitted: Double) {
+        internal fun fill(dst: FloatArray, off: Int, rate: Double, value: Int, prevRate: Double?, fitted: Double, minuteOfDay: Int, dayWeight: Double) {
             dst[off] = rate.toFloat()
             dst[off + 1] = ((value - 140) / 40.0).toFloat()
             dst[off + 2] = (if (prevRate == null) 0.0 else (rate - prevRate) * 0.7).toFloat()
             dst[off + 3] = ((value - fitted) / 6.0).toFloat()
+            val angle = 2.0 * Math.PI * (((minuteOfDay % 1440) + 1440) % 1440) / 1440.0
+            dst[off + 4] = (dayWeight * cos(angle)).toFloat()
+            dst[off + 5] = (dayWeight * sin(angle)).toFloat()
+        }
+
+        /** Ortszeit des Geraets in Minuten seit Mitternacht (mit Sommerzeit). */
+        fun minuteOfDay(epochMillis: Long, zone: java.util.TimeZone = java.util.TimeZone.getDefault()): Int {
+            val local = epochMillis + zone.getOffset(epochMillis)
+            return (((local / 60_000L) % 1440L + 1440L) % 1440L).toInt()
         }
 
         /** Quantil mit linearer Interpolation; [sorted] aufsteigend. */
@@ -397,7 +447,10 @@ class ForecastModel private constructor(
         }
 
         /** [ts]/[values]: nur Live-Werte, aufsteigend nach Zeit. */
-        fun build(ts: LongArray, values: IntArray, now: Long): ForecastModel {
+        fun build(
+            ts: LongArray, values: IntArray, now: Long,
+            zone: java.util.TimeZone = java.util.TimeZone.getDefault(), dayWeight: Double = DAY_WEIGHT
+        ): ForecastModel {
             val n = ts.size
             val prefix = LongArray(n + 1)
             for (i in 0 until n) prefix[i + 1] = prefix[i] + values[i]
@@ -447,18 +500,18 @@ class ForecastModel private constructor(
             }
             val from = maxOf(0, keep.size - MAX_SAMPLES)
             val size = keep.size - from
-            val feat = FloatArray(size * 4)
+            val feat = FloatArray(size * DIM)
             val outc = FloatArray(size * 3)
             val tsMin = IntArray(size)
             for (p in 0 until size) {
                 val i = keep[from + p]
-                fill(feat, p * 4, rate[i], values[i], prevRate[i], fitted[i])
+                fill(feat, p * DIM, rate[i], values[i], prevRate[i], fitted[i], minuteOfDay(ts[i], zone), dayWeight)
                 outc[p * 3] = out[i * 3]
                 outc[p * 3 + 1] = out[i * 3 + 1]
                 outc[p * 3 + 2] = out[i * 3 + 2]
                 tsMin[p] = (ts[i] / 60_000L).toInt()
             }
-            return ForecastModel(feat, outc, tsMin, size, now, allFalls)
+            return ForecastModel(feat, outc, tsMin, size, now, allFalls, dayWeight)
         }
     }
 }
@@ -611,7 +664,8 @@ class TrendEngine {
     private fun buildForecast(est: TrendEstimate, prevRate: Double?, trend: Trend, reading: GlucoseReading, s: Settings): Forecast {
         val m = model
         val learnedFan = if (m != null && m.learned) {
-            m.fan(est.ratePerMin, reading.valueMgDl, prevRate, est.fitted, s.forecastCoverage)
+            m.fan(est.ratePerMin, reading.valueMgDl, prevRate, est.fitted, s.forecastCoverage,
+                ForecastModel.minuteOfDay(reading.timestampEpochMillis))
         } else null
         val d = learnedFan ?: ForecastModel.fallback(est.ratePerMin, s.forecastCoverage)
         val base = reading.valueMgDl

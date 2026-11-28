@@ -162,4 +162,48 @@ class TrendTest {
         val info = TrendEngine().evaluate(live + history, live.last(), Settings())
         assertEquals(-1.0, info!!.ratePerMin, 0.05)
     }
+
+    @Test fun `Tageszeit - Ortszeit in Minuten, mit Sommerzeit`() {
+        val berlin = java.util.TimeZone.getTimeZone("Europe/Berlin")
+        // 2026-11-28 00:30 UTC = 01:30 in Berlin (Winter); 2026-07-01 00:30 UTC = 02:30 (Sommer)
+        assertEquals(90, ForecastModel.minuteOfDay(java.time.Instant.parse("2026-11-28T00:30:00Z").toEpochMilli(), berlin))
+        assertEquals(150, ForecastModel.minuteOfDay(java.time.Instant.parse("2026-07-01T00:30:00Z").toEpochMilli(), berlin))
+        assertEquals(0, ForecastModel.minuteOfDay(0L, java.util.TimeZone.getTimeZone("UTC")))
+    }
+
+    @Test fun `Tageszeit - kurz vor und kurz nach Mitternacht liegen nebeneinander`() {
+        fun at(minute: Int) = FloatArray(ForecastModel.DIM).also { ForecastModel.fill(it, 0, 0.0, 120, 0.0, 120.0, minute, ForecastModel.DAY_WEIGHT) }
+        fun dist(a: FloatArray, b: FloatArray): Float { var d = 0f; for (i in a.indices) d += (a[i] - b[i]) * (a[i] - b[i]); return d }
+        val late = at(23 * 60 + 50)
+        assertTrue(dist(late, at(10)) < dist(late, at(22 * 60)))          // 20 min ueber Mitternacht naeher als 110 min davor
+        assertEquals(1.0, dist(at(0), at(12 * 60)).toDouble(), 0.001)              // 12 Stunden = groesster Abstand
+        assertEquals(0.0, dist(at(1440 + 30), at(30)).toDouble(), 0.0001)
+    }
+
+    @Test fun `Tageszeit - gleiche Lage, andere Uhrzeit, andere Vorschau`() {
+        // 14 Tage, ein Wert je Minute: jede Stunde 30 min ruhig bei 120, dann nachts (0-5 Uhr) 20 runter,
+        // nachmittags (12-17 Uhr) 20 rauf, sonst weiter ruhig; danach zurueck auf 120.
+        val utc = java.util.TimeZone.getTimeZone("UTC")
+        val n = 14 * 1440
+        val ts = LongArray(n) { it * 60_000L }
+        val values = IntArray(n) {
+            val hour = (it / 60) % 24
+            val m = it % 60
+            val swing = when (hour) { in 0..5 -> -20; in 12..17 -> 20; else -> 0 }
+            when {
+                m < 30 -> 120
+                m < 45 -> 120 + swing * (m - 30) / 15
+                else -> 120 + swing * (60 - m) / 15
+            }
+        }
+        val model = ForecastModel.build(ts, values, ts.last(), utc)
+        val night = model.fan(0.0, 120, 0.0, 120.0, 80, 3 * 60 + 25)!!
+        val day = model.fan(0.0, 120, 0.0, 120.0, 80, 15 * 60 + 25)!!
+        assertTrue("nachts faellt es: ${night.mid[2]}", night.mid[2] < -4f)
+        assertTrue("nachmittags steigt es: ${day.mid[2]}", day.mid[2] > 4f)
+        // Ohne Gewicht fuer die Tageszeit ist beides dieselbe Lage -> dieselbe Vorschau.
+        val blind = ForecastModel.build(ts, values, ts.last(), utc, 0.0)
+        assertEquals(blind.fan(0.0, 120, 0.0, 120.0, 80, 3 * 60 + 25)!!.mid[2].toDouble(), blind.fan(0.0, 120, 0.0, 120.0, 80, 15 * 60 + 25)!!.mid[2].toDouble(), 0.0001)
+        assertNotNull(model.pinball(80, 60, 50))
+    }
 }

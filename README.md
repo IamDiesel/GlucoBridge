@@ -103,7 +103,7 @@ Alles in diesem Abschnitt wird lokal auf dem Handy berechnet; die Uhr zeigt nur 
   „Abfälle früher anzeigen") oder erweitert (vier Grenzen einzeln). Alternativ lässt sich der Pfeil
   der Datenquelle anzeigen.
 - **Vorschau (Fächer):** Zur aktuellen Lage (Tempo, Glukose-Niveau, Tempoänderung, Abweichung des
-  letzten Werts) sucht die App die ähnlichsten Situationen im eigenen Verlauf der letzten 90 Tage
+  letzten Werts, Tageszeit) sucht die App die ähnlichsten Situationen im eigenen Verlauf der letzten 90 Tage
   und liest ab, wo der Wert damals 5, 10 und 15 Minuten später stand. Die Mitte ist der Median, die
   Ränder umfassen 8 oder 9 von 10 Fällen. Solange zu wenig eigener Verlauf vorliegt (etwa eine
   Woche), gelten feste Startwerte. Es gibt kein physiologisches Modell und keine Eingaben zu
