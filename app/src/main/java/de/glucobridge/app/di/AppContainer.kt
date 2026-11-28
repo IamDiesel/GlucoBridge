@@ -51,6 +51,12 @@ class AppContainer(context: Context) {
     val blsStore = de.glucobridge.data.repository.BlsStore(java.io.File(context.applicationContext.filesDir, "journal"))
     /** Fotos der Mahlzeiten (privater Speicher der App). */
     val mealPhotos = de.glucobridge.app.data.MealPhotos(context.applicationContext)
+
+    /** Privates Zusatzmodul fuer den Uebertrag von Tagebuch-Eintraegen (git-ignoriert); ohne es gibt es die Funktion nicht. */
+    val journalTransfer: de.glucobridge.domain.JournalTransfer? = runCatching {
+        Class.forName("de.glucobridge.transfer.Transfer").getDeclaredConstructor(android.content.Context::class.java)
+            .newInstance(context.applicationContext) as de.glucobridge.domain.JournalTransfer
+    }.getOrNull().also { de.glucobridge.domain.JournalTransfers.current = it }
     /** Foto-Erkennung auf dem Geraet; null, wenn der abschaltbare Teil nicht mitgebaut ist. */
     private val photoLoad = runCatching {
         Class.forName("de.glucobridge.photo.GeminiPhotoRecognizer").getDeclaredConstructor().newInstance()

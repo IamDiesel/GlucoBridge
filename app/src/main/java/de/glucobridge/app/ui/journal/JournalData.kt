@@ -99,6 +99,7 @@ internal fun DataSection(vm: JournalViewModel, j: Journal) {
     }
 
     BlsSection(vm)
+    TransferSettingsSection()
 
     SectionTitle("Tagebuch exportieren")
     OutlinedButton(

@@ -40,6 +40,10 @@ ghost_aes_key*
 # Rechnet aus eigenen Faktoren eine Insulinmenge vor. Der oeffentliche Stand enthaelt nur die
 # Schnittstelle (DoseSuggester in :domain); ohne dieses Modul berechnet die App nichts.
 /feature/dosing/
+# ============ Privates Uebertrag-Modul — nicht veroeffentlichen ============
+# Traegt Tagebuch-Eintraege in eine andere App ein. Der oeffentliche Stand enthaelt nur die
+# Schnittstelle (JournalTransfer in :domain); ohne dieses Modul bietet die App das nicht an.
+/feature/transfer/
 # Signatur-/Keystore-Material
 **/*.keystore
 **/*.jks

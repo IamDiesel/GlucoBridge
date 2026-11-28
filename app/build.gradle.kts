@@ -63,6 +63,10 @@ dependencies {
     if (rootProject.file("feature/dosing/build.gradle.kts").exists()) {
         implementation(project(":feature:dosing"))
     }
+    // Privates Uebertrag-Modul (git-ignoriert): nur wenn lokal vorhanden; sonst bietet die App keinen Uebertrag an
+    if (rootProject.file("feature/transfer/build.gradle.kts").exists()) {
+        implementation(project(":feature:transfer"))
+    }
 
     // --- Async ---
     implementation(libs.kotlinx.coroutines.android)

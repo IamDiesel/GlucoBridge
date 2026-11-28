@@ -130,6 +130,8 @@ private fun TodayTab(vm: JournalViewModel, j: Journal, onEdit: (Editing) -> Unit
     var noteDialog by remember { mutableStateOf<JournalNote?>(null) }
     val muted = MaterialTheme.colorScheme.onSurfaceVariant
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp)) {
+        // Was noch zu uebertragen ist (nur mit dem privaten Zusatzmodul und eingerichtetem Uebertrag).
+        TransferCard(j)
         // --- Eintragen ---
         Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(onClick = { onEdit(Editing.MealEdit(Meal(vm.newId(), now, emptyList()), null, true)) }) { Text("+ Mahlzeit") }
