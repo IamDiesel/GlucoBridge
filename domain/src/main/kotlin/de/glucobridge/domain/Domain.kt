@@ -102,7 +102,9 @@ data class Settings(
     /** Live-Werte, denen der Server-Verlauf widerspricht, und kurze Einbrueche mit sofortiger Erholung bereinigen. */
     val sensorCleanup: Boolean = true,
     /** Alarm, wenn in riskanter Lage (fallend, Tief-Grenze in Reichweite) keine Werte mehr kommen. */
-    val gapAlarmEnabled: Boolean = true
+    val gapAlarmEnabled: Boolean = true,
+    /** Systemfarben (Material You) statt festem Petrol-Schema verwenden (Android 12+). */
+    val dynamicColor: Boolean = false
 )
 
 /**
@@ -336,6 +338,9 @@ interface GlucoseRepository {
     suspend fun pollIfDue(): Long
     /** Gespeicherter Verlauf ab einem Zeitpunkt (fuer Ansichten ueber die 24 h des Zustands hinaus). */
     suspend fun historySince(sinceEpochMillis: Long): List<GlucoseReading>
+    /** Gespeicherter Verlauf in einem Zeitfenster [fromEpochMillis, toEpochMillis]. */
+    suspend fun historyBetween(fromEpochMillis: Long, toEpochMillis: Long): List<GlucoseReading> =
+        historySince(fromEpochMillis).filter { it.timestampEpochMillis <= toEpochMillis }
     /** Gespeicherten Verlauf loeschen (Sitzung und Einstellungen bleiben). */
     suspend fun clearHistory()
     fun updateSettings(transform: (Settings) -> Settings)

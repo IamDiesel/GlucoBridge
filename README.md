@@ -37,7 +37,7 @@ Genau diese Lücke — Interoperabilität **ohne** Entkopplung von der offiziell
 - Interaktiver Verlaufsgraph (Cursor, Verschieben, Zoom, Grid, Zielband, mehrere Tage); im Hochformat
   zusätzlich ein eigener Vorschau-Ausschnitt mit beschrifteten Punkten.
 - Persistenter Verlauf (Room) mit einstellbarer Aufbewahrung und Löschknopf.
-- Einstellungen in Reitern: Allgemein (Zielbereich, Einheit, Datenquelle), Trend, Abruf, Uhr, Alarm, Export.
+- Einstellungen in Reitern: Allgemein (Zielbereich, Einheit, Datenquelle, optionale Systemfarben / Material You mit Dark-Mode-angepassten Zonenfarben), Trend, Abruf, Uhr, Alarm, Export.
 - Abruf im Hintergrund (Dienst mit dauerhafter Benachrichtigung, Autostart), Wert in Statusleiste und
   auf dem Sperrbildschirm; optionale Akkuspar-Modi – getrennt für den Abruf vom Server und den Push zur Uhr.
 - Alarme für Unter- und Überzucker, einzeln schaltbar für Handy und Uhr; dazu ein Alarm, wenn in
@@ -45,46 +45,74 @@ Genau diese Lücke — Interoperabilität **ohne** Entkopplung von der offiziell
 - **Sensorstörungen:** vom Server nachträglich korrigierte Werte und kurze Einbrüche mit sofortiger
   Erholung werden bereinigt, mögliche Fehlalarme gekennzeichnet und nachträglich bearbeitbar; bei
   ausbleibenden Werten überbrückt die Vorschau (siehe „Sensorstörungen, Fehlalarme und Wertelücken").
-- Pixel Watch: App mit Verlaufskurve (Cursor per Tippen oder Krone, auch auf die Vorschau, Zeitraum
+- Pixel Watch: App mit Verlaufskurve (Cursor per Tippen oder Krone, auch auf die Vorschau mit dezentem haptischen Tick auf Vorhersagewerten, Zeitraum
   6/3/1 h, Start- und Endzeit), Tile (Kachel) mit Mini-Kurve, Complication (Zifferblatt) – via
   Wearable Data Layer; Tile & Complication öffnen beim Antippen die Watch-App.
 - **Tagebuch** (eigener Bereich über die untere Leiste, getrennt vom Glukose-Teil): Mahlzeiten mit
-  Positionen und Kohlenhydraten, Bolus und Basal eintragen; gespeicherte Mahlzeiten mit einem Tipp;
-  Start „Neu“ mit vier Einstiegen (Foto, Gericht, Strichcode, Suchen) und den Favoriten zur Tageszeit
-  bzw. den zuletzt gegessenen Mahlzeiten; Lebensmittel und Gerichte tragen Marken (Morgens, Mittags,
+  Positionen und Kohlenhydraten, Bolus und Basal eintragen;
+  Start „Neu“ als der eine Einstieg zum Eintragen: vier Wege zur Mahlzeit (Foto, Gericht, Strichcode,
+  Suchen), darunter Bolus, Basal, Bewegung und Notiz, dazu die Favoriten zur Tageszeit bzw. die zuletzt
+  gegessenen Mahlzeiten; die entstehende Mahlzeit sammelt sich in einem Blatt, das sich zum Weitersuchen
+  zuklappen lässt; „Heute“ zeigt einen Tag als Verlauf (Glukosekurve mit den Einträgen als Marken) oder
+  als Liste; Lebensmittel und Gerichte tragen Marken (Morgens, Mittags,
   Abends, Snacks, Getränke) und werden unter „Lebensmittel“ verwaltet;
   Favoriten und eine eigene Datenbank aller verwendeten Lebensmittel; alles nachträglich bearbeitbar;
   eigene Einstellungen (Tageszeiten, Insuline). Daten bleiben lokal (Dateien im App-Speicher).
   - Lebensmittel per Strichcode (Kamera, über den Code-Scanner der Play-Dienste – ohne Kamera-Berechtigung)
-    oder Suchtext bei [Open Food Facts](https://openfoodfacts.org) nachschlagen; Treffer landen in der
-    eigenen Datenbank, ein schon bekannter Strichcode braucht keine Abfrage mehr. Abgefragt wird nur auf
-    Tippen; gesendet wird nur der Strichcode bzw. der Suchtext. Lebensmitteldaten: Open Food Facts (ODbL),
-    von Freiwilligen gepflegt – Angaben mit der Packung vergleichen.
+    oder Suchtext bei [Open Food Facts](https://openfoodfacts.org) sowie optional über **USDA FoodData Central**
+    (Grundnahrungsmittel Foundation / SR Legacy; verfügbare KH = Gesamt-KH minus Ballaststoffe; optionaler eigener
+    API-Key lokal verschlüsselt gespeichert) nachschlagen. Online-Suchtreffer werden unbegrenzt lokal gecacht;
+    bei Wiederverwendung eines online bezogenen Lebensmittels nach 3 Monaten prüft die App auf Aktualität
+    (ohne Internetverbindung bleiben die gespeicherten Werte nutzbar). Abgefragt wird nur auf Tippen; gesendet
+    wird nur der Strichcode bzw. der Suchtext. Neben Kohlenhydraten werden – soweit vorhanden oder selbst gepflegt –
+    weitere Nährwerte (*davon Zucker*, *Ballaststoffe*, *Fett*, *Eiweiß*, *Energie*) gespeichert und angezeigt.
+    Lebensmitteldaten: Open Food Facts (ODbL), von Freiwilligen gepflegt – Angaben mit der Packung vergleichen.
     Dazu ein Knopf „Bei Google nachsehen“: öffnet nur den Browser mit dem Suchtext, übernommen wird
     nichts.
   - Übernahme vorhandener Einträge aus einem Snaq-Bericht (.xlsx) oder einem LibreView-Export (.csv, nur
     die selbst eingetragenen Kohlenhydrate und Insulingaben): erst Vorschau, dann speichern; doppelte
     Einträge zwischen den Quellen werden zusammengeführt, Unklares wird gezeigt statt geraten.
-  - Foto zur Mahlzeit (Kamera-App des Geräts, die App braucht keine Kamera-Berechtigung; gespeichert im
-    privaten Speicher). Auf Geräten mit Gemini Nano erkennt die App die Lebensmittel auf dem Foto direkt
-    auf dem Gerät (ML Kit GenAI Prompt API, Beta) – das Bild verlässt das Gerät nicht. Erkannt werden
-    Namen, grobe Mengen und der Zustand (roh/gegart); jede Position bekommt ihren Wert selbsttätig aus
-    der eigenen Datenbank oder dem Bundeslebensmittelschlüssel und bleibt änderbar. Findet sich dort
-    nichts Sicheres, steht der Schätzwert des Modells in der Position – rot gekennzeichnet, mit eigenem
-    Anteil in der Summe: Schätzungen sind zu prüfen. Abschaltbar beim Bauen: `glucobridge.photo=false` in
-    `gradle.properties`.
-  - Bundeslebensmittelschlüssel (BLS) als Nachschlagetabelle für Unverpacktes: die App holt den Datensatz
-    auf Tippen beim Max Rubner-Institut (blsdb.de) – oder liest eine selbst geladene Datei – und legt
-    Namen und Hauptnährwerte lokal ab; danach ohne Internet durchsuchbar, unabhängig von Schreibweise und
-    Mehrzahl („Brokkoli“ findet „Broccoli“). Der Datensatz liegt nicht im
-    Repo und steckt nicht in der App. Quelle: Max Rubner-Institut (2025): Bundeslebensmittelschlüssel
-    (BLS), Version 4.0. Karlsruhe. DOI: 10.25826/Data20251217-134202-0. Lizenz: CC BY 4.0.
+  - Foto zur Mahlzeit (Kamera-App des Geräts, die App braucht keine Kamera-Berechtigung; auch mehrere Fotos je
+    Mahlzeit möglich, gespeichert im privaten Speicher und in der Detailansicht sichtbar). Auf Geräten mit
+    Gemini Nano erkennt die App die Lebensmittel auf dem Foto direkt auf dem Gerät (ML Kit GenAI Prompt API,
+    Beta) – das Bild verlässt das Gerät nicht. Erkannt werden Namen, grobe Mengen und der Zustand
+    (roh/gegart); jede Position bekommt ihren Wert selbsttätig aus der eigenen Datenbank oder den lokalen
+    Referenztabellen und bleibt änderbar. Korrekturen bei der Zuordnung lernt die App lokal als persönliche
+    Foto-Aliase. Findet sich dort nichts Sicheres, steht der Schätzwert des Modells in der Position – rot
+    gekennzeichnet, mit eigenem Anteil in der Summe: Schätzungen sind zu prüfen. Abschaltbar beim Bauen:
+    `glucobridge.photo=false` in `gradle.properties`.
+  - Offline-Referenzdatenbanken für Unverpacktes und DACH-Produkte: der **Bundeslebensmittelschlüssel (BLS 4.0)**
+    sowie die **Schweizer Nährwertdatenbank (BLV)**. Die App lädt den jeweiligen Datensatz auf Tippen – oder liest
+    eine selbst geladene Datei ein – und legt Namen und Hauptnährwerte lokal ab (Duplikate zum BLS werden
+    vereint); danach ohne Internet durchsuchbar, unabhängig von Schreibweise und Mehrzahl („Brokkoli“ findet
+    „Broccoli“). Beide Datensätze liegen nicht im Repo und stecken nicht in der App. Quellen: Max
+    Rubner-Institut (2025): Bundeslebensmittelschlüssel (BLS), Version 4.0. Karlsruhe.
+    DOI: 10.25826/Data20251217-134202-0. Lizenz: CC BY 4.0; sowie Bundesamt für Lebensmittelsicherheit und
+    Veterinärwesen (BLV): Schweizer Nährwertdatenbank.
+  - **Roh ↔ Gekocht-Umrechnung & Zwischenwiegen:** pro Lebensmittel speicherbare Umrechnung zwischen rohem und
+    gegartem Zustand – aus selbst gewogenen Roh-/Kochgewichten, Packungsangaben (Open Food Facts),
+    Offline-Referenzregeln oder optionaler On-Device-KI-Schätzung. Im Zutaten-Dialog schaltet `Roh ↔ Gekocht`
+    die KH- und Nährwertberechnung direkt um und merkt sich den bevorzugten Zustand je Lebensmittel; über
+    `Nur Rohgewicht merken` lassen sich mehrere parallel kochende Zutaten zwischenspeichern und auf „Neu“
+    in der Karte „Rohgewicht gemerkt“ per „Fertigwiegen“ direkt in den Zustand „Gekocht“ übernehmen. Gespeicherte
+    Garfaktoren und Gewichte sind jederzeit unter „Lebensmittel“ bearbeit- oder löschbar.
   - Freie Notizen mit Zeit; Mahlzeiten und Insulin als Marken im Glukose-Diagramm (abschaltbar, auch am
-    Cursor); Tagebuch-Export als CSV und als Nightscout-Behandlungen (JSON).
-  - Auswertung: zu jeder Mahlzeit wird der Glukoseverlauf bis 4 h danach festgehalten. Daraus entsteht eine
-    Erfahrungskurve („so verlief es nach ähnlichen Mahlzeiten bisher": Mitte und Band), dazu eine
-    Selbstprüfung, wie gut sie trifft, und eine Liste deutlicher Anstiege ohne Eintrag. Das ist Rückschau,
-    keine Vorhersage für eine bestimmte Insulinmenge.
+    Cursor); Export von Tagebuch (CSV, Nightscout-Behandlungen als JSON) und Lebensmittel-Datenbank (CSV inkl.
+    Garfaktoren und Nährwerten) sowie **Komplett-Backup aller Datenbanken als ZIP** (Lebensmittel inkl.
+    Garfaktoren, Gerichte, Tagebuch, Foto-Zuordnungen, Referenztabellen & Online-Cache) inklusive
+    deduplizierendem Wiederherstellungs-Import mit Vorschau.
+  - Auswertung (reine Rückschau und Orientierungshilfe, keine Therapie- oder Dosierungsempfehlung):
+    - **Überblick:** Time-in-Range (TIR), GMI, CV % und 24-h-AGP-Profil.
+    - **Mahlzeiten:** Erfahrungskurven mit einstellbarer Mindestzahl ruhiger Fälle (Standard 3), Selbstprüfung,
+      Liste unerklärter Anstiege sowie **Detailansicht je Mahlzeit** mit interaktivem 6-h-Verlaufsgraph (Cursor
+      und Tooltips, Markierungen für weitere Mahlzeiten/Boli), Spritz-Ess-Abstand, Anstieg/Maximum/Nadir,
+      Abbaudauer, Resorptions-/GI-Einschätzung, Nährwertaufschlüsselung und Fotos.
+    - **Bolus:** isolierte Korrekturen, SEA-Vergleich, 3-h-Bilanz je Tageszeit und rechnerische
+      Empfindlichkeits-Orientierung.
+    - **Basal:** ruhige Nacht-/Schlafdrift im Vergleich zu Sport & Alkohol sowie Basaldosis-Vergleich.
+    - **Bewegung / Sport:** Auswertung je Sportart (währenddessen & 6-h-Nachwirkung, mit und ohne aktiven Bolus).
+    - **Ausnahmen:** Alkohol (inkl. Erkennung aus Lebensmitteln), Krankheit, Stress und Sensorwechsel im
+      Vergleich zu ruhigen Tagen.
 - Versuch: Die Uhr meldet Zustand (ruhig / Training / schläft), Puls und Schritte ans Handy; der Reiter
   „Uhr" schreibt mit, was wann ankommt. Daraus entstehen Bewegungs-Einträge im Tagebuch (Training, Schlaf,
   zügiges Gehen aus dem Schrittzähler), sichtbar in der Tagesliste und als Balken im Glukose-Diagramm.
@@ -232,10 +260,12 @@ Multi-Modul, Clean Architecture / MVVM, manuelle Constructor-DI, Coroutines/Flow
 :core:glucose-api SPI: GlucoseSource (stabile, IP-freie Grenze)
 :domain           Ports (Repository/Session/History/Settings), Zustandsmodell, Abruf-/Push-/Alarm-Regeln,
                   Trendpfeil + Vorschau, Sensorstörungen + Wertelücken, Tagebuch-Modelle + Speicherformat,
-                  Übernahme (Snaq, LibreView), Diagramm-Marken, Tagebuch-Export
+                  Übernahme (Snaq, LibreView), erweiterte Auswertung (AGP, Bolus, Basal, Bewegung, Ausnahmen),
+                  Roh-↔-Gekocht-Umrechnung, Diagramm-Marken, Tagebuch-/Lebensmittel-Export
                   (reines Kotlin, getestet)
 :data:source-rest offene REST-Quelle
-:data:repository  Quellenauswahl + Repository-Implementierung, Tagebuch-Bestand (Dateien), xlsx-Leser
+:data:repository  Quellenauswahl + Repository-Implementierung, Tagebuch-Bestand (Dateien), xlsx-Leser,
+                  Referenzdatenbanken (BLS/Schweizer DB), Foto-Aliase, Backup-Merge
 :data:source-ale  (git-ignoriert) — NICHT im Repo
 ```
 

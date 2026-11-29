@@ -20,9 +20,18 @@ import javax.xml.parsers.SAXParserFactory
  */
 object XlsxReader {
     private const val MAX_ENTRY_BYTES = 32L * 1024 * 1024
-    private const val MAX_COLUMNS = 256
+    private const val MAX_COLUMNS = 1024
     /** Obergrenze fuer die gesammelten Texte einer Tabelle (Zeichen) - schuetzt den Arbeitsspeicher. */
     private const val MAX_SHARED_CHARS = 40_000_000
+    private val SHEET_NUM = Regex("""sheet(\d+)\.xml$""", RegexOption.IGNORE_CASE)
+
+    private fun sheetOrder(name: String): Int = SHEET_NUM.find(name)?.groupValues?.get(1)?.toIntOrNull() ?: Int.MAX_VALUE
+    private fun isBetterSheet(candidate: String, current: String): Boolean {
+        if (current.isEmpty()) return true
+        val a = sheetOrder(candidate)
+        val b = sheetOrder(current)
+        return a < b || (a == b && candidate < current)
+    }
 
     fun isZip(head: ByteArray): Boolean = head.size >= 2 && head[0] == 'P'.code.toByte() && head[1] == 'K'.code.toByte()
 
@@ -37,7 +46,7 @@ object XlsxReader {
                 when {
                     name == "xl/sharedStrings.xml" -> shared = readLimited(zip)
                     name.startsWith("xl/worksheets/") && name.endsWith(".xml") && !name.contains("_rels") ->
-                        if (sheet == null || name < sheetName) { sheet = readLimited(zip); sheetName = name }
+                        if (sheet == null || isBetterSheet(name, sheetName)) { sheet = readLimited(zip); sheetName = name }
                 }
             }
         }
@@ -64,7 +73,7 @@ object XlsxReader {
                     // Direkt aus dem Archiv lesen - ohne die (moeglicherweise sehr grosse) Datei erst ganz zu kopieren.
                     name == "xl/sharedStrings.xml" -> strings = parseShared(InputSource(KeepOpen(zip)))
                     name.startsWith("xl/worksheets/") && name.endsWith(".xml") && !name.contains("_rels") ->
-                        if (sheetName.isEmpty() || name < sheetName) sheetName = name
+                        if (isBetterSheet(name, sheetName)) sheetName = name
                 }
             }
         }
@@ -85,13 +94,23 @@ object XlsxReader {
      * Blatt wird so nur einmal entpackt.
      */
     fun streamFirstSheet(file: File, onRow: (List<String>) -> Unit) {
+        streamSheets(file, maxSheets = 1) { _, row -> onRow(row) }
+    }
+
+    /** Liest bis zu [maxSheets] Blaetter in numerischer Blatt-Reihenfolge und teilt sich die String-Tabelle. */
+    fun streamSheets(file: File, maxSheets: Int = 2, onRow: (sheetIndex: Int, row: List<String>) -> Unit) {
         ZipFile(file).use { zip ->
-            val sheet = zip.entries().asSequence()
+            val sheets = zip.entries().asSequence()
                 .filter { it.name.startsWith("xl/worksheets/") && it.name.endsWith(".xml") && !it.name.contains("_rels") }
-                .minByOrNull { it.name } ?: throw IOException("Kein Tabellenblatt gefunden")
+                .sortedWith(compareBy<java.util.zip.ZipEntry> { sheetOrder(it.name) }.thenBy { it.name })
+                .take(maxSheets)
+                .toList()
+            if (sheets.isEmpty()) throw IOException("Kein Tabellenblatt gefunden")
             val strings = zip.getEntry("xl/sharedStrings.xml")
                 ?.let { entry -> zip.getInputStream(entry).use { parseShared(InputSource(it)) } } ?: StringTable()
-            zip.getInputStream(sheet).use { parseSheet(InputSource(it), strings, onRow) }
+            sheets.forEachIndexed { idx, sheet ->
+                zip.getInputStream(sheet).use { parseSheet(InputSource(it), strings) { row -> onRow(idx, row) } }
+            }
         }
     }
 

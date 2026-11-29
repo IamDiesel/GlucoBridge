@@ -2,11 +2,19 @@
 # AGP will combine all keep rule files in src/main/keepRules to pass to R8
 #
 # For more details, see
-#   https://d.android.com/r/tools/r8/keep-rules
+#   https://d.android.com/r/tools/gradle-multi-project-keep-rules
 
-# If your project uses WebView with JS, uncomment the following
-# and specify the fully qualified class name to the JavaScript interface
-# class:
-#-keepclassmembers class fqcn.of.javascript.interface.for.webview {
-#   public *;
-#}
+# Reflektiv geladene optionale/abschaltbare Module (siehe AppContainer & AleSourceLoader).
+-keep class de.glucobridge.data.ale.AleSourceProvider {
+    public static final de.glucobridge.data.ale.AleSourceProvider INSTANCE;
+    public de.glucobridge.core.api.GlucoseSource create();
+}
+-keep class de.glucobridge.photo.GeminiPhotoRecognizer {
+    public <init>();
+}
+-keep class de.glucobridge.dosing.FactorDoseSuggester {
+    public <init>();
+}
+-keep class de.glucobridge.transfer.Transfer {
+    public <init>(android.content.Context);
+}

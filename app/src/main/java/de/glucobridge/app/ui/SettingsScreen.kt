@@ -29,11 +29,11 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.PrimaryScrollableTabRow
 import androidx.compose.material3.RangeSlider
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Tab
-import androidx.compose.material3.ScrollableTabRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -75,7 +75,7 @@ fun SettingsScreen(vm: GlucoseViewModel, modifier: Modifier = Modifier) {
     Column(modifier.fillMaxSize()) {
         // Abruf (Pull) und Uhr (Push) sind bewusst getrennte Reiter.
         val titles = listOf("Allgemein", "Trend", "Abruf", "Uhr", "Alarm", "Export")
-        ScrollableTabRow(selectedTabIndex = tab, edgePadding = 8.dp) {
+        PrimaryScrollableTabRow(selectedTabIndex = tab, edgePadding = 8.dp) {
             titles.forEachIndexed { i, title ->
                 Tab(selected = tab == i, onClick = { tab = i }, text = { Text(title) })
             }
@@ -199,6 +199,17 @@ private fun GeneralTab(vm: GlucoseViewModel, modifier: Modifier = Modifier) {
                 },
                 modifier = Modifier.fillMaxWidth()
             ) { Text("Akku-Optimierung ausschalten") }
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            Spacer(Modifier.height(24.dp))
+            SectionTitle("Darstellung")
+            SwitchRow(
+                title = "Systemfarben (Material You)",
+                description = "Standardmäßig nutzt die App ruhiges Petrol, damit Warnfarben klar getrennt bleiben.",
+                checked = settings.dynamicColor,
+                onChange = { on -> vm.updateSettings { it.copy(dynamicColor = on) } }
+            )
         }
 
         Spacer(Modifier.height(32.dp))
@@ -644,7 +655,10 @@ private fun ExportSettingsTab(vm: GlucoseViewModel, modifier: Modifier = Modifie
 
     var cfg by remember { mutableStateOf(store.load()) }
     var secret by remember { mutableStateOf(store.nightscoutSecret) }
-    var status by remember { mutableStateOf<String?>(null) }
+    var fileStatus by remember { mutableStateOf<String?>(null) }
+    var hcStatus by remember { mutableStateOf<String?>(null) }
+    var nsStatus by remember { mutableStateOf<String?>(null) }
+    var historyStatus by remember { mutableStateOf<String?>(null) }
 
     val hc = remember { container.healthConnectExporter }
     val uploader = remember { container.nightscoutUploader }
@@ -654,7 +668,7 @@ private fun ExportSettingsTab(vm: GlucoseViewModel, modifier: Modifier = Modifie
         val ok = granted.containsAll(hc.permissions)
         store.save(store.load().copy(healthConnectEnabled = ok))
         cfg = store.load()
-        status = if (ok) "Health Connect freigegeben." else "Freigabe abgelehnt."
+        hcStatus = if (ok) "Health Connect freigegeben." else "Freigabe abgelehnt."
     }
 
     fun persist(next: ExportSettings) { cfg = next; store.save(next) }
@@ -674,11 +688,11 @@ private fun ExportSettingsTab(vm: GlucoseViewModel, modifier: Modifier = Modifie
         scope.launch {
             runCatching {
                 val rd = manager.readings(cfg)
-                if (rd.isEmpty()) { status = "Kein Verlauf im gewählten Zeitraum."; return@launch }
+                if (rd.isEmpty()) { fileStatus = "Kein Verlauf im gewählten Zeitraum."; return@launch }
                 val intent = manager.shareIntent(fmt, rd)
                 context.startActivity(Intent.createChooser(intent, "Export teilen"))
-                status = "${rd.size} Werte als ${fmt.name} exportiert."
-            }.onFailure { status = "Export-Fehler: ${it.message}" }
+                fileStatus = "${rd.size} Werte als ${fmt.name} exportiert."
+            }.onFailure { fileStatus = "Export-Fehler: ${it.message}" }
         }
     }
 
@@ -738,6 +752,10 @@ private fun ExportSettingsTab(vm: GlucoseViewModel, modifier: Modifier = Modifie
             onClick = { confirmClear = true },
             colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error)
         ) { Text("Verlauf jetzt löschen") }
+        historyStatus?.let {
+            Spacer(Modifier.height(6.dp))
+            Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
 
         pendingRetention?.let { days ->
             AlertDialog(
@@ -768,7 +786,7 @@ private fun ExportSettingsTab(vm: GlucoseViewModel, modifier: Modifier = Modifie
                 confirmButton = {
                     TextButton(onClick = {
                         confirmClear = false
-                        scope.launch { vm.clearHistory().join(); reload++; status = "Verlauf gelöscht." }
+                        scope.launch { vm.clearHistory().join(); reload++; historyStatus = "Verlauf gelöscht." }
                     }) { Text("Löschen", color = MaterialTheme.colorScheme.error) }
                 },
                 dismissButton = { TextButton(onClick = { confirmClear = false }) { Text("Abbrechen") } }
@@ -820,7 +838,7 @@ private fun ExportSettingsTab(vm: GlucoseViewModel, modifier: Modifier = Modifie
         Button(onClick = { doExport(ExportManager.Format.FHIR) }, modifier = Modifier.fillMaxWidth()) { Text("Als FHIR (JSON) teilen") }
         Spacer(Modifier.height(8.dp))
         Button(onClick = { doExport(ExportManager.Format.NIGHTSCOUT) }, modifier = Modifier.fillMaxWidth()) { Text("Als Nightscout-JSON teilen") }
-        status?.let {
+        fileStatus?.let {
             Spacer(Modifier.height(8.dp))
             Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
@@ -835,7 +853,7 @@ private fun ExportSettingsTab(vm: GlucoseViewModel, modifier: Modifier = Modifie
                 onCheckedChange = { on ->
                     if (on) {
                         if (hc.available()) hcLauncher.launch(hc.permissions)
-                        else status = "Health Connect ist auf diesem Gerät nicht verfügbar."
+                        else hcStatus = "Health Connect ist auf diesem Gerät nicht verfügbar."
                     } else persist(cfg.copy(healthConnectEnabled = false))
                 }
             )
@@ -848,17 +866,21 @@ private fun ExportSettingsTab(vm: GlucoseViewModel, modifier: Modifier = Modifie
         Button(
             onClick = {
                 scope.launch {
-                    if (!hc.available()) { status = "Health Connect nicht verfügbar."; return@launch }
-                    if (!hc.hasPermission()) { status = "Bitte zuerst oben freigeben."; return@launch }
+                    if (!hc.available()) { hcStatus = "Health Connect nicht verfügbar."; return@launch }
+                    if (!hc.hasPermission()) { hcStatus = "Bitte zuerst oben freigeben."; return@launch }
                     val rd = manager.readings(cfg)
-                    if (rd.isEmpty()) { status = "Kein Verlauf im gewählten Zeitraum."; return@launch }
+                    if (rd.isEmpty()) { hcStatus = "Kein Verlauf im gewählten Zeitraum."; return@launch }
                     runCatching { hc.write(rd) }
-                        .onSuccess { status = "$it Werte nach Health Connect geschrieben." }
-                        .onFailure { status = "HC-Fehler: ${it.message}" }
+                        .onSuccess { hcStatus = "$it Werte nach Health Connect geschrieben." }
+                        .onFailure { hcStatus = "HC-Fehler: ${it.message}" }
                 }
             },
             modifier = Modifier.fillMaxWidth()
         ) { Text("Zeitraum nach Health Connect schreiben") }
+        hcStatus?.let {
+            Spacer(Modifier.height(6.dp))
+            Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
 
         Spacer(Modifier.height(24.dp))
 
@@ -888,16 +910,20 @@ private fun ExportSettingsTab(vm: GlucoseViewModel, modifier: Modifier = Modifie
         Button(
             onClick = {
                 scope.launch {
-                    if (cfg.nightscoutUrl.isBlank()) { status = "Bitte Nightscout-URL angeben."; return@launch }
+                    if (cfg.nightscoutUrl.isBlank()) { nsStatus = "Bitte Nightscout-URL angeben."; return@launch }
                     val rd = manager.readings(cfg)
-                    if (rd.isEmpty()) { status = "Kein Verlauf im gewählten Zeitraum."; return@launch }
+                    if (rd.isEmpty()) { nsStatus = "Kein Verlauf im gewählten Zeitraum."; return@launch }
                     uploader.upload(cfg.nightscoutUrl, secret, rd)
-                        .onSuccess { status = "$it Werte zu Nightscout hochgeladen." }
-                        .onFailure { status = "Upload-Fehler: ${it.message}" }
+                        .onSuccess { nsStatus = "$it Werte zu Nightscout hochgeladen." }
+                        .onFailure { nsStatus = "Upload-Fehler: ${it.message}" }
                 }
             },
             modifier = Modifier.fillMaxWidth()
         ) { Text("Zeitraum jetzt hochladen") }
+        nsStatus?.let {
+            Spacer(Modifier.height(6.dp))
+            Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
         Text(
             "URL/Secret werden verschlüsselt gespeichert. Bei aktivem Schalter werden neue Werte automatisch hochgeladen.",
             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -929,7 +955,7 @@ private fun rangeLabel(h: Int): String = when {
     h == ExportSettings.RANGE_CUSTOM -> "Eigener"
     h < 24 -> "${h}h"
     h == 24 -> "24h"
-    else -> "${h / 24}d"
+    else -> "${h / 24} T"
 }
 
 private val NIGHT_INTERVALS = listOf(5, 10, 15, 20, 30, 45, 60)

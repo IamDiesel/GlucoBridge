@@ -1,7 +1,9 @@
 package de.glucobridge.data.repository
 
+import de.glucobridge.domain.BlsFood
 import de.glucobridge.domain.BlsParse
 import de.glucobridge.domain.BlsParser
+import de.glucobridge.domain.SwissFoodParser
 import java.io.File
 import java.io.IOException
 import java.util.zip.ZipFile
@@ -85,5 +87,40 @@ object BlsFile {
         } finally {
             temp?.delete()
         }
+    }
+}
+
+/**
+ * Schweizer Naehrwertdatenbank (BLV): Excel-Datei (.xlsx) mit zwei relevanten Blaettern
+ * ("Generische Lebensmittel" und "Markenprodukte").
+ */
+object SwissFile {
+    private val XLSX_LINK = Regex("""(?:https://naehrwertdaten\.ch|(?<![A-Za-z0-9.\-]))/[^\s"'<>]+\.xlsx(?:\?[^\s"'<>]*)?""", RegexOption.IGNORE_CASE)
+
+    fun findLink(html: String): String? {
+        val hits = XLSX_LINK.findAll(BlsFile.decodeEntities(html)).map { it.value }.toList()
+        val best = hits.firstOrNull {
+            it.contains("Schweizer", ignoreCase = true) || it.contains("Nahrwert", ignoreCase = true) || it.contains("Swiss", ignoreCase = true)
+        } ?: hits.firstOrNull() ?: return null
+        return if (best.startsWith("https://")) best else "https://naehrwertdaten.ch" + best
+    }
+
+    fun parse(file: File, onRows: (Int) -> Unit = {}): BlsParse {
+        val parsers = arrayOf(SwissFoodParser(), SwissFoodParser())
+        var rows = 0
+        XlsxReader.streamSheets(file, maxSheets = 2) { idx, row ->
+            parsers.getOrNull(idx)?.row(row)
+            rows++
+            if (rows % 250 == 0) onRows(rows)
+        }
+        val r0 = parsers[0].result()
+        val r1 = parsers[1].result()
+        if (r0.foods.isEmpty() && r1.foods.isEmpty()) return r0
+        val seen = HashSet<String>()
+        val merged = ArrayList<BlsFood>(r0.foods.size + r1.foods.size)
+        for (f in r0.foods) if (seen.add(f.code)) merged.add(f)
+        for (f in r1.foods) if (seen.add(f.code)) merged.add(f)
+        val info = listOf(r0.info, r1.info).filter { it.isNotBlank() && !it.startsWith("Keine") }.joinToString(" | ")
+        return BlsParse(merged, info.ifBlank { r0.info })
     }
 }

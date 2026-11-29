@@ -1,13 +1,22 @@
 package de.glucobridge.app.ui.journal
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.LinearProgressIndicator
-import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -17,69 +26,193 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.material3.MaterialTheme
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import de.glucobridge.app.ui.SectionTitle
+import de.glucobridge.app.ui.SwitchRow
 import de.glucobridge.domain.Bls
+import de.glucobridge.domain.ContextTag
+import de.glucobridge.domain.Journal
 import de.glucobridge.domain.JournalNote
+import de.glucobridge.domain.SwissDb
 
-/** Freie Notiz eintragen oder bearbeiten (z. B. "blutig gemessen 92"). */
+/** Freie Notiz oder markierte Ausnahme eintragen oder bearbeiten (z. B. "blutig gemessen 92", Krankheit, Alkohol). */
 @Composable
 internal fun NoteDialog(note: JournalNote, isNew: Boolean, onSave: (JournalNote) -> Unit, onDelete: () -> Unit, onDismiss: () -> Unit) {
-    var text by remember { mutableStateOf(note.text) }
-    var time by remember { mutableStateOf(note.time) }
+    var text by remember(note.id) { mutableStateOf(note.text) }
+    var time by remember(note.id) { mutableStateOf(note.time) }
+    var tag by remember(note.id) { mutableStateOf(note.tag) }
+    var confirmDelete by remember(note.id) { mutableStateOf(false) }
+    val small = MaterialTheme.typography.bodySmall
+    val muted = MaterialTheme.colorScheme.onSurfaceVariant
+
+    fun selectTag(next: ContextTag?) {
+        val prev = tag
+        if (prev != null && text.trim().equals(prev.label, ignoreCase = true)) {
+            text = ""
+        }
+        tag = next
+    }
+
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(if (isNew) "Notiz" else "Notiz bearbeiten") },
         text = {
-            Column {
+            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())) {
                 TimeRow(time) { time = it }
                 Spacer(Modifier.height(8.dp))
+                Text("Kontext / Ausnahme (optional)", style = small)
+                Row(
+                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    FilterChip(selected = tag == null, onClick = { selectTag(null) }, label = { Text("Keine") })
+                    ContextTag.entries.forEach { t ->
+                        FilterChip(
+                            selected = tag == t,
+                            onClick = { selectTag(if (tag == t) null else t) },
+                            label = { Text(t.label) }
+                        )
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
                 OutlinedTextField(value = text, onValueChange = { text = it }, modifier = Modifier.fillMaxWidth(), label = { Text("Text") })
-                if (!isNew) TextButton(onClick = onDelete) { Text("Notiz löschen") }
+                Spacer(Modifier.height(4.dp))
+                Text("Ausnahmen (z. B. Krankheit oder Alkohol) werden in der Auswertung getrennt betrachtet.", style = small, color = muted)
+                if (!isNew) {
+                    Spacer(Modifier.height(4.dp))
+                    TextButton(onClick = { confirmDelete = true }) {
+                        Text("Notiz löschen", color = MaterialTheme.colorScheme.error)
+                    }
+                }
             }
         },
-        confirmButton = { TextButton(enabled = text.isNotBlank(), onClick = { onSave(note.copy(time = time, text = text.trim())) }) { Text("Speichern") } },
+        confirmButton = {
+            TextButton(enabled = text.isNotBlank() || tag != null, onClick = {
+                onSave(note.copy(time = time, text = text.trim(), tag = tag))
+            }) { Text("Speichern") }
+        },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Abbrechen") } }
     )
+
+    if (confirmDelete) {
+        AlertDialog(
+            onDismissRequest = { confirmDelete = false },
+            title = { Text("Notiz löschen?") },
+            text = { Text("Eintrag „${text.trim().ifBlank { tag?.label ?: "Notiz" }}“ endgültig entfernen?") },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmDelete = false
+                    onDelete()
+                }) { Text("Löschen", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text("Abbrechen") } }
+        )
+    }
 }
 
 /**
- * Bundeslebensmittelschluessel einlesen (Tagebuch > Einstellungen): die App holt den Datensatz beim
- * Max Rubner-Institut (oder liest eine selbst geladene Datei) und legt ihn als Nachschlagetabelle im
- * App-Speicher ab. Der Stand liegt im ViewModel; die Meldung steht direkt ueber dem Knopf.
+ * Lebensmittel-Datenbanken (Tagebuch > Einstellungen):
+ * BLS 4.0 (DE, offline), Schweizer Naehrwertdatenbank (BLV, offline), sowie Online-Suche (OFF & USDA FDC).
  */
 @Composable
-internal fun BlsSection(vm: JournalViewModel) {
+internal fun FoodDatabasesSection(vm: JournalViewModel, j: Journal) {
     val muted = MaterialTheme.colorScheme.onSurfaceVariant
     val small = MaterialTheme.typography.bodySmall
-    val ui by vm.blsUi.collectAsStateWithLifecycle()
-    LaunchedEffect(Unit) { vm.loadBlsCount() }
-    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+    val blsUi by vm.blsUi.collectAsStateWithLifecycle()
+    val swissUi by vm.swissUi.collectAsStateWithLifecycle()
+    LaunchedEffect(Unit) { vm.loadDbCounts() }
+
+    val blsPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) vm.readBls(uri)
     }
+    val swissPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) vm.readSwiss(uri)
+    }
 
-    SectionTitle("Bundeslebensmittelschlüssel (BLS)")
-    Text(
-        "Nährwerte unverpackter Lebensmittel und Gerichte – nach dem Einlesen ohne Internet durchsuchbar, die Treffer " +
-            "erscheinen bei der Lebensmittel-Suche. Die App holt den Datensatz auf Tippen beim Max Rubner-Institut " +
-            "(blsdb.de, rund 14 MB) und zeigt vor dem Übernehmen eine Vorschau. Übertragen wird dabei nichts von dir.",
-        style = small, color = muted
-    )
-    Spacer(Modifier.height(4.dp))
-    Text(
-        when {
-            ui.count < 0 -> "…"
-            ui.count == 0 -> "Noch nicht eingelesen."
-            else -> "${ui.count} Lebensmittel eingelesen. Quelle: ${Bls.CITATION}."
+    ReferenceDbBlock(
+        title = "Bundeslebensmittelschlüssel (BLS 4.0)",
+        subtitle = "Deutsche Referenztabelle unverpackter Lebensmittel & Gerichte (ca. 14 MB, offline auf dem Gerät).",
+        statusLine = when {
+            blsUi.count < 0 -> "…"
+            blsUi.count == 0 -> "Noch nicht eingelesen."
+            else -> "${blsUi.count} Lebensmittel eingelesen. ${Bls.CITATION}."
         },
-        style = MaterialTheme.typography.bodyMedium
+        downloadLabel = if (blsUi.count > 0) "BLS neu herunterladen" else "BLS herunterladen und einlesen",
+        fileLabel = "Geladene BLS-Datei wählen (ZIP oder XLSX)",
+        removeLabel = "BLS-Daten entfernen",
+        ui = blsUi,
+        onDownload = vm::downloadBls,
+        onPickFile = { blsPicker.launch(arrayOf("*/*")) },
+        onRemove = vm::removeBls,
+        onConfirm = vm::confirmBls,
+        onDismiss = vm::dismissBls
     )
-    // Meldung bewusst ueber dem Knopf: darunter rutscht sie am unteren Bildschirmrand aus dem Blick.
+
+    ReferenceDbBlock(
+        title = "Schweizer Nährwertdatenbank (BLV)",
+        subtitle = "Alltagsnahe DACH-Lebensmittel & Markenprodukte (ca. 1 MB, offline). Duplikate zum BLS werden vereint.",
+        statusLine = when {
+            swissUi.count < 0 -> "…"
+            swissUi.count == 0 -> "Noch nicht eingelesen."
+            else -> "${swissUi.count} Lebensmittel eingelesen. ${SwissDb.CITATION}."
+        },
+        downloadLabel = if (swissUi.count > 0) "Schweizer DB neu laden" else "Schweizer DB laden und einlesen",
+        fileLabel = "Geladene Schweizer-DB-Datei wählen (.xlsx)",
+        removeLabel = "Schweizer DB entfernen",
+        ui = swissUi,
+        onDownload = vm::downloadSwiss,
+        onPickFile = { swissPicker.launch(arrayOf("*/*")) },
+        onRemove = vm::removeSwiss,
+        onConfirm = vm::confirmSwiss,
+        onDismiss = vm::dismissSwiss
+    )
+
+    SectionTitle("Online-Suche (Open Food Facts & USDA)")
+    SwitchRow(
+        title = "USDA FoodData Central mit abfragen",
+        description = "Durchsucht zusätzlich Grundnahrungsmittel (Foundation / SR Legacy); verfügbare KH = Gesamt-KH minus Ballaststoffe.",
+        checked = j.therapy.usdaEnabled,
+        onChange = { on -> vm.updateTherapy { it.copy(usdaEnabled = on) } }
+    )
+    if (j.therapy.usdaEnabled) {
+        var apiKey by remember { mutableStateOf(vm.usdaApiKey) }
+        Spacer(Modifier.height(6.dp))
+        OutlinedTextField(
+            value = apiKey,
+            onValueChange = { apiKey = it; vm.usdaApiKey = it },
+            singleLine = true,
+            visualTransformation = PasswordVisualTransformation(),
+            modifier = Modifier.fillMaxWidth(),
+            label = { Text("USDA API-Key (optional)") }
+        )
+        Text("Leer = öffentlicher DEMO_KEY (begrenzt). Eigener Key kostenlos auf api.data.gov.", style = small, color = muted)
+    }
+}
+
+@Composable
+private fun ReferenceDbBlock(
+    title: String,
+    subtitle: String,
+    statusLine: String,
+    downloadLabel: String,
+    fileLabel: String,
+    removeLabel: String,
+    ui: JournalViewModel.BlsUi,
+    onDownload: () -> Unit,
+    onPickFile: () -> Unit,
+    onRemove: () -> Unit,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val muted = MaterialTheme.colorScheme.onSurfaceVariant
+    val small = MaterialTheme.typography.bodySmall
+    SectionTitle(title)
+    Text(subtitle, style = small, color = muted)
+    Spacer(Modifier.height(4.dp))
+    Text(statusLine, style = MaterialTheme.typography.bodyMedium)
     ui.status?.let {
         Spacer(Modifier.height(4.dp))
         if (ui.busy) LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
@@ -89,31 +222,30 @@ internal fun BlsSection(vm: JournalViewModel) {
             color = if (ui.failed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
         )
     }
-    Button(enabled = !ui.busy, onClick = { vm.downloadBls() }, modifier = Modifier.fillMaxWidth()) {
-        Text(if (ui.busy) "Bitte warten …" else if (ui.count > 0) "BLS neu herunterladen" else "BLS herunterladen und einlesen")
+    Button(enabled = !ui.busy, onClick = onDownload, modifier = Modifier.fillMaxWidth()) {
+        Text(if (ui.busy) "Bitte warten …" else downloadLabel)
     }
-    TextButton(enabled = !ui.busy, onClick = { picker.launch(arrayOf("*/*")) }) { Text("Stattdessen eine geladene Datei wählen (ZIP oder Excel)") }
-    if (ui.count > 0) TextButton(enabled = !ui.busy, onClick = { vm.removeBls() }) { Text("BLS-Daten entfernen") }
+    TextButton(enabled = !ui.busy, onClick = onPickFile) { Text(fileLabel) }
+    if (ui.count > 0) TextButton(enabled = !ui.busy, onClick = onRemove) { Text(removeLabel) }
 
     ui.preview?.let { parsed ->
         AlertDialog(
-            onDismissRequest = { vm.dismissBls() },
-            title = { Text("BLS übernehmen?") },
+            onDismissRequest = onDismiss,
+            title = { Text("Daten übernehmen?") },
             text = {
                 Column {
                     Text("${parsed.foods.size} Lebensmittel gelesen.")
                     Text(parsed.info, style = small, color = muted)
                     Spacer(Modifier.height(8.dp))
                     Text("Zur Kontrolle (Kohlenhydrate je 100 g):", style = small)
-                    // Ein paar Stichproben aus der Mitte der Tabelle - stimmen sie nicht, ist die falsche Spalte erkannt.
                     val step = (parsed.foods.size / 5).coerceAtLeast(1)
                     parsed.foods.filterIndexed { i, _ -> i % step == step / 2 }.take(5).forEach {
                         Text("• ${it.name.take(40)}: ${num(it.carbsPer100g)} g", style = small)
                     }
                 }
             },
-            confirmButton = { TextButton(onClick = { vm.confirmBls() }) { Text("Übernehmen") } },
-            dismissButton = { TextButton(onClick = { vm.dismissBls() }) { Text("Abbrechen") } }
+            confirmButton = { TextButton(onClick = onConfirm) { Text("Übernehmen") } },
+            dismissButton = { TextButton(onClick = onDismiss) { Text("Abbrechen") } }
         )
     }
 }

@@ -63,11 +63,16 @@ class JournalTest {
     }
 
     @Test fun codec_round_trips_every_record_including_awkward_text() {
-        val food = Food("f1", "Müsli\tmit \"Tab\"\nund Zeile \\ Backslash", 61.5, "Schale", 60.0, true, FoodSource.BARCODE, "4001234567890", 7, 123L, 6.0, null, 370.0)
+        val food = Food(
+            "f1", "Müsli\tmit \"Tab\"\nund Zeile \\ Backslash", 61.5, "Schale", 60.0, true,
+            FoodSource.BARCODE, "4001234567890", 7, 123L, 6.0, null, 370.0, setOf(MealTag.MORNING), 1_750_000_000_000L,
+            14.2, 8.5
+        )
         assertEquals(food, JournalCodec.parseFood(JournalCodec.foodLine(food)))
         val items = listOf(MealItem("Vollkornbrot, dunkel", 80.0, 41.0, "f2"), MealItem.plainCarbs(12.5), MealItem("Käse\t\\x", 30.0, 0.0))
-        val meal = Meal("m1", 1_800_000_000_000L, items, "Frühstück", "t1", "Notiz\nzweite Zeile", "photos/m1.jpg")
+        val meal = Meal("m1", 1_800_000_000_000L, items, "Frühstück", "t1", "Notiz\nzweite Zeile", "photos/m1.jpg", 12.0, 15.0, 410.0, 6.5, 4.2)
         assertEquals(meal, JournalCodec.parseMeal(JournalCodec.mealLine(meal)))
+        assertEquals((12.0 * 9.0 + 15.0 * 4.0) / 100.0, meal.fpe!!, 1e-9)
         val empty = Meal("m2", 5L, emptyList())
         assertEquals(empty, JournalCodec.parseMeal(JournalCodec.mealLine(empty)))
         val template = MealTemplate("t1", "Frühstück", items, 12, 99L)
@@ -96,9 +101,43 @@ class JournalTest {
             morningStartMin = 300, noonStartMin = 690, eveningStartMin = 1050,
             carbFactor = listOf(1.5, 1.0, null), correctionFactor = listOf(40.0, null, 50.0), targetMgDl = listOf(110, 120, null),
             suggestionEnabled = true, correctionEnabled = true, penStep = 0.5, maxDose = 15.0,
-            bolusName = "Fiasp", bolusPeakMin = 55, bolusDurationMin = 330, basalName = "Toujeo", basalMorning = 7.0, basalEvening = null
+            bolusName = "Fiasp", bolusPeakMin = 55, bolusDurationMin = 330, basalName = "Toujeo", basalMorning = 7.0, basalEvening = null,
+            minQuietCases = 5
         )
         assertEquals(t, JournalCodec.parseTherapy(JournalCodec.therapyLines(t)))
+        assertEquals(3, TherapySettings().minQuietCases)
         assertEquals(TherapySettings(), JournalCodec.parseTherapy(emptyList()))
+        assertEquals(1, JournalCodec.parseTherapy(listOf("minQuietCases=0")).minQuietCases)
+        assertEquals(20, JournalCodec.parseTherapy(listOf("minQuietCases=99")).minQuietCases)
+    }
+
+    @Test fun notes_with_context_tags_round_trip_and_legacy_notes_parse() {
+        val tagged = JournalNote("n1", 1000L, "Erkaeltung", ContextTag.ILLNESS)
+        val tagOnly = JournalNote("n2", 2000L, "", ContextTag.ALCOHOL)
+        val plain = JournalNote("n3", 3000L, "Normaler Tag", null)
+        assertEquals(tagged, JournalCodec.parseNote(JournalCodec.noteLine(tagged)))
+        assertEquals(tagOnly, JournalCodec.parseNote(JournalCodec.noteLine(tagOnly)))
+        assertEquals(plain, JournalCodec.parseNote(JournalCodec.noteLine(plain)))
+        assertEquals(
+            JournalNote("n4", 4000L, "Altes Format", null),
+            JournalCodec.parseNote("n4\t4000\tAltes Format")
+        )
+        assertNull(JournalCodec.parseNote("n5\t5000\t   "))
+    }
+
+    @Test fun episodes_parse_both_6h_and_legacy_4h_formats() {
+        val ep6h = Episode("m_new", 2000L, List(Episodes.SIZE) { 100 + it - Episodes.ZERO })
+        assertEquals(ep6h, JournalCodec.parseEpisode(JournalCodec.episodeLine(ep6h)))
+
+        val legacyCsv = (0 until Episodes.LEGACY_SIZE).joinToString(",") { "${100 + it * 2}" }
+        val parsedLegacy = JournalCodec.parseEpisode("m_old\t1000\t$legacyCsv")!!
+        assertEquals("m_old", parsedLegacy.mealId)
+        assertEquals(1000L, parsedLegacy.mealTime)
+        assertEquals(Episodes.SIZE, parsedLegacy.values.size)
+        assertEquals(100, parsedLegacy.values[0])
+        assertEquals(208, parsedLegacy.values[Episodes.LEGACY_SIZE - 1])
+        assertEquals(0, parsedLegacy.delta(0))
+        assertTrue(parsedLegacy.delta(240) != null)
+        assertNull(parsedLegacy.delta(360))
     }
 }

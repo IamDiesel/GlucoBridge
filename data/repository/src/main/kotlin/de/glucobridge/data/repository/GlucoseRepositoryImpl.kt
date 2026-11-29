@@ -170,6 +170,14 @@ class GlucoseRepositoryImpl(
             cleaned(historyStore.since(sinceEpochMillis), System.currentTimeMillis() - SensorCleanup.RECENT_MS).readings
         }
 
+    override suspend fun historyBetween(fromEpochMillis: Long, toEpochMillis: Long): List<GlucoseReading> =
+        withContext(Dispatchers.Default) {
+            val pad = 15L * 60_000L
+            val raw = historyStore.between((fromEpochMillis - pad).coerceAtLeast(0L), toEpochMillis + pad)
+            cleaned(raw, System.currentTimeMillis() - SensorCleanup.RECENT_MS).readings
+                .filter { it.timestampEpochMillis in fromEpochMillis..toEpochMillis }
+        }
+
     private fun cleaned(raw: List<GlucoseReading>, recentFrom: Long): SensorCleanup.Result =
         SensorCleanup.clean(raw, decisions, recentFrom, auto = _settings.value.sensorCleanup)
 

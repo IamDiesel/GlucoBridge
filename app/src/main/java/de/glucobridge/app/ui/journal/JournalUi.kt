@@ -10,26 +10,29 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.material3.AlertDialog
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.lerp
@@ -37,13 +40,21 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import de.glucobridge.core.model.GlucoseUnit
+import de.glucobridge.domain.CookFactorSource
+import de.glucobridge.domain.CookingEstimator
 import de.glucobridge.domain.DoseSuggestion
 import de.glucobridge.domain.Food
 import de.glucobridge.domain.FoodMatch
 import de.glucobridge.domain.FoodMatcher
-import de.glucobridge.domain.Prep
 import de.glucobridge.domain.MealItem
 import de.glucobridge.domain.MealTag
+import de.glucobridge.domain.Prep
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
@@ -53,10 +64,21 @@ import kotlin.math.floor
 
 /* Gemeinsame Bausteine des Tagebuch-Bereichs. */
 
+/** Vorzeichenbehaftetes Glukose-Delta in der gewaehlten Einheit (+24, −18, ±0 mg/dL bzw. +1,3 mmol/L). */
+internal fun formatDelta(mgdl: Int, unit: GlucoseUnit): String {
+    if (mgdl == 0) return "±0"
+    val magnitude = if (unit == GlucoseUnit.MG_DL) {
+        kotlin.math.abs(mgdl).toString()
+    } else {
+        String.format(Locale.GERMANY, "%.1f", kotlin.math.abs(mgdl) / 18.0182)
+    }
+    return if (mgdl > 0) "+$magnitude" else "−$magnitude"
+}
+
 /**
  * Kopffarbe des Tagebuch-Bereichs: die normale Flaechenfarbe, leicht in den Tertiaer-Ton getoent. So bleibt
  * der Kopf im hellen wie im dunklen Design passend hell bzw. dunkel - Titel, Reiter und die Symbole der
- * Statusleiste bleiben lesbar. (Eine fertige "Container"-Farbe war auf dem Geraet im dunklen Design hell.)
+ * Statusleiste bleiben lesbar.
  */
 @Composable
 internal fun journalHeaderColor(): Color =
@@ -79,7 +101,7 @@ internal fun dayLabel(ms: Long, now: Long = System.currentTimeMillis()): String 
     if (same(day, today)) return "Heute"
     today.add(Calendar.DAY_OF_YEAR, -1)
     if (same(day, today)) return "Gestern"
-    return SimpleDateFormat("EEEE, dd.MM.", Locale.getDefault()).format(Date(ms))
+    return SimpleDateFormat("EEEE, dd.MM.", Locale.GERMANY).format(Date(ms))
 }
 
 /** Zeitspanne knapp: "25 min", "1 h 40". */
@@ -163,23 +185,46 @@ internal fun SuggestionBlock(s: DoseSuggestion, penStep: Double, onPick: (Double
 }
 
 /** Eine Position bearbeiten: Name, Menge, KH je 100 g - oder beim Schnelleintrag nur die KH. */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun ItemDialog(
     initial: MealItem, portionName: String, portionGrams: Double,
     vm: JournalViewModel? = null, onDelete: (() -> Unit)? = null,
+    onReassign: ((Food) -> Unit)? = null,
+    initialFood: Food? = null,
+    isNewFood: Boolean = false,
+    quickSaveLabel: String? = null,
+    onQuickSave: ((MealItem) -> Unit)? = null,
     onSave: (MealItem) -> Unit, onDismiss: () -> Unit
 ) {
     val plain = initial.isPlainCarbs
     // Benannte Position, von der nur die KH bekannt sind (aus einem Import): Name und KH, kein Gewicht.
     val named = initial.isNamedCarbs
-    var name by remember { mutableStateOf(initial.name) }
-    var grams by remember { mutableStateOf<Double?>(initial.grams.takeIf { it > 0.0 }) }
-    var c100 by remember { mutableStateOf<Double?>(initial.carbsPer100g) }
-    var gramsKey by remember { mutableStateOf(0) }
-    var c100Key by remember { mutableStateOf(0) }
-    // Kennung des hier gewaehlten Lebensmittels (leer = BLS-Eintrag); null = nichts gewaehlt.
-    var pickedId by remember { mutableStateOf<String?>(null) }
+    val journalState = vm?.journal?.collectAsStateWithLifecycle()?.value
+    var name by remember(initial) { mutableStateOf(initial.name) }
+    var grams by remember(initial) { mutableStateOf<Double?>(initial.grams.takeIf { it > 0.0 }) }
+    var c100 by remember(initial) { mutableStateOf<Double?>(if (isNewFood) null else initial.carbsPer100g) }
+    var isCooked by remember(initial) { mutableStateOf(initial.cooked) }
+    var rawBaseCarbs by remember(initial, initialFood) {
+        mutableStateOf(
+            if (initialFood != null && !isNewFood) initialFood.carbsPer100g
+            else if (initial.cooked) initialFood?.carbsPer100g ?: initial.carbsPer100g
+            else initial.carbsPer100g
+        )
+    }
+    var pName by remember(initial) { mutableStateOf(portionName) }
+    var pGrams by remember(initial) { mutableStateOf(portionGrams) }
+    var gramsKey by remember(initial) { mutableStateOf(0) }
+    var c100Key by remember(initial) { mutableStateOf(0) }
+    // Erst beim Bestaetigen ("Fertig" / "Zur Mahlzeit") wird pickedFood wirklich uebernommen.
+    var pickedFood by remember(initial) { mutableStateOf<Food?>(null) }
+    var pickedId by remember(initial) { mutableStateOf<String?>(null) }
+    var confirmedEstimate by remember(initial) { mutableStateOf(false) }
+    var freshnessStatus by remember(initial) { mutableStateOf<String?>(null) }
+    var freshnessOldCarbs by remember(initial) { mutableStateOf<Double?>(null) }
+    var userEditedCarbs by remember(initial) { mutableStateOf(false) }
+    var committing by remember(initial) { mutableStateOf(false) }
+    var showWeighDialog by remember(initial) { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
     val g = grams
     val c = c100
     val valid = when {
@@ -188,10 +233,123 @@ internal fun ItemDialog(
         named -> g >= 0.0 && name.isNotBlank()
         else -> g > 0.0 && c != null && c >= 0.0 && name.isNotBlank()
     }
-    // Ein Blatt, das von unten einfaehrt - die Liste bleibt dahinter sichtbar.
-    ModalBottomSheet(onDismissRequest = onDismiss) {
-            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp)) {
-                Text(if (plain) "Kohlenhydrate" else if (initial.name.isBlank()) "Neues Lebensmittel" else "Zutat ändern", style = MaterialTheme.typography.titleLarge)
+
+    val currentFoodId = pickedId ?: initial.foodId
+    val resolvedSavedFood = currentFoodId.takeIf { it.isNotEmpty() }?.let { fid ->
+        journalState?.foods?.firstOrNull { it.id == fid }
+    }
+    val activeFood: Food? = when {
+        pickedFood != null && (pickedFood!!.id.isEmpty() || resolvedSavedFood == null) -> pickedFood
+        resolvedSavedFood != null -> resolvedSavedFood
+        else -> initialFood
+    }
+
+    fun applyFood(food: Food) {
+        val nextCooked = food.hasCookConversion() && food.defaultCooked
+        name = food.name
+        rawBaseCarbs = food.carbsPer100g
+        isCooked = nextCooked
+        c100 = food.effectiveCarbsPer100g(nextCooked)
+        pName = food.portionName
+        pGrams = food.portionGrams
+        pickedFood = food
+        pickedId = food.id
+        confirmedEstimate = true
+        userEditedCarbs = false
+        freshnessStatus = null
+        freshnessOldCarbs = null
+        c100Key++
+    }
+
+    val checkFoodId = pickedId ?: initial.foodId
+    if (vm != null && checkFoodId.isNotEmpty() && !plain && !named) {
+        LaunchedEffect(checkFoodId) {
+            val saved = vm.journal.value?.foods?.firstOrNull { it.id == checkFoodId } ?: return@LaunchedEffect
+            if (!vm.isFoodStale(saved)) return@LaunchedEffect
+            freshnessStatus = "Prüfe Aktualität (älter als 3 Monate) …"
+            freshnessOldCarbs = null
+            when (val res = vm.refreshFoodIfStale(saved)) {
+                is JournalViewModel.FreshnessResult.Updated -> {
+                    freshnessOldCarbs = res.old.carbsPer100g
+                    rawBaseCarbs = res.updated.carbsPer100g
+                    if (!userEditedCarbs) {
+                        c100 = res.updated.effectiveCarbsPer100g(isCooked)
+                        c100Key++
+                    }
+                    freshnessStatus = "Online aktualisiert (über 3 Monate alt): ${num(res.old.carbsPer100g)} → ${num(res.updated.carbsPer100g)} g KH/100 g."
+                }
+                is JournalViewModel.FreshnessResult.Unchanged -> {
+                    freshnessStatus = "✓ Nährwerte online bestätigt."
+                }
+                is JournalViewModel.FreshnessResult.Offline -> {
+                    freshnessStatus = "Offline – gespeicherte Werte werden verwendet."
+                }
+                JournalViewModel.FreshnessResult.Fresh -> {
+                    freshnessStatus = null
+                }
+            }
+        }
+    }
+
+    fun commitItem(action: (MealItem) -> Unit) {
+        val amount = g ?: return
+        if (plain) {
+            action(MealItem.plainCarbs(amount))
+            return
+        }
+        if (named) {
+            action(initial.copy(name = name.trim(), grams = amount, carbsPer100g = 100.0, cooked = false))
+            return
+        }
+        val targetName = name.trim()
+        val targetCarbs = c ?: 0.0
+        val chosen = pickedFood
+        val foodRawCarbs = rawBaseCarbs.takeIf { it > 0.0 } ?: targetCarbs
+        val hasConversion = activeFood?.hasCookConversion() == true
+        if (chosen != null && chosen.id.isEmpty() && vm != null) {
+            if (committing) return
+            committing = true
+            scope.launch {
+                val baseForSave = chosen.copy(
+                    name = targetName,
+                    carbsPer100g = if (isCooked && chosen.hasCookConversion()) chosen.carbsPer100g else targetCarbs,
+                    defaultCooked = if (chosen.hasCookConversion()) isCooked else chosen.defaultCooked
+                )
+                val adopted = vm.adoptFood(baseForSave)
+                onReassign?.invoke(adopted)
+                committing = false
+                action(initial.copy(name = targetName, grams = amount, carbsPer100g = targetCarbs, foodId = adopted.id, cooked = isCooked))
+            }
+        } else {
+            chosen?.let { onReassign?.invoke(it) }
+            val nextId = pickedId?.takeIf { it.isNotEmpty() }
+                ?: if (initial.isEstimated && (confirmedEstimate || c != initial.carbsPer100g)) "" else initial.foodId
+            if (vm != null && nextId.isNotEmpty() && hasConversion && activeFood?.defaultCooked != isCooked) {
+                vm.setFoodDefaultCooked(nextId, isCooked)
+            }
+            val finalItem = initial.copy(
+                name = targetName,
+                grams = amount,
+                carbsPer100g = targetCarbs.takeIf { it >= 0.0 } ?: foodRawCarbs,
+                foodId = nextId,
+                cooked = isCooked
+            )
+            action(finalItem)
+        }
+    }
+
+    // Eigenes Dialog-Fenster statt verschachteltem BottomSheet (vermeidet Fokus-/Tastaturkonflikte im MealSheet).
+    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Surface(
+            shape = RoundedCornerShape(20.dp),
+            tonalElevation = 6.dp,
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 24.dp).imePadding()
+        ) {
+            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(16.dp)) {
+                Text(
+                    if (plain) "Kohlenhydrate" else if (initial.name.isBlank() || isNewFood) "Neues Lebensmittel" else "Zutat ändern",
+                    style = MaterialTheme.typography.titleLarge
+                )
                 Spacer(Modifier.height(8.dp))
                 if (plain) {
                     NumberField("Kohlenhydrate", grams, { grams = it }, Modifier.fillMaxWidth(), "g")
@@ -210,11 +368,11 @@ internal fun ItemDialog(
                     androidx.compose.runtime.key(gramsKey) {
                         NumberField("Menge", grams, { grams = it }, Modifier.fillMaxWidth(), "g")
                     }
-                    if (portionGrams > 0.0) {
+                    if (pGrams > 0.0) {
                         Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             listOf(1, 2, 3).forEach { n ->
-                                FilterChip(selected = false, onClick = { grams = portionGrams * n; gramsKey++ }, label = {
-                                    Text("$n × ${portionName.ifBlank { "Portion" }}")
+                                FilterChip(selected = false, onClick = { grams = pGrams * n; gramsKey++ }, label = {
+                                    Text("$n × ${pName.ifBlank { "Portion" }}")
                                 })
                             }
                         }
@@ -222,59 +380,266 @@ internal fun ItemDialog(
                     Spacer(Modifier.height(8.dp))
                     // Schluessel: nach einer anderen Zuordnung das Feld mit dem neuen Wert neu aufbauen.
                     androidx.compose.runtime.key(c100Key) {
-                        NumberField("KH je 100 g", c100, { c100 = it }, Modifier.fillMaxWidth(), "g")
+                        NumberField("KH je 100 g", c100, {
+                            c100 = it
+                            userEditedCarbs = true
+                            if (!isCooked && it != null) rawBaseCarbs = it
+                        }, Modifier.fillMaxWidth(), "g")
                     }
                     if (g != null && c != null) {
                         Text("= ${num(g * c / 100.0)} g KH", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Bold)
                     }
+                    val blsSibling by produceState<Food?>(null, name, activeFood?.id) {
+                        if (activeFood?.hasCookConversion() != true && vm != null && name.trim().length >= 3) {
+                            delay(180)
+                            value = vm.blsSibling(name)
+                        } else {
+                            value = null
+                        }
+                    }
+                    val estimate = remember(name, rawBaseCarbs, activeFood?.cookFactor, activeFood?.preparedCarbsPer100g, blsSibling) {
+                        val rawRef = activeFood?.carbsPer100g ?: rawBaseCarbs
+                        val sib = blsSibling
+                        when {
+                            activeFood?.hasCookConversion() == true -> null
+                            sib != null && FoodMatcher.prepOf(sib.name) == Prep.COOKED ->
+                                CookingEstimator.estimateFromSibling(rawRef, sib)
+                            else -> CookingEstimator.estimate(name, rawRef)
+                        }
+                    }
+                    val savedCookedCarbs = activeFood?.cookedCarbsPer100g()
+                    val estCookedCarbs = if (savedCookedCarbs == null && estimate != null) {
+                        val rawRef = activeFood?.carbsPer100g ?: rawBaseCarbs
+                        (rawRef / estimate.factor).coerceIn(0.0, 100.0)
+                    } else null
+                    val canUseRawCookedBar = name.isNotBlank() && ((activeFood?.carbsPer100g ?: rawBaseCarbs) > 0.0 || savedCookedCarbs != null || blsSibling != null)
+                    if (canUseRawCookedBar) {
+                        val rawRef = activeFood?.carbsPer100g ?: rawBaseCarbs
+                        Spacer(Modifier.height(6.dp))
+                        Row(
+                            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            when {
+                                savedCookedCarbs != null -> {
+                                    FilterChip(
+                                        selected = !isCooked,
+                                        onClick = {
+                                            if (isCooked) {
+                                                isCooked = false
+                                                c100 = rawRef
+                                                userEditedCarbs = true
+                                                c100Key++
+                                            }
+                                        },
+                                        label = { Text("Roh · ${num(rawRef)} g") }
+                                    )
+                                    FilterChip(
+                                        selected = isCooked,
+                                        onClick = {
+                                            if (!isCooked) {
+                                                isCooked = true
+                                                c100 = savedCookedCarbs
+                                                userEditedCarbs = true
+                                                c100Key++
+                                            }
+                                        },
+                                        label = { Text("Gekocht · ${num(savedCookedCarbs)} g") }
+                                    )
+                                    TextButton(onClick = { showWeighDialog = true }) { Text("⚖ Wiegen") }
+                                }
+                                blsSibling != null && FoodMatcher.prepOf(blsSibling!!.name) == Prep.COOKED && estCookedCarbs != null -> {
+                                    FilterChip(
+                                        selected = !isCooked,
+                                        onClick = {
+                                            if (isCooked) {
+                                                isCooked = false
+                                                c100 = rawRef
+                                                userEditedCarbs = true
+                                                c100Key++
+                                            }
+                                        },
+                                        label = { Text("Roh · ${num(rawRef)} g") }
+                                    )
+                                    FilterChip(
+                                        selected = isCooked,
+                                        onClick = {
+                                            if (!isCooked) {
+                                                isCooked = true
+                                                c100 = blsSibling!!.carbsPer100g
+                                                userEditedCarbs = true
+                                                c100Key++
+                                            }
+                                        },
+                                        label = { Text("Gekocht · ${num(blsSibling!!.carbsPer100g)} g") }
+                                    )
+                                    TextButton(onClick = { showWeighDialog = true }) { Text("⚖ Wiegen") }
+                                }
+                                estCookedCarbs != null && estimate != null -> {
+                                    FilterChip(
+                                        selected = !isCooked,
+                                        onClick = {
+                                            if (isCooked) {
+                                                isCooked = false
+                                                c100 = rawRef
+                                                userEditedCarbs = true
+                                                c100Key++
+                                            }
+                                        },
+                                        label = { Text("Roh · ${num(rawRef)} g") }
+                                    )
+                                    FilterChip(
+                                        selected = isCooked,
+                                        onClick = {
+                                            if (!isCooked) {
+                                                isCooked = true
+                                                c100 = estCookedCarbs
+                                                userEditedCarbs = true
+                                                c100Key++
+                                            }
+                                        },
+                                        label = { Text("Gekocht ≈ ${num(estCookedCarbs)} g*") }
+                                    )
+                                    TextButton(onClick = { showWeighDialog = true }) { Text("⚖ Wiegen") }
+                                }
+                                else -> {
+                                    FilterChip(
+                                        selected = false,
+                                        onClick = { showWeighDialog = true },
+                                        label = { Text("⚖ Roh ↔ Gekocht umrechnen") }
+                                    )
+                                }
+                            }
+                        }
+                        if (savedCookedCarbs == null && estimate != null) {
+                            Text(
+                                "*Geschätzt (${estimate.category} ≈ ${String.format(java.util.Locale.GERMANY, "%.2f", estimate.factor)}×) – einmalig wiegen für exakten Wert.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        } else if (activeFood?.cookFactorSource != null && activeFood.hasCookConversion()) {
+                            val refText = if (activeFood.cookRawGrams != null && activeFood.cookPreparedGrams != null) {
+                                " (${num(activeFood.cookRawGrams!!)} g → ${num(activeFood.cookPreparedGrams!!)} g)"
+                            } else ""
+                            Text(
+                                "Umrechnung: ${activeFood.cookFactorSource!!.label}$refText",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    freshnessStatus?.let { msg ->
+                        Spacer(Modifier.height(4.dp))
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            Text(msg, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.weight(1f))
+                            freshnessOldCarbs?.let { oldC ->
+                                if (kotlin.math.abs((c100 ?: oldC) - oldC) >= 0.05) {
+                                    TextButton(onClick = { c100 = oldC; userEditedCarbs = true; c100Key++ }) {
+                                        Text("Alten Wert")
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if (initial.isEstimated && pickedId == null && c == initial.carbsPer100g) {
                         Text(
-                            "Geschätzter Wert, nicht aus einer Datenbank – bitte prüfen: Wert ändern oder unten zuordnen.",
+                            "Geschätzter Wert, nicht aus einer Datenbank – bitte prüfen: Wert ändern, bestätigen oder unten zuordnen.",
                             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error
+                        )
+                        FilterChip(
+                            selected = confirmedEstimate,
+                            onClick = { confirmedEstimate = !confirmedEstimate },
+                            label = { Text(if (confirmedEstimate) "✓ Schätzwert geprüft" else "Schätzwert bestätigen") }
                         )
                     }
                     if (vm != null) {
-                        ItemAssign(vm, name) { food ->
-                            name = food.name
-                            c100 = food.carbsPer100g
-                            pickedId = food.id
-                            c100Key++
-                        }
+                        ItemAssign(vm, name, showRawCooked = activeFood?.hasCookConversion() != true && !canUseRawCookedBar) { food -> applyFood(food) }
                     }
                 }
                 if (vm != null && !plain && !named) {
                     Spacer(Modifier.height(8.dp))
                     Text("Anders suchen:", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    FoodLookupBar(vm, name, showScan = true, showBls = false) { food ->
-                        name = food.name
-                        c100 = food.carbsPer100g
-                        pickedId = food.id
-                        c100Key++
-                    }
+                    FoodLookupBar(vm, name, showScan = true, showBls = false, scanTarget = "item_dialog") { food -> applyFood(food) }
                 }
                 Spacer(Modifier.height(12.dp))
+                if (onQuickSave != null && quickSaveLabel != null) {
+                    Button(
+                        enabled = valid && !committing,
+                        onClick = { commitItem { onQuickSave(it) } },
+                        modifier = Modifier.fillMaxWidth()
+                    ) { Text(quickSaveLabel) }
+                    Spacer(Modifier.height(4.dp))
+                }
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     if (onDelete != null) TextButton(onClick = onDelete) { Text("Entfernen", color = MaterialTheme.colorScheme.error) }
                     Spacer(Modifier.weight(1f))
                     TextButton(onClick = onDismiss) { Text("Abbrechen") }
-
-            Button(enabled = valid, onClick = {
-                if (g != null) onSave(
-                    when {
-                        plain -> MealItem.plainCarbs(g)
-                        named -> initial.copy(name = name.trim(), grams = g, carbsPer100g = 100.0)
-                        else -> initial.copy(
-                            name = name.trim(), grams = g, carbsPer100g = c ?: 0.0,
-                            // Gewaehlt: dessen Kennung. Schaetzwert von Hand geaendert: gilt als geprueft.
-                            foodId = pickedId ?: if (initial.isEstimated && c != initial.carbsPer100g) "" else initial.foodId
-                        )
+                    if (onQuickSave != null) {
+                        TextButton(enabled = valid && !committing, onClick = { commitItem { onSave(it) } }) { Text("+ Weitere Zutat") }
+                    } else {
+                        Button(enabled = valid && !committing, onClick = { commitItem { onSave(it) } }) { Text("Fertig") }
                     }
-                )
-            }) { Text("Fertig") }
-
                 }
-                Spacer(Modifier.height(24.dp))
             }
+        }
+    }
+    if (showWeighDialog) {
+        val rawForWeigh = (if (isCooked) activeFood?.carbsPer100g ?: rawBaseCarbs else c ?: rawBaseCarbs).coerceAtLeast(0.0)
+        val foodForWeigh = activeFood ?: Food(id = "", name = name.trim().ifBlank { "Lebensmittel" }, carbsPer100g = rawForWeigh)
+        val estForWeigh = remember(name, rawForWeigh) { CookingEstimator.estimate(name, rawForWeigh) }
+        CookWeighDialog(
+            foodName = foodForWeigh.name,
+            rawCarbsPer100g = rawForWeigh,
+            currentFactor = foodForWeigh.cookFactor,
+            currentRawGrams = foodForWeigh.cookRawGrams,
+            currentCookedGrams = foodForWeigh.cookPreparedGrams,
+            pendingRawGrams = foodForWeigh.pendingRawGrams,
+            estimate = estForWeigh,
+            hasSavedConversion = foodForWeigh.hasCookConversion(),
+            vm = vm,
+            onSaveFactor = { factor, rawGrams, cookedGrams ->
+                if (vm != null) {
+                    scope.launch {
+                        val saved = vm.saveFoodCookFactor(
+                            food = foodForWeigh.copy(carbsPer100g = rawForWeigh),
+                            factor = factor,
+                            rawGrams = rawGrams,
+                            cookedGrams = cookedGrams,
+                            source = CookFactorSource.USER,
+                            setDefaultCooked = true
+                        )
+                        applyFood(saved)
+                        showWeighDialog = false
+                    }
+                } else {
+                    val cooked = (rawForWeigh / factor).coerceIn(0.0, 100.0)
+                    rawBaseCarbs = rawForWeigh
+                    isCooked = true
+                    c100 = cooked
+                    userEditedCarbs = true
+                    c100Key++
+                    showWeighDialog = false
+                }
+            },
+            onSavePendingRaw = if (vm != null) { rawGrams ->
+                scope.launch {
+                    vm.savePendingRawWeight(foodForWeigh.copy(carbsPer100g = rawForWeigh), rawGrams)
+                    showWeighDialog = false
+                    onDismiss()
+                }
+            } else null,
+            onDeleteFactor = if (foodForWeigh.hasCookConversion() && vm != null) {
+                {
+                    scope.launch {
+                        val cleared = vm.clearFoodCookFactor(foodForWeigh)
+                        applyFood(cleared)
+                        showWeighDialog = false
+                    }
+                }
+            } else null,
+            onDismiss = { showWeighDialog = false }
+        )
     }
 }
 
@@ -283,12 +648,26 @@ internal fun ItemDialog(
  * hat) und aus den weiteren Treffern waehlen - eigene Lebensmittel und BLS, ohne neuen Suchlauf.
  */
 @Composable
-private fun ItemAssign(vm: JournalViewModel, name: String, onPick: (Food) -> Unit) {
+private fun ItemAssign(vm: JournalViewModel, name: String, showRawCooked: Boolean = true, onPick: (Food) -> Unit) {
     val small = MaterialTheme.typography.bodySmall
     val muted = MaterialTheme.colorScheme.onSurfaceVariant
-    val match by produceState<FoodMatch?>(null, name) { value = if (name.trim().length >= 3) vm.matchFood(name, null) else null }
-    val other by produceState<Food?>(null, name) { value = vm.blsSibling(name) }
-    other?.let { sibling ->
+    val match by produceState<FoodMatch?>(null, name) {
+        if (name.trim().length >= 3) {
+            delay(200)
+            value = vm.matchFood(name, null)
+        } else {
+            value = null
+        }
+    }
+    val other by produceState<Food?>(null, name) {
+        if (name.trim().length >= 3) {
+            delay(200)
+            value = vm.blsSibling(name)
+        } else {
+            value = null
+        }
+    }
+    other?.takeIf { showRawCooked }?.let { sibling ->
         val cooked = FoodMatcher.prepOf(name) == Prep.COOKED
         Spacer(Modifier.height(8.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

@@ -15,7 +15,16 @@ data class FavoriteEntry(val food: Food?, val dish: MealTemplate?, val count: In
     val tags: Set<MealTag> get() = dish?.tags ?: food?.tags ?: emptySet()
     /** Was ein Tippen in die Liste legt. */
     val items: List<MealItem>
-        get() = dish?.items ?: listOfNotNull(food?.let { MealItem(it.name, if (it.portionGrams > 0.0) it.portionGrams else 100.0, it.carbsPer100g, it.id) })
+        get() = dish?.items ?: listOfNotNull(food?.let {
+            val useCooked = it.hasCookConversion() && it.defaultCooked
+            MealItem(
+                it.name,
+                if (it.portionGrams > 0.0) it.portionGrams else 100.0,
+                it.effectiveCarbsPer100g(useCooked),
+                it.id,
+                cooked = useCooked
+            )
+        })
     val carbs: Double get() = items.sumOf { it.carbs }
 }
 
@@ -64,10 +73,13 @@ object Favorites {
         return scored.filter { it.tags.isEmpty() }.sortedWith(order).take(limit)
     }
 
-    /** Suche in den Favoriten (Schreibweise egal), optional auf eine Marke beschraenkt. */
+    /** Suche in den Favoriten (Schreibweise egal), optional auf eine Marke beschraenkt; bei Gerichten auch in Zutaten. */
     fun search(journal: Journal, query: String, tag: MealTag?): List<FavoriteEntry> =
-        all(journal).filter { (tag == null || tag in it.tags) && (query.isBlank() || FoodSearch.matches(it.name, query)) }
-            .sortedWith(compareByDescending<FavoriteEntry> { it.dish?.uses ?: it.food?.uses ?: 0 }.thenBy { it.name.lowercase() })
+        all(journal).filter { entry ->
+            (tag == null || tag in entry.tags) &&
+                (query.isBlank() || FoodSearch.matches(entry.name, query) ||
+                    entry.dish?.items?.any { FoodSearch.matches(it.name, query) } == true)
+        }.sortedWith(compareByDescending<FavoriteEntry> { it.dish?.uses ?: it.food?.uses ?: 0 }.thenBy { it.name.lowercase() })
 
     private fun keys(name: String): Set<String> =
         FoodMatcher.baseOf(name).split(SPLIT).filter { it.length >= 4 && it !in FILLER }.toSet()

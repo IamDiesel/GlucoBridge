@@ -616,4 +616,42 @@ object JournalExport {
     }
 
     fun csv(journal: Journal, zone: ZoneId = ZoneId.systemDefault()): String = buildString { writeCsv(this, journal, zone) }
+
+    const val FOODS_HEADER =
+        "id,name,source,barcode,carbs_per_100g,cooked_carbs_per_100g,cook_factor,cook_raw_g,cook_cooked_g,cook_source,default_cooked," +
+            "sugar_per_100g,fiber_per_100g,fat_per_100g,protein_per_100g,kcal_per_100g,portion_name,portion_grams,favorite,tags,uses"
+
+    /** Eigene Lebensmittel-Datenbank (inkl. Garfaktoren und Makronaehrwerte) als CSV. Zahlen mit Punkt. */
+    fun writeFoodsCsv(out: Appendable, foods: List<Food>) {
+        out.append(FOODS_HEADER).append('\n')
+        for (f in foods.sortedBy { it.name.lowercase() }) {
+            out.append(
+                listOf(
+                    q(f.id),
+                    q(f.name),
+                    q(f.source.name),
+                    q(f.barcode),
+                    n(f.carbsPer100g),
+                    n(f.cookedCarbsPer100g()),
+                    n(f.cookFactor),
+                    n(f.cookRawGrams),
+                    n(f.cookPreparedGrams),
+                    q(f.cookFactorSource?.name ?: ""),
+                    if (f.defaultCooked) "1" else "0",
+                    n(f.sugarPer100g),
+                    n(f.fiberPer100g),
+                    n(f.fatPer100g),
+                    n(f.proteinPer100g),
+                    n(f.kcalPer100g),
+                    q(f.portionName),
+                    n(f.portionGrams),
+                    if (f.favorite) "1" else "0",
+                    q(MealTag.text(f.tags)),
+                    f.uses.toString()
+                ).joinToString(",")
+            ).append('\n')
+        }
+    }
+
+    fun foodsCsv(foods: List<Food>): String = buildString { writeFoodsCsv(this, foods) }
 }

@@ -1,6 +1,8 @@
 package de.glucobridge.wear
 
+import android.os.Build
 import android.os.Bundle
+import android.view.HapticFeedbackConstants
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.compose.setContent
@@ -24,6 +26,7 @@ import androidx.compose.ui.input.rotary.onRotaryScrollEvent
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
@@ -234,6 +237,7 @@ private fun WearApp(
     val fcActive = if (data == null || staleNow) null
     else forecastFor(data.forecast, visTs, visVal.size)?.takeIf { nowMs - it.anchorTs < FC_MAX_AGE_MS }
     val haptic = LocalHapticFeedback.current
+    val view = LocalView.current
     val stopUntil = remember { longArrayOf(0L) }
 
     MaterialTheme {
@@ -273,7 +277,17 @@ private fun WearApp(
                                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                     }
                                 }
-                                cursorIndex = next.coerceIn(0, maxIdx)
+                                val clampedNext = next.coerceIn(0, maxIdx)
+                                cursorIndex = clampedNext
+                                // Deutlich schwaecherer Tick auf Vorhersagewerten; Realwerte bleiben unveraendert still.
+                                if (clampedNext > last && clampedNext != cur) {
+                                    val tick = if (Build.VERSION.SDK_INT >= 34) {
+                                        HapticFeedbackConstants.SEGMENT_FREQUENT_TICK
+                                    } else {
+                                        HapticFeedbackConstants.CLOCK_TICK
+                                    }
+                                    view.performHapticFeedback(tick)
+                                }
                             }
                         }
                         true

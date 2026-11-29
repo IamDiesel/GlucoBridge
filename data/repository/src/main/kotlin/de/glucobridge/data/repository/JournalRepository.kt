@@ -2,8 +2,11 @@ package de.glucobridge.data.repository
 
 import de.glucobridge.domain.ActivityEvent
 import de.glucobridge.domain.ActivityTracker
+import de.glucobridge.domain.CookFactorSource
+import de.glucobridge.domain.Episode
 import de.glucobridge.domain.Episodes
 import de.glucobridge.domain.Food
+import de.glucobridge.domain.FoodDedupe
 import de.glucobridge.domain.FoodSource
 import de.glucobridge.domain.ImportBatch
 import de.glucobridge.domain.ImportResult
@@ -15,6 +18,7 @@ import de.glucobridge.domain.JournalNote
 import de.glucobridge.domain.JournalPart
 import de.glucobridge.domain.JournalStore
 import de.glucobridge.domain.Meal
+import de.glucobridge.domain.MealItem
 import de.glucobridge.domain.MealTemplate
 import de.glucobridge.domain.TherapySettings
 import de.glucobridge.domain.WatchPacket
@@ -104,7 +108,11 @@ class JournalRepository(
     private val mutex = Mutex()
 
     init {
-        scope.launch { mutex.withLock { _journal.value = runCatching { store.load() }.getOrDefault(Journal()) } }
+        scope.launch {
+            mutex.withLock {
+                if (_journal.value == null) _journal.value = runCatching { store.load() }.getOrDefault(Journal())
+            }
+        }
     }
 
     fun newId(): String = UUID.randomUUID().toString()
@@ -127,7 +135,10 @@ class JournalRepository(
         var foods = j.foods
         val items = meal.items.map { item ->
             if (item.foodId.isNotEmpty() || item.isPlainCarbs || item.name.isBlank()) return@map item
-            val known = foods.firstOrNull { it.name.equals(item.name.trim(), ignoreCase = true) && it.carbsPer100g == item.carbsPer100g }
+            val key = FoodDedupe.canonicalKey(item.name)
+            val known = foods.firstOrNull {
+                FoodDedupe.canonicalKey(it.name) == key && kotlin.math.abs(it.carbsPer100g - item.carbsPer100g) < 0.1
+            }
             if (known != null) item.copy(foodId = known.id)
             else {
                 val food = Food(newId(), item.name.trim(), item.carbsPer100g, source = FoodSource.OWN)
@@ -137,13 +148,32 @@ class JournalRepository(
         }
         if (isNew) {
             val used = items.map { it.foodId }.filter { it.isNotEmpty() }.toSet()
-            foods = foods.map { if (it.id in used) it.copy(uses = it.uses + 1, lastUsed = meal.time) else it }
+            foods = foods.map { if (it.id in used) it.copy(uses = it.uses + 1, lastUsed = maxOf(it.lastUsed, meal.time)) else it }
         }
         val templates = if (isNew && meal.templateId.isNotEmpty()) {
-            j.templates.map { if (it.id == meal.templateId) it.copy(uses = it.uses + 1, lastUsed = meal.time) else it }
+            j.templates.map { if (it.id == meal.templateId) it.copy(uses = it.uses + 1, lastUsed = maxOf(it.lastUsed, meal.time)) else it }
         } else j.templates
         val saved = meal.copy(items = items)
         j.copy(meals = (j.meals.filter { it.id != meal.id } + saved).sortedBy { it.time }, foods = foods, templates = templates)
+    }
+
+    /** Fuehrt doppelte eigene Lebensmittel zusammen und aktualisiert Verweise in Mahlzeiten und Gerichten. */
+    suspend fun deduplicateFoods(): Int = mutex.withLock {
+        val current = _journal.value ?: runCatching { store.load() }.getOrDefault(Journal())
+        val res = FoodDedupe.mergeOwnFoods(current.foods)
+        if (res.removed == 0) return@withLock 0
+        fun remap(items: List<MealItem>): List<MealItem> = items.map { item ->
+            val nextId = res.idMap[item.foodId]
+            if (nextId != null) item.copy(foodId = nextId) else item
+        }
+        val next = current.copy(
+            foods = res.foods,
+            meals = current.meals.map { m -> m.copy(items = remap(m.items)) },
+            templates = current.templates.map { t -> t.copy(items = remap(t.items)) }
+        )
+        _journal.value = next
+        runCatching { store.save(next, setOf(JournalPart.FOODS, JournalPart.MEALS, JournalPart.TEMPLATES)) }
+        res.removed
     }
 
     /** Mahlzeit loeschen; zugehoerige Insulin-Eintraege bleiben, verlieren aber den Bezug. */
@@ -226,5 +256,148 @@ class JournalRepository(
 
     suspend fun updateTherapy(transform: (TherapySettings) -> TherapySettings) = change(JournalPart.THERAPY) { j ->
         j.copy(therapy = transform(j.therapy))
+    }
+
+    data class BackupMergeSummary(
+        val foodsAdded: Int,
+        val foodsUpdated: Int,
+        val templatesAdded: Int,
+        val mealsAdded: Int,
+        val dosesAdded: Int,
+        val activitiesAdded: Int,
+        val episodesAdded: Int,
+        val notesAdded: Int,
+        val therapyRestored: Boolean
+    )
+
+    /**
+     * Fuehrt ein vollstaendiges Backup ohne Dubletten in den aktuellen Bestand ein. Vorhandene
+     * selbst gewogene Garfaktoren des Nutzers bleiben dabei vor fremden Schaetz-/Packungswerten geschuetzt.
+     */
+    suspend fun mergeBackup(incoming: Journal, includeTherapy: Boolean = false): BackupMergeSummary = mutex.withLock {
+        val current = _journal.value ?: runCatching { store.load() }.getOrDefault(Journal())
+        val changedParts = LinkedHashSet<JournalPart>()
+
+        // 1. Lebensmittel abgleichen & IDs fuer Vorlagen/Mahlzeiten abbilden
+        val foods = current.foods.toMutableList()
+        val idMap = HashMap<String, String>()
+        var foodsAdded = 0
+        var foodsUpdated = 0
+
+        for (rawInc in incoming.foods) {
+            val inc = rawInc.copy(id = rawInc.id.ifEmpty { newId() })
+            val key = FoodDedupe.canonicalKey(inc.name)
+            val matchIdx = foods.indexOfFirst { old ->
+                old.id == inc.id ||
+                    (inc.barcode.isNotEmpty() && FoodDedupe.sameBarcode(old.barcode, inc.barcode)) ||
+                    (FoodDedupe.canonicalKey(old.name) == key && kotlin.math.abs(old.carbsPer100g - inc.carbsPer100g) < 0.1)
+            }
+            if (matchIdx < 0) {
+                val uniqueId = if (foods.any { it.id == inc.id }) newId() else inc.id
+                foods.add(inc.copy(id = uniqueId))
+                if (rawInc.id.isNotEmpty()) idMap[rawInc.id] = uniqueId
+                foodsAdded++
+            } else {
+                val old = foods[matchIdx]
+                if (rawInc.id.isNotEmpty()) idMap[rawInc.id] = old.id
+                val keepOldCook = old.cookFactorSource == CookFactorSource.USER && old.hasCookConversion()
+                val cookDonor = when {
+                    keepOldCook -> old
+                    inc.hasCookConversion() -> inc
+                    old.hasCookConversion() -> old
+                    else -> null
+                }
+                val mergedHasCook = cookDonor?.hasCookConversion() == true
+                val updated = old.copy(
+                    portionName = old.portionName.ifBlank { inc.portionName },
+                    portionGrams = if (old.portionGrams > 0.0) old.portionGrams else inc.portionGrams,
+                    favorite = old.favorite || inc.favorite,
+                    barcode = old.barcode.ifEmpty { inc.barcode },
+                    uses = maxOf(old.uses, inc.uses),
+                    lastUsed = maxOf(old.lastUsed, inc.lastUsed),
+                    fatPer100g = old.fatPer100g ?: inc.fatPer100g,
+                    proteinPer100g = old.proteinPer100g ?: inc.proteinPer100g,
+                    kcalPer100g = old.kcalPer100g ?: inc.kcalPer100g,
+                    tags = old.tags + inc.tags,
+                    verifiedAt = maxOf(old.verifiedAt, inc.verifiedAt),
+                    sugarPer100g = old.sugarPer100g ?: inc.sugarPer100g,
+                    fiberPer100g = old.fiberPer100g ?: inc.fiberPer100g,
+                    cookFactor = cookDonor?.cookFactor,
+                    cookRawGrams = cookDonor?.cookRawGrams,
+                    cookPreparedGrams = cookDonor?.cookPreparedGrams,
+                    preparedCarbsPer100g = cookDonor?.preparedCarbsPer100g,
+                    cookFactorSource = cookDonor?.cookFactorSource,
+                    defaultCooked = mergedHasCook && (old.defaultCooked || inc.defaultCooked),
+                    pendingRawGrams = old.pendingRawGrams ?: inc.pendingRawGrams
+                )
+                if (updated != old) {
+                    foods[matchIdx] = updated
+                    foodsUpdated++
+                }
+            }
+        }
+        if (foodsAdded > 0 || foodsUpdated > 0) changedParts.add(JournalPart.FOODS)
+
+        fun remap(items: List<MealItem>): List<MealItem> = items.map { item ->
+            val targetId = idMap[item.foodId]
+            if (targetId != null && targetId != item.foodId) item.copy(foodId = targetId) else item
+        }
+
+        val tplIds = current.templates.mapTo(HashSet()) { it.id }
+        val addedTemplates = incoming.templates.filter { it.id.isNotEmpty() && it.id !in tplIds }
+            .map { it.copy(items = remap(it.items)) }
+        if (addedTemplates.isNotEmpty()) changedParts.add(JournalPart.TEMPLATES)
+
+        val mealIds = current.meals.mapTo(HashSet()) { it.id }
+        val addedMeals = incoming.meals.filter { it.id.isNotEmpty() && it.id !in mealIds }
+            .map { it.copy(items = remap(it.items)) }
+        if (addedMeals.isNotEmpty()) changedParts.add(JournalPart.MEALS)
+
+        val doseIds = current.doses.mapTo(HashSet()) { it.id }
+        val addedDoses = incoming.doses.filter { it.id.isNotEmpty() && it.id !in doseIds }
+        if (addedDoses.isNotEmpty()) changedParts.add(JournalPart.DOSES)
+
+        val actIds = current.activities.mapTo(HashSet()) { it.id }
+        val addedActivities = incoming.activities.filter { it.id.isNotEmpty() && it.id !in actIds }
+        if (addedActivities.isNotEmpty()) changedParts.add(JournalPart.ACTIVITIES)
+
+        val epKeys = current.episodes.mapTo(HashSet()) { it.mealId to it.mealTime }
+        val addedEpisodes = incoming.episodes.filter { (it.mealId to it.mealTime) !in epKeys }
+        if (addedEpisodes.isNotEmpty()) changedParts.add(JournalPart.EPISODES)
+
+        val noteIds = current.notes.mapTo(HashSet()) { it.id }
+        val addedNotes = incoming.notes.filter { it.id.isNotEmpty() && it.id !in noteIds }
+        if (addedNotes.isNotEmpty()) changedParts.add(JournalPart.NOTES)
+
+        val nextTherapy = if (includeTherapy) {
+            changedParts.add(JournalPart.THERAPY)
+            incoming.therapy
+        } else current.therapy
+
+        val next = current.copy(
+            foods = foods.toList(),
+            templates = current.templates + addedTemplates,
+            meals = (current.meals + addedMeals).sortedBy { it.time },
+            doses = (current.doses + addedDoses).sortedBy { it.time },
+            activities = (current.activities + addedActivities).sortedBy { it.start },
+            therapy = nextTherapy,
+            episodes = current.episodes + addedEpisodes,
+            notes = (current.notes + addedNotes).sortedBy { it.time }
+        )
+        if (changedParts.isNotEmpty()) {
+            _journal.value = next
+            runCatching { store.save(next, changedParts) }
+        }
+        BackupMergeSummary(
+            foodsAdded = foodsAdded,
+            foodsUpdated = foodsUpdated,
+            templatesAdded = addedTemplates.size,
+            mealsAdded = addedMeals.size,
+            dosesAdded = addedDoses.size,
+            activitiesAdded = addedActivities.size,
+            episodesAdded = addedEpisodes.size,
+            notesAdded = addedNotes.size,
+            therapyRestored = includeTherapy
+        )
     }
 }

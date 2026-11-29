@@ -14,9 +14,10 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -32,12 +33,15 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -49,8 +53,12 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import de.glucobridge.app.ui.SectionTitle
+import de.glucobridge.core.model.GlucoseUnit
 import de.glucobridge.domain.Favorites
 import de.glucobridge.domain.Food
 import de.glucobridge.domain.FoodSearch
@@ -58,13 +66,18 @@ import de.glucobridge.domain.InsulinDose
 import de.glucobridge.domain.InsulinKind
 import de.glucobridge.domain.Journal
 import de.glucobridge.domain.Meal
-import de.glucobridge.domain.MealAnalysis
 import de.glucobridge.domain.MealItem
 import de.glucobridge.domain.MealTag
 import de.glucobridge.domain.MealTemplate
+import de.glucobridge.domain.label
 import kotlinx.coroutines.launch
+import java.util.Locale
+import kotlin.math.roundToInt
 
-/** Was gerade bearbeitet wird. Der Editor ersetzt die Tagebuch-Ansicht, bis gespeichert oder abgebrochen ist. */
+/**
+ * Was gerade bearbeitet wird. Eine Mahlzeit wird im Reiter "Neu" bearbeitet (dieselbe Seite wie beim Eintragen),
+ * Bolus und Basal in einem Blatt, ein Gericht in einer eigenen Ansicht.
+ */
 internal sealed interface Editing {
     /** [dose] = zugehoeriger Bolus (falls vorhanden); [isNew] = noch nicht gespeichert. */
     data class MealEdit(val meal: Meal, val dose: InsulinDose?, val isNew: Boolean) : Editing
@@ -72,16 +85,19 @@ internal sealed interface Editing {
     data class TemplateEdit(val template: MealTemplate, val isNew: Boolean) : Editing
 }
 
+/** Ein ausgewaehltes Gericht oder Lebensmittel samt zugehoerigem Namen und Vorlagen-ID. */
+internal data class PickedEntry(val items: List<MealItem>, val name: String = "", val templateId: String = "")
+
 /** Eine Position der Liste: Haekchen (zaehlt mit), Name, Menge und Wert; geschaetzte Werte rot. Antippen = aendern. */
 @Composable
-private fun ItemRow(item: MealItem, checked: Boolean, onCheck: () -> Unit, onClick: () -> Unit) {
+internal fun ItemRow(item: MealItem, checked: Boolean, onCheck: () -> Unit, onClick: () -> Unit) {
     val muted = MaterialTheme.colorScheme.onSurfaceVariant
     val red = MaterialTheme.colorScheme.error
     val detail = when {
         item.isPlainCarbs -> ""
         item.isNamedCarbs -> "nur Kohlenhydrate bekannt"
         item.isEstimated -> "${num(item.grams)} g · geschätzt ${num(item.carbsPer100g)} je 100 g – bitte prüfen"
-        else -> "${num(item.grams)} g · ${num(item.carbsPer100g)} g KH je 100 g"
+        else -> "${num(item.grams)} g · ${num(item.carbsPer100g)} g KH je 100 g" + (if (item.cooked) " (gekocht)" else "")
     }
     Row(Modifier.fillMaxWidth().alpha(if (checked) 1f else 0.5f), verticalAlignment = Alignment.CenterVertically) {
         Checkbox(checked = checked, onCheckedChange = { onCheck() })
@@ -98,13 +114,16 @@ private fun ItemRow(item: MealItem, checked: Boolean, onCheck: () -> Unit, onCli
     }
 }
 
-/** Symbol einer Kachel, als Strichzeichnung in der Schriftfarbe: 0 Kamera, 1 Schale, 2 Strichcode, sonst Lupe. */
+/**
+ * Symbol als Strichzeichnung in der Schriftfarbe: 0 Kamera, 1 Schale, 2 Strichcode, 3 Lupe, 4 Spritze (Bolus),
+ * 5 Uhr (Basal), 6 drei Punkte (mehr), 7 Pfeil nach oben, 8 Pfeil nach unten.
+ */
 @Composable
-private fun EntryIcon(kind: Int) {
+internal fun EntryIcon(kind: Int, size: Dp = 28.dp) {
     val color = LocalContentColor.current
-    Canvas(Modifier.size(28.dp)) {
-        val w = size.width
-        val h = size.height
+    Canvas(Modifier.size(size)) {
+        val w = this.size.width
+        val h = this.size.height
         val line = w * 0.08f
         val stroke = Stroke(width = line)
         when (kind) {
@@ -123,6 +142,27 @@ private fun EntryIcon(kind: Int) {
             2 -> listOf(0.14f to 0.08f, 0.3f to 0.04f, 0.42f to 0.08f, 0.58f to 0.04f, 0.7f to 0.1f, 0.86f to 0.04f).forEach { (x, t) ->
                 drawLine(color, Offset(w * x, h * 0.2f), Offset(w * x, h * 0.8f), strokeWidth = w * t)
             }
+            4 -> {
+                // Spritze, schraeg: Kolben oben rechts, Zylinder, Nadel unten links.
+                drawLine(color, Offset(w * 0.3f, h * 0.7f), Offset(w * 0.7f, h * 0.3f), strokeWidth = w * 0.2f)
+                drawLine(color, Offset(w * 0.3f, h * 0.7f), Offset(w * 0.1f, h * 0.9f), strokeWidth = line)
+                drawLine(color, Offset(w * 0.7f, h * 0.3f), Offset(w * 0.86f, h * 0.14f), strokeWidth = line)
+                drawLine(color, Offset(w * 0.76f, h * 0.06f), Offset(w * 0.94f, h * 0.24f), strokeWidth = line)
+            }
+            5 -> {
+                drawCircle(color, radius = w * 0.38f, center = Offset(w * 0.5f, h * 0.5f), style = stroke)
+                drawLine(color, Offset(w * 0.5f, h * 0.5f), Offset(w * 0.5f, h * 0.26f), strokeWidth = line)
+                drawLine(color, Offset(w * 0.5f, h * 0.5f), Offset(w * 0.68f, h * 0.6f), strokeWidth = line)
+            }
+            6 -> listOf(0.2f, 0.5f, 0.8f).forEach { x -> drawCircle(color, radius = w * 0.09f, center = Offset(w * x, h * 0.5f)) }
+            7 -> {
+                drawLine(color, Offset(w * 0.2f, h * 0.62f), Offset(w * 0.5f, h * 0.34f), strokeWidth = line * 1.4f)
+                drawLine(color, Offset(w * 0.5f, h * 0.34f), Offset(w * 0.8f, h * 0.62f), strokeWidth = line * 1.4f)
+            }
+            8 -> {
+                drawLine(color, Offset(w * 0.2f, h * 0.38f), Offset(w * 0.5f, h * 0.66f), strokeWidth = line * 1.4f)
+                drawLine(color, Offset(w * 0.5f, h * 0.66f), Offset(w * 0.8f, h * 0.38f), strokeWidth = line * 1.4f)
+            }
             else -> {
                 drawCircle(color, radius = w * 0.26f, center = Offset(w * 0.44f, h * 0.44f), style = stroke)
                 drawLine(color, Offset(w * 0.64f, h * 0.64f), Offset(w * 0.88f, h * 0.88f), strokeWidth = line)
@@ -131,19 +171,34 @@ private fun EntryIcon(kind: Int) {
     }
 }
 
-/** Grosse Kachel fuer einen Einstieg auf dem leeren Start; [primary] = hervorgehoben (Foto). */
+/** Grosse Kachel fuer einen Einstieg in eine Mahlzeit; [primary] = hervorgehoben (Foto). */
 @Composable
-private fun EntryTile(icon: Int, title: String, hint: String, primary: Boolean, modifier: Modifier, enabled: Boolean = true, onClick: () -> Unit) {
+internal fun EntryTile(icon: Int, title: String, hint: String, primary: Boolean, modifier: Modifier, enabled: Boolean = true, onClick: () -> Unit) {
     val c = MaterialTheme.colorScheme
     Surface(
-        onClick = onClick, enabled = enabled, modifier = modifier.height(112.dp), shape = RoundedCornerShape(16.dp),
+        onClick = onClick, enabled = enabled, modifier = modifier.height(84.dp), shape = RoundedCornerShape(16.dp),
         color = if (primary) c.primary else c.surfaceVariant, contentColor = if (primary) c.onPrimary else c.onSurface
     ) {
-        Column(Modifier.padding(12.dp)) {
-            EntryIcon(icon)
+        Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+            EntryIcon(icon, 22.dp)
             Spacer(Modifier.height(4.dp))
             Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-            Text(hint, style = MaterialTheme.typography.bodySmall)
+            Text(hint, style = MaterialTheme.typography.bodySmall, maxLines = 1)
+        }
+    }
+}
+
+/** Schmale Kachel fuer Eintraege ohne Mahlzeit (Bolus, Basal, Mehr); [selected] = aufgeklappt. */
+@Composable
+internal fun SlimTile(icon: Int, title: String, modifier: Modifier, selected: Boolean = false, onClick: () -> Unit) {
+    val c = MaterialTheme.colorScheme
+    Surface(
+        onClick = onClick, modifier = modifier.height(48.dp), shape = RoundedCornerShape(14.dp),
+        color = if (selected) c.secondaryContainer else c.surfaceVariant, contentColor = if (selected) c.onSecondaryContainer else c.onSurface
+    ) {
+        Row(Modifier.padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            EntryIcon(icon, 20.dp)
+            Text(title, style = MaterialTheme.typography.titleSmall)
         }
     }
 }
@@ -154,74 +209,74 @@ private fun EntryTile(icon: Int, title: String, hint: String, primary: Boolean, 
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun FavoritePicker(journal: Journal, onPick: (List<MealItem>) -> Unit, onDismiss: () -> Unit) {
+internal fun FavoritePicker(journal: Journal, onPick: (PickedEntry) -> Unit, onDismiss: () -> Unit) {
     var query by remember { mutableStateOf("") }
     var tag by remember { mutableStateOf<MealTag?>(null) }
     // 0 = alles, 1 = Lebensmittel, 2 = Gerichte
     var kind by remember { mutableStateOf(0) }
     val muted = MaterialTheme.colorScheme.onSurfaceVariant
     val small = MaterialTheme.typography.bodySmall
-    // Ein eigenes Blatt ueber die ganze Hoehe - die Mahlzeit bleibt dahinter erhalten.
     ModalBottomSheet(onDismissRequest = onDismiss) {
-            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("Favoriten", style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
-                    TextButton(onClick = onDismiss) { Text("Schließen") }
-                }
-                OutlinedTextField(value = query, onValueChange = { query = it }, singleLine = true, modifier = Modifier.fillMaxWidth(), label = { Text("In Favoriten suchen") })
-                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    listOf("Alle", "Lebensmittel", "Gerichte").forEachIndexed { i, label ->
-                        FilterChip(selected = kind == i, onClick = { kind = i }, label = { Text(label) })
-                    }
-                }
-                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    MealTag.entries.forEach { t ->
-                        FilterChip(selected = tag == t, onClick = { tag = if (tag == t) null else t }, label = { Text(t.label) })
-                    }
-                }
-                Text("Antippen legt den Eintrag in die Mahlzeit. Bearbeiten: Reiter „Lebensmittel“.", style = small, color = muted)
-                val hits = Favorites.search(journal, query.trim(), tag).filter { kind == 0 || (kind == 1) == (it.food != null) }
-                hits.forEach { f ->
-                    ListRow(f.name, (if (f.dish != null) "Gericht" else "Lebensmittel") + tagText(f.tags).let { if (it.isEmpty()) "" else " · $it" }, "${num(f.carbs)} g KH") { onPick(f.items) }
-                    HorizontalDivider()
-                }
-                if (hits.isEmpty()) Text("Kein Favorit passt. Favoriten entstehen über den Stern unter „Lebensmittel“ oder „Als Gericht speichern“.", style = small, color = muted)
-                if (query.isBlank() && tag == null && kind != 1) {
-                    val recent = Favorites.recent(journal)
-                    if (recent.isNotEmpty()) {
-                        Spacer(Modifier.height(8.dp))
-                        Text("Zuletzt gegessen", style = MaterialTheme.typography.titleSmall)
-                        recent.forEach { r ->
-                            ListRow(r.name, "${dayLabel(r.meal.time)} ${clock(r.meal.time)}", "${num(r.meal.carbs)} g KH") { onPick(r.meal.items) }
-                            HorizontalDivider()
-                        }
-                    }
-                }
-                Spacer(Modifier.height(24.dp))
+        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Favoriten", style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
+                TextButton(onClick = onDismiss) { Text("Schließen") }
             }
+            OutlinedTextField(value = query, onValueChange = { query = it }, singleLine = true, modifier = Modifier.fillMaxWidth(), label = { Text("In Favoriten suchen") })
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                listOf("Alle", "Lebensmittel", "Gerichte").forEachIndexed { i, label ->
+                    FilterChip(selected = kind == i, onClick = { kind = i }, label = { Text(label) })
+                }
+            }
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                MealTag.entries.forEach { t ->
+                    FilterChip(selected = tag == t, onClick = { tag = if (tag == t) null else t }, label = { Text(t.label) })
+                }
+            }
+            Text("Antippen legt den Eintrag in die Mahlzeit. Bearbeiten: Reiter „Lebensmittel“.", style = small, color = muted)
+            val hits = Favorites.search(journal, query.trim(), tag).filter { kind == 0 || (kind == 1) == (it.food != null) }
+            hits.forEach { f ->
+                ListRow(f.name, (if (f.dish != null) "Gericht" else "Lebensmittel") + tagText(f.tags).let { if (it.isEmpty()) "" else " · $it" }, "${num(f.carbs)} g KH") {
+                    onPick(PickedEntry(f.items, f.dish?.name ?: "", f.dish?.id ?: ""))
+                }
+                HorizontalDivider()
+            }
+            if (hits.isEmpty()) Text("Kein Favorit passt. Favoriten entstehen über den Stern unter „Lebensmittel“ oder „Als Gericht merken“.", style = small, color = muted)
+            if (query.isBlank() && tag == null && kind != 1) {
+                val recent = Favorites.recent(journal)
+                if (recent.isNotEmpty()) {
+                    Spacer(Modifier.height(8.dp))
+                    Text("Zuletzt gegessen", style = MaterialTheme.typography.titleSmall)
+                    recent.forEach { r ->
+                        ListRow(r.name, "${dayLabel(r.meal.time)} ${clock(r.meal.time)}", "${num(r.meal.carbs)} g KH") {
+                            onPick(PickedEntry(r.meal.items, r.dish?.name ?: r.name, r.dish?.id ?: ""))
+                        }
+                        HorizontalDivider()
+                    }
+                }
+            }
+            Spacer(Modifier.height(24.dp))
+        }
     }
 }
 
 /**
- * Der wischbare Bereich auf dem leeren Start: Seite 1 die Favoriten zur Tageszeit (Marke umschaltbar), Seite 2 die
- * zuletzt gegessenen Mahlzeiten mit Stern. Ein Tippen legt den Eintrag in die Liste ([add]).
+ * Der wischbare Bereich auf "Neu": Seite 1 die Favoriten zur Tageszeit (Marke umschaltbar), Seite 2 die zuletzt
+ * gegessenen Mahlzeiten mit Stern. Ein Tippen legt den Eintrag in die Mahlzeit ([add]); "Alle" oeffnet die
+ * Favoriten-Auswahl ([onBrowse]).
  */
 @Composable
-private fun StartFavorites(vm: JournalViewModel, journal: Journal, time: Long, add: (List<MealItem>) -> Unit, onBrowse: () -> Unit) {
+internal fun StartFavorites(vm: JournalViewModel, journal: Journal, time: Long, add: (PickedEntry) -> Unit, onBrowse: () -> Unit) {
     var page by remember { mutableStateOf(0) }
     var tag by remember { mutableStateOf(Favorites.tagAt(time, journal.therapy)) }
+    var userPickedTag by remember { mutableStateOf(false) }
+    LaunchedEffect(time / 60_000L, journal.therapy) {
+        if (!userPickedTag) tag = Favorites.tagAt(time, journal.therapy)
+    }
     var drag by remember { mutableStateOf(0f) }
     val muted = MaterialTheme.colorScheme.onSurfaceVariant
     val small = MaterialTheme.typography.bodySmall
-    Column(
-        Modifier.fillMaxWidth().pointerInput(Unit) {
-            detectHorizontalDragGestures(
-                onDragStart = { drag = 0f },
-                onDragEnd = { if (drag < -60f) page = 1 else if (drag > 60f) page = 0 },
-                onHorizontalDrag = { _, amount -> drag += amount }
-            )
-        }
-    ) {
+    Column(Modifier.fillMaxWidth()) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             TextButton(onClick = { page = 0 }) {
                 Text("Favoriten", fontWeight = if (page == 0) FontWeight.Bold else FontWeight.Normal, color = if (page == 0) MaterialTheme.colorScheme.onSurface else muted)
@@ -230,100 +285,100 @@ private fun StartFavorites(vm: JournalViewModel, journal: Journal, time: Long, a
                 Text("Zuletzt gegessen", fontWeight = if (page == 1) FontWeight.Bold else FontWeight.Normal, color = if (page == 1) MaterialTheme.colorScheme.onSurface else muted)
             }
             Spacer(Modifier.weight(1f))
-            Text(if (page == 0) "wischen ›" else "‹ wischen", style = small, color = muted)
+            TextButton(onClick = onBrowse) { Text("Alle") }
         }
         if (page == 0) {
             Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                MealTag.entries.forEach { t -> FilterChip(selected = tag == t, onClick = { tag = t }, label = { Text(t.label) }) }
+                MealTag.entries.forEach { t ->
+                    FilterChip(selected = tag == t, onClick = { tag = t; userPickedTag = true }, label = { Text(t.label) })
+                }
             }
-            val favs = remember(journal.foods, journal.templates, journal.meals, tag) { Favorites.forTag(journal, tag) }
-            favs.forEach { f ->
-                val detail = f.dish?.let { "Gericht" } ?: "Lebensmittel · ${num(f.items.firstOrNull()?.grams ?: 0.0)} g"
-                ListRow(f.name, detail, "${num(f.carbs)} g KH") { add(f.items) }
-                HorizontalDivider()
-            }
-            if (favs.isEmpty()) {
-                Text(
-                    "Noch kein Favorit für „${tag.label}“. Favoriten entstehen über den Stern (bei „Zuletzt gegessen“ oder " +
-                        "unter „Lebensmittel“) oder über „Als Gericht speichern“.",
-                    style = small, color = muted
+        }
+        Column(
+            Modifier.fillMaxWidth().pointerInput(Unit) {
+                detectHorizontalDragGestures(
+                    onDragStart = { drag = 0f },
+                    onDragEnd = { if (drag < -60f) page = 1 else if (drag > 60f) page = 0 },
+                    onHorizontalDrag = { _, amount -> drag += amount }
                 )
             }
-            Spacer(Modifier.height(8.dp))
-            OutlinedButton(onClick = onBrowse, modifier = Modifier.fillMaxWidth()) { Text("Alle Favoriten durchsuchen") }
-        } else {
-            val recent = remember(journal.meals, journal.templates) { Favorites.recent(journal) }
-            recent.forEach { r ->
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
-                        ListRow(
-                            r.name,
-                            "${dayLabel(r.meal.time)} ${clock(r.meal.time)} · ${r.tag.label}" + if (r.times > 1) " · ${r.times}×" else "",
-                            "${num(r.meal.carbs)} g KH"
-                        ) { add(r.meal.items) }
+        ) {
+            if (page == 0) {
+                val favs = remember(journal.foods, journal.templates, journal.meals, tag) { Favorites.forTag(journal, tag) }
+                favs.forEach { f ->
+                    val detail = f.dish?.let { "Gericht" } ?: "Lebensmittel · ${num(f.items.firstOrNull()?.grams ?: 0.0)} g"
+                    ListRow(f.name, detail, "${num(f.carbs)} g KH") {
+                        add(PickedEntry(f.items, f.dish?.name ?: "", f.dish?.id ?: ""))
                     }
-                    // Stern: als Gericht merken - die Marke kommt aus der Uhrzeit.
-                    TextButton(onClick = { vm.starRecent(r) }) { Text(if (r.dish?.favorite == true) "★" else "☆") }
+                    HorizontalDivider()
                 }
-                HorizontalDivider()
+                if (favs.isEmpty()) {
+                    Text(
+                        "Noch kein Favorit für „${tag.label}“. Favoriten entstehen über den Stern (bei „Zuletzt gegessen“ oder " +
+                            "unter „Lebensmittel“) oder über „Als Gericht merken“.",
+                        style = small, color = muted
+                    )
+                }
+            } else {
+                val recent = remember(journal.meals, journal.templates) { Favorites.recent(journal) }
+                recent.forEach { r ->
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            ListRow(
+                                r.name,
+                                "${dayLabel(r.meal.time)} ${clock(r.meal.time)} · ${r.tag.label}" + if (r.times > 1) " · ${r.times}×" else "",
+                                "${num(r.meal.carbs)} g KH"
+                            ) { add(PickedEntry(r.meal.items, r.dish?.name ?: r.name, r.dish?.id ?: "")) }
+                        }
+                        // Stern: als Gericht merken - die Marke kommt aus der Uhrzeit.
+                        TextButton(onClick = { vm.starRecent(r) }) { Text(if (r.dish?.favorite == true) "★" else "☆") }
+                    }
+                    HorizontalDivider()
+                }
+                if (recent.isEmpty()) Text("Noch keine Mahlzeit im Tagebuch.", style = small, color = muted)
             }
-            if (recent.isEmpty()) Text("Noch keine Mahlzeit im Tagebuch.", style = small, color = muted)
         }
     }
 }
 
 /**
- * Positionen bearbeiten - gemeinsam fuer Mahlzeit und gespeichertes Gericht. Eine Liste, dazu die Einstiege:
- * Foto (nur mit [photoKey]), Gericht/Favoriten, Strichcode, Suchen, nur KH. Alle fuegen Zeilen in dieselbe Liste ein.
- * Abgewaehlte Zeilen bleiben sichtbar, zaehlen nicht und werden nicht gespeichert.
- * [startTime] gesetzt = Mahlzeit: solange die Liste leer ist, stehen die Einstiege als grosse Kacheln da und
- * darunter die Favoriten zur Uhrzeit; zu einer Liste, die einem gespeicherten Gericht aehnelt, kommt ein Hinweis.
+ * Positionen eines gespeicherten Gerichts bearbeiten: die Liste, dazu Strichcode, Suche, Gericht/Favoriten und
+ * "nur KH". Abgewaehlte Zeilen bleiben sichtbar, zaehlen nicht und werden nicht gespeichert.
  */
 @Composable
-private fun ItemsEditor(
-    vm: JournalViewModel, journal: Journal, items: List<MealItem>, photoKey: String? = null, startTime: Long? = null,
-    dishName: String = "", onDish: (String) -> Unit = {},
-    onChange: (List<MealItem>) -> Unit
-) {
+private fun ItemsEditor(vm: JournalViewModel, journal: Journal, items: List<MealItem>, onChange: (List<MealItem>) -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var query by remember { mutableStateOf("") }
+    val scanUi by vm.scanUi.collectAsStateWithLifecycle()
     var searching by remember { mutableStateOf(false) }
     var picking by remember { mutableStateOf(false) }
-    var message by remember { mutableStateOf<String?>(null) }
     var parked by remember { mutableStateOf<List<MealItem>>(emptyList()) }
-    var notSimilar by remember { mutableStateOf("") }
-    // Index der Position im Dialog; -1 = neue Position (dann steht sie in [draft]).
     var editIndex by remember { mutableStateOf<Int?>(null) }
     var draft by remember { mutableStateOf<MealItem?>(null) }
+    var pendingFood by remember { mutableStateOf<Food?>(null) }
+    var isNewFood by remember { mutableStateOf(false) }
     val muted = MaterialTheme.colorScheme.onSurfaceVariant
-    // Die Erkennung laeuft eine Weile: beim Eintragen zaehlt der Stand der Liste von dann, nicht der vom Antippen.
-    val latestItems by rememberUpdatedState(items)
-    val latestOnChange by rememberUpdatedState(onChange)
-    val empty = items.isEmpty() && parked.isEmpty()
-    val big = empty && startTime != null
 
-    fun foodOf(item: MealItem): Food? = journal.foods.firstOrNull { it.id == item.foodId }
-    // Neue Zeilen anhaengen - was dem Namen nach schon in der Liste steht, kommt nicht doppelt hinein.
-    fun add(more: List<MealItem>) {
-        val now = latestItems
-        val names = now.map { FoodSearch.fold(it.name) }.toHashSet()
-        latestOnChange(now + more.filter { it.isPlainCarbs || names.add(FoodSearch.fold(it.name)) })
-    }
     fun pick(food: Food) {
+        pendingFood = food
+        isNewFood = false
         draft = MealItem(food.name, if (food.portionGrams > 0.0) food.portionGrams else 100.0, food.carbsPer100g, food.id)
         editIndex = -1
     }
-    fun scan() {
-        message = null
-        scanFood(context, scope, vm, onFood = { pick(it) }, onMessage = { message = it })
+
+    LaunchedEffect(scanUi.seq) {
+        val food = scanUi.food
+        if (food != null && scanUi.target == "template_editor") {
+            vm.consumeScanResult()
+            pick(food)
+        }
     }
 
     items.forEachIndexed { i, item ->
         ItemRow(
             item, checked = true,
             onCheck = { parked = parked + item; onChange(items.filterIndexed { k, _ -> k != i }) },
-            onClick = { draft = item; editIndex = i }
+            onClick = { pendingFood = null; isNewFood = false; draft = item; editIndex = i }
         )
         HorizontalDivider()
     }
@@ -331,353 +386,193 @@ private fun ItemsEditor(
         ItemRow(item, checked = false, onCheck = { parked = parked.filterIndexed { k, _ -> k != i }; onChange(items + item) }, onClick = {})
         HorizontalDivider()
     }
-    if (empty && !big) Text("Noch nichts eingetragen – unten hinzufügen.", style = MaterialTheme.typography.bodyMedium, color = muted)
-
-    // Aehnelt die Liste einem gespeicherten Gericht? Dann anbieten: ganz ersetzen oder nur das Fehlende ergaenzen.
-    if (startTime != null && items.isNotEmpty()) {
-        val similar = remember(items, journal.templates, dishName) { Favorites.similar(items, journal.templates, dishName) }
-        similar?.takeIf { it.dish.id != notSimilar }?.let { s ->
-            Spacer(Modifier.height(8.dp))
-            Surface(color = MaterialTheme.colorScheme.surfaceVariant, shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()) {
-                Column(Modifier.padding(12.dp)) {
-                    Text("Ähnlich wie dein Gericht „${s.dish.name}“ (${s.common} von ${s.of} gleich, ${num(s.dish.carbs)} g KH)", style = MaterialTheme.typography.bodyMedium)
-                    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedButton(onClick = { notSimilar = s.dish.id; onChange(s.dish.items) }) { Text("Ersetzen") }
-                        if (s.missing.isNotEmpty()) OutlinedButton(onClick = { notSimilar = s.dish.id; add(s.missing) }) { Text("Fehlendes ergänzen") }
-                        TextButton(onClick = { notSimilar = s.dish.id }) { Text("Nein") }
-                    }
-                }
-            }
-        }
-    }
+    if (items.isEmpty() && parked.isEmpty()) Text("Noch nichts eingetragen – unten hinzufügen.", style = MaterialTheme.typography.bodyMedium, color = muted)
 
     Spacer(Modifier.height(8.dp))
-    // Die Einstiege: auf dem leeren Start als Kacheln, sonst als eine Knopfzeile. [takePhoto] null = ohne Foto.
-    val entryArea: @Composable (String, Boolean, (() -> Unit)?) -> Unit = { photoLabel, busy, takePhoto ->
-        if (big) {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                if (takePhoto != null) EntryTile(0, "Foto", "ganzer Teller oder eine Zutat", true, Modifier.weight(1f), enabled = !busy, onClick = takePhoto)
-                EntryTile(1, "Gericht", "Favoriten und schon Gegessenes", false, Modifier.weight(1f)) { picking = true }
-            }
-            Spacer(Modifier.height(12.dp))
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                EntryTile(2, "Strichcode", "verpacktes Produkt", false, Modifier.weight(1f)) { scan() }
-                EntryTile(3, if (searching) "Suche schließen" else "Suchen", "eigene, BLS, online", false, Modifier.weight(1f)) { searching = !searching; message = null }
-            }
-            TextButton(onClick = { draft = MealItem.plainCarbs(0.0); editIndex = -1 }) { Text("Nur Kohlenhydrate eintragen") }
-        } else {
-            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (takePhoto != null) OutlinedButton(enabled = !busy, onClick = takePhoto) { Text("+ $photoLabel") }
-                OutlinedButton(onClick = { scan() }) { Text("+ Strichcode") }
-                OutlinedButton(onClick = { searching = !searching; message = null }) { Text(if (searching) "Suche schließen" else "+ Suche") }
-                OutlinedButton(onClick = { picking = true }) { Text("+ Gericht") }
-                TextButton(onClick = { draft = MealItem.plainCarbs(0.0); editIndex = -1 }) { Text("Nur KH") }
-            }
-        }
+    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        OutlinedButton(enabled = !scanUi.busy, onClick = { scanFood(context, vm, "template_editor") }) { Text("+ Strichcode") }
+        OutlinedButton(onClick = { searching = !searching; vm.clearScanMessage() }) { Text(if (searching) "Suche schließen" else "+ Suche") }
+        OutlinedButton(onClick = { picking = true }) { Text("+ Favoriten") }
+        TextButton(onClick = { pendingFood = null; isNewFood = false; draft = MealItem.plainCarbs(0.0); editIndex = -1 }) { Text("Nur KH") }
     }
-    if (photoKey != null) {
-        // Erkanntes landet direkt als Zeile in der Liste - jede mit ihrem besten Treffer, Schaetzungen rot.
-        PhotoBar(vm, photoKey, onFound = { found ->
-            if (found.dish.isNotEmpty()) onDish(found.dish)
-            scope.launch { add(vm.itemsFor(found.foods)) }
-        }) { label, busy, take -> entryArea(label, busy, take) }
-    } else {
-        entryArea("", false, null)
+    if (scanUi.busy && scanUi.target == "template_editor") {
+        Text("Frage Strichcode ab …", style = MaterialTheme.typography.bodySmall, color = muted)
     }
-    message?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
+    val scanErr = if (scanUi.target == "template_editor" && !scanUi.busy) scanUi.message else null
+    scanErr?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
+    val scanInfo = if (scanUi.target == "template_editor" && !scanUi.busy) scanUi.info else null
+    scanInfo?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = muted) }
 
-    if (searching) {
-        Spacer(Modifier.height(8.dp))
-        OutlinedTextField(
-            value = query, onValueChange = { query = it }, singleLine = true, modifier = Modifier.fillMaxWidth(),
-            label = { Text("Lebensmittel suchen oder neu eingeben") }
-        )
-        val q = query.trim()
-        // Ohne Suchtext: Favoriten und haeufig Benutztes. Mit Suchtext: Treffer im Namen.
-        val matches = journal.foods
-            .filter { if (q.isEmpty()) it.favorite || it.uses > 0 else FoodSearch.matches(it.name, q) }
-            .sortedWith(compareByDescending<Food> { it.favorite }.thenByDescending { it.uses }.thenBy { it.name })
-            .take(if (q.isEmpty()) 5 else 8)
-        matches.forEach { food ->
-            ListRow(
-                (if (food.favorite) "★ " else "") + food.name,
-                if (food.portionGrams > 0.0) "${food.portionName.ifBlank { "Portion" }} ${num(food.portionGrams)} g" else "",
-                "${num(food.carbsPer100g)} /100 g"
-            ) { pick(food) }
-        }
-        if (q.isNotEmpty() && matches.none { it.name.equals(q, ignoreCase = true) }) {
-            TextButton(onClick = { draft = MealItem(q, 0.0, 0.0); editIndex = -1 }) { Text("„$q“ neu anlegen") }
-        }
-        // Nicht in der eigenen Datenbank: Bundeslebensmittelschluessel, verpackte Produkte online, Google.
-        FoodLookupBar(vm, query, showScan = false) { food -> pick(food) }
-    }
+    if (searching) FoodSearchPanel(vm, journal, onPick = { pick(it) }, onNew = {
+        pendingFood = null; isNewFood = true; draft = MealItem(it, 0.0, 0.0); editIndex = -1
+    })
 
-    if (big && startTime != null && !searching) {
-        Spacer(Modifier.height(8.dp))
-        StartFavorites(vm, journal, startTime, add = { add(it) }, onBrowse = { picking = true })
-    }
-
-    if (picking) FavoritePicker(journal, onPick = { add(it); picking = false }, onDismiss = { picking = false })
+    if (picking) FavoritePicker(journal, onPick = { picked -> onChange(mergeItems(items, picked.items)); picking = false }, onDismiss = { picking = false })
 
     val index = editIndex
     val current = draft
     if (index != null && current != null) {
-        val food = foodOf(current)
+        val food = journal.foods.firstOrNull { it.id == current.foodId } ?: pendingFood
         ItemDialog(
             initial = current, portionName = food?.portionName ?: "", portionGrams = food?.portionGrams ?: 0.0, vm = vm,
-            onDelete = if (index >= 0) ({ onChange(items.filterIndexed { k, _ -> k != index }); editIndex = null; draft = null }) else null,
+            isNewFood = isNewFood,
+            onDelete = if (index >= 0) ({ onChange(items.filterIndexed { k, _ -> k != index }); editIndex = null; draft = null; pendingFood = null }) else null,
             onSave = { saved ->
-                onChange(if (index >= 0) items.mapIndexed { k, old -> if (k == index) saved else old } else items + saved)
-                editIndex = null; draft = null; query = ""; searching = false
+                val ext = pendingFood?.takeIf { it.id.isEmpty() }
+                editIndex = null; draft = null; pendingFood = null; isNewFood = false; searching = false
+                if (ext != null && saved.foodId.isEmpty() && ext.name.equals(saved.name, ignoreCase = true)) {
+                    scope.launch {
+                        val adopted = vm.adoptFood(ext.copy(name = saved.name, carbsPer100g = saved.carbsPer100g))
+                        val finalItem = saved.copy(foodId = adopted.id)
+                        onChange(if (index >= 0) items.mapIndexed { k, old -> if (k == index) finalItem else old } else items + finalItem)
+                    }
+                } else {
+                    onChange(if (index >= 0) items.mapIndexed { k, old -> if (k == index) saved else old } else items + saved)
+                }
             },
-            onDismiss = { editIndex = null; draft = null }
+            onDismiss = { editIndex = null; draft = null; pendingFood = null; isNewFood = false }
         )
     }
+}
+
+/** Neue Zeilen an eine Liste haengen - was dem Namen nach schon darin steht, kommt nicht doppelt hinein. */
+internal fun mergeItems(now: List<MealItem>, more: List<MealItem>): List<MealItem> {
+    val names = now.map { FoodSearch.fold(it.name) }.toHashSet()
+    return now + more.filter { it.isPlainCarbs || names.add(FoodSearch.fold(it.name)) }
 }
 
 /**
- * Mahlzeit eintragen oder bearbeiten. Leer ist dies der Start: Einstiege als Kacheln, Favoriten zur Uhrzeit,
- * zuletzt Gegessenes. Mit Positionen: die Liste, Portion und Gesamtgewicht. Unten fest: Summe (mit dem
- * geschaetzten Anteil), Bolus, Speichern. [embedded] = steht als Reiter da (kein "Zurueck", nach dem Speichern leer).
+ * Suche nach einem Lebensmittel: erst die eigenen (ohne Suchtext Favoriten und haeufig Benutztes), darunter
+ * lokale Referenzdatenbanken (BLS / Schweizer DB), Online-Suche (OFF / USDA) und Google.
  */
 @Composable
-internal fun MealEditor(
-    vm: JournalViewModel, journal: Journal, edit: Editing.MealEdit, embedded: Boolean = false, onSaved: () -> Unit = {}, onDone: () -> Unit
-) {
-    BackHandler(enabled = !embedded, onBack = onDone)
-    var pickedTime by remember { mutableStateOf(edit.meal.time) }
-    // Neue Mahlzeit: "jetzt", bis der Nutzer eine Zeit waehlt - der Start kann lange offen stehen.
-    var timeIsNow by remember { mutableStateOf(edit.isNew) }
-    var showTime by remember { mutableStateOf(false) }
-    val time = if (timeIsNow) System.currentTimeMillis() else pickedTime
-    var items by remember { mutableStateOf(edit.meal.items) }
-    var scale by remember { mutableStateOf(1f) }
-    var units by remember { mutableStateOf(edit.dose?.units) }
-    var unitsKey by remember { mutableStateOf(0) }
-    // Abstand Spritzen -> Essen in Minuten (0 = zum Essen, negativ = erst nach dem Essen gespritzt).
-    var lead by remember { mutableStateOf(edit.dose?.let { ((edit.meal.time - it.time) / 60_000L).toInt().coerceIn(-180, 240) } ?: 0) }
-    var templateName by remember { mutableStateOf("") }
-    // Name des Gerichts, wie ihn die Foto-Erkennung nennt ("" = keiner).
-    var dishName by remember { mutableStateOf("") }
-    var nameDialog by remember { mutableStateOf(false) }
-    var weightDialog by remember { mutableStateOf(false) }
-    var note by remember { mutableStateOf(edit.meal.note) }
-    var showNote by remember { mutableStateOf(edit.meal.note.isNotBlank()) }
-    val scaled = if (scale == 1f) items else items.map { it.copy(grams = it.grams * scale) }
-    val carbs = scaled.sumOf { it.carbs }
-    val estimated = scaled.filter { it.isEstimated }.sumOf { it.carbs }
-    val doseId = remember { edit.dose?.id ?: vm.newId() }
-    val suggestion = if (carbs > 0.0) vm.suggestion(carbs, time, doseId) else null
-    val muted = MaterialTheme.colorScheme.onSurfaceVariant
-
-    fun save() {
-        val at = if (timeIsNow) System.currentTimeMillis() else pickedTime
-        val same = scaled == edit.meal.items
-        val meal = edit.meal.copy(
-            time = at, items = scaled, note = note.trim(), name = edit.meal.name.ifBlank { dishName },
-            photo = if (vm.photos.exists(edit.meal.id)) edit.meal.id + ".jpg" else "",
-            fat = if (same) edit.meal.fat else null, protein = if (same) edit.meal.protein else null,
-            kcal = if (same) edit.meal.kcal else null
-        )
-        val u = units
-        val dose = if (u != null && u > 0.0) InsulinDose(
-            doseId, at - lead * 60_000L, u, InsulinKind.BOLUS, meal.id, suggestion?.total, edit.dose?.note ?: ""
-        ) else null
-        vm.saveMeal(meal, dose, edit.dose?.id, templateName)
-        onSaved()
-        onDone()
+internal fun FoodSearchPanel(vm: JournalViewModel, journal: Journal, onPick: (Food) -> Unit, onNew: (String) -> Unit) {
+    var query by remember { mutableStateOf("") }
+    var searchTriggerSeq by remember { mutableIntStateOf(0) }
+    Spacer(Modifier.height(8.dp))
+    OutlinedTextField(
+        value = query,
+        onValueChange = { query = it },
+        singleLine = true,
+        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+        keyboardActions = KeyboardActions(onSearch = { searchTriggerSeq++ }),
+        modifier = Modifier.fillMaxWidth(),
+        label = { Text("Lebensmittel suchen oder neu eingeben") }
+    )
+    val q = query.trim()
+    val matches = journal.foods
+        .filter { if (q.isEmpty()) it.favorite || it.uses > 0 else FoodSearch.matches(it.name, q) }
+        .sortedWith(compareByDescending<Food> { it.favorite }.thenByDescending { it.uses }.thenBy { it.name })
+        .take(if (q.isEmpty()) 5 else 8)
+    matches.forEach { food ->
+        val portionText = if (food.portionGrams > 0.0) "${food.portionName.ifBlank { "Portion" }} ${num(food.portionGrams)} g" else ""
+        val detail = listOfNotNull(food.source.label(), portionText.takeIf { it.isNotEmpty() }).joinToString(" · ")
+        ListRow((if (food.favorite) "★ " else "") + food.name, detail, "${num(food.carbsPer100g)} /100 g") { onPick(food) }
     }
-
-    Column(Modifier.fillMaxSize()) {
-        Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp)) {
-            Spacer(Modifier.height(8.dp))
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    if (edit.isNew) (edit.meal.name.ifBlank { "Neue Mahlzeit" }) else "Mahlzeit bearbeiten",
-                    style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f)
-                )
-                OutlinedButton(onClick = { showTime = !showTime }) { Text(if (timeIsNow) "Jetzt, ${clock(time)}" else "${dayLabel(time)}, ${clock(time)}") }
-            }
-            if (showTime) TimeRow(time) { pickedTime = it; timeIsNow = false }
-            Spacer(Modifier.height(8.dp))
-            ItemsEditor(vm, journal, items, edit.meal.id, startTime = time, dishName = dishName, onDish = { dishName = it }) { items = it }
-
-            if (items.isNotEmpty()) {
-                Spacer(Modifier.height(8.dp))
-                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text("Portion", style = MaterialTheme.typography.bodySmall, color = muted)
-                    listOf(0.5f to "½", 0.75f to "¾", 1f to "1", 1.5f to "1½", 2f to "2").forEach { (f, label) ->
-                        FilterChip(selected = scale == f, onClick = { scale = f }, label = { Text(label) })
-                    }
-                    val weight = Favorites.totalWeight(scaled)
-                    if (weight > 0.0) OutlinedButton(onClick = { weightDialog = true }) { Text("Gesamt ${num(weight)} g ändern") }
-                }
-            }
-
-            if (suggestion != null) {
-                Spacer(Modifier.height(12.dp))
-                SuggestionBlock(suggestion, journal.therapy.penStep) { units = it; unitsKey++ }
-            }
-
-            // Vergangene Mahlzeit: was tatsaechlich geschah. Sonst (mit Bolus): wie es nach aehnlichen bisher verlief.
-            val past = journal.episodes.firstOrNull { it.mealId == edit.meal.id && it.mealTime == edit.meal.time }
-            if (past != null) {
-                Spacer(Modifier.height(12.dp))
-                OutcomeLine(past)
-            } else if ((units ?: 0.0) > 0.0) {
-                val reaction = remember(journal.episodes, journal.doses, time / 600_000L) {
-                    MealAnalysis.expected(journal, time, edit.meal.templateId, edit.meal.name, edit.meal.id)
-                }
-                if (reaction != null) ReactionBlock(reaction, vm.glucoseFor(time))
-            }
-
-            if (showNote) {
-                Spacer(Modifier.height(8.dp))
-                OutlinedTextField(value = note, onValueChange = { note = it }, modifier = Modifier.fillMaxWidth(), label = { Text("Notiz") })
-            }
-            // Fett, Eiweiss, Brennwert: nur bei uebernommenen Mahlzeiten bekannt und nur, solange die Positionen unveraendert sind.
-            val extras = listOfNotNull(
-                edit.meal.fat?.let { "Fett ${num(it)} g" }, edit.meal.protein?.let { "Eiweiß ${num(it)} g" }, edit.meal.kcal?.let { "${num(it)} kcal" }
-            )
-            if (extras.isNotEmpty() && scaled == edit.meal.items) {
-                Text(extras.joinToString(" · "), style = MaterialTheme.typography.bodySmall, color = muted)
-            }
-            if (items.isNotEmpty() || !embedded) {
-                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    if (!showNote) TextButton(onClick = { showNote = true }) { Text("+ Notiz") }
-                    // Abbrechen einer neuen Mahlzeit: ein schon aufgenommenes Foto wird nicht gebraucht.
-                    TextButton(onClick = { if (edit.isNew) vm.photos.delete(edit.meal.id); onDone() }) { Text(if (embedded) "Verwerfen" else "Abbrechen") }
-                    if (!edit.isNew) TextButton(onClick = { vm.deleteMeal(edit.meal.id, edit.dose?.id); onDone() }) { Text("Mahlzeit löschen") }
-                }
-            }
-            Spacer(Modifier.height(12.dp))
-        }
-
-        // Fester Fuss: Summe, Bolus, Speichern - immer sichtbar.
-        HorizontalDivider()
-        Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Column(Modifier.weight(1f)) {
-                    Text("Summe", style = MaterialTheme.typography.bodySmall, color = muted)
-                    Text("${num(carbs)} g KH", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
-                    if (estimated > 0.0) {
-                        Text("davon ${num(estimated)} g geschätzt", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-                    }
-                }
-                androidx.compose.runtime.key(unitsKey) {
-                    NumberField("Bolus IE", units, { units = it }, Modifier.width(116.dp))
-                }
-                Button(enabled = scaled.isNotEmpty(), onClick = { save() }) { Text("Speichern") }
-            }
-            if (items.isNotEmpty()) {
-                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    if (edit.meal.templateId.isEmpty() || scale != 1f || items != edit.meal.items) {
-                        TextButton(onClick = { nameDialog = true }) { Text(if (templateName.isBlank()) "Als Gericht speichern" else "Gericht: $templateName") }
-                    }
-                    // Wann gespritzt wurde - erst gefragt, wenn ein Bolus eingetragen ist.
-                    if ((units ?: 0.0) > 0.0) {
-                        (listOf(0, 10, 15, 20, 30) + lead).distinct().sorted().forEach { m ->
-                            FilterChip(selected = lead == m, onClick = { lead = m }, label = {
-                                Text(if (m == 0) "zum Essen" else if (m > 0) "$m min davor" else "${-m} min danach")
-                            })
-                        }
-                    }
-                }
-            }
-        }
+    if (q.isNotEmpty() && matches.none { it.name.equals(q, ignoreCase = true) }) {
+        TextButton(onClick = { onNew(q) }) { Text("„$q“ neu anlegen") }
     }
-
-    if (nameDialog) {
-        var name by remember { mutableStateOf(templateName.ifBlank { dishName.ifBlank { Favorites.autoName(items) } }) }
-        AlertDialog(
-            onDismissRequest = { nameDialog = false },
-            title = { Text("Als Gericht speichern") },
-            text = {
-                Column {
-                    OutlinedTextField(value = name, onValueChange = { name = it }, singleLine = true, modifier = Modifier.fillMaxWidth(), label = { Text("Name des Gerichts") })
-                    Text(
-                        "Wird beim Speichern der Mahlzeit angelegt, mit der Marke „${Favorites.tagAt(time, journal.therapy).label}“ aus der Uhrzeit. " +
-                            "Ändern lässt sich das unter „Lebensmittel“.",
-                        style = MaterialTheme.typography.bodySmall, color = muted
-                    )
-                }
-            },
-            confirmButton = { TextButton(onClick = { templateName = name.trim(); nameDialog = false }) { Text("Übernehmen") } },
-            dismissButton = { TextButton(onClick = { templateName = ""; nameDialog = false }) { Text("Nicht speichern") } }
-        )
-    }
-    if (weightDialog) {
-        var total by remember { mutableStateOf<Double?>(Favorites.totalWeight(scaled)) }
-        AlertDialog(
-            onDismissRequest = { weightDialog = false },
-            title = { Text("Gesamtgewicht") },
-            text = {
-                Column {
-                    NumberField("Alles zusammen wiegt", total, { total = it }, Modifier.fillMaxWidth(), "g")
-                    Text("Alle Mengen werden im gleichen Verhältnis angepasst – etwa wenn der Teller gewogen wurde.", style = MaterialTheme.typography.bodySmall, color = muted)
-                }
-            },
-            confirmButton = {
-                TextButton(enabled = (total ?: 0.0) > 0.0, onClick = {
-                    items = Favorites.scaleTo(scaled, total ?: 0.0)
-                    scale = 1f
-                    weightDialog = false
-                }) { Text("Übernehmen") }
-            },
-            dismissButton = { TextButton(onClick = { weightDialog = false }) { Text("Abbrechen") } }
-        )
-    }
+    FoodLookupBar(
+        vm = vm,
+        query = query,
+        showScan = false,
+        autoOnline = true,
+        ownMatchCount = matches.size,
+        searchTriggerSeq = searchTriggerSeq,
+        scanTarget = "search_panel"
+    ) { food -> onPick(food) }
 }
 
-/** Bolus ohne Mahlzeit (Korrektur) oder Basal eintragen bzw. bearbeiten. */
+/**
+ * Bolus ohne Mahlzeit (Korrektur) oder Basal eintragen bzw. bearbeiten - als Blatt von unten, vom Reiter "Neu" wie
+ * aus dem Verlauf heraus. [onDone] meldet, ob gespeichert oder geloescht wurde.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun DoseEditor(vm: JournalViewModel, journal: Journal, edit: Editing.DoseEdit, onDone: () -> Unit) {
-    BackHandler(onBack = onDone)
+internal fun DoseSheet(vm: JournalViewModel, journal: Journal, edit: Editing.DoseEdit, onDone: (changed: Boolean) -> Unit) {
     val basal = edit.dose.kind == InsulinKind.BASAL
-    var time by remember { mutableStateOf(edit.dose.time) }
-    var units by remember { mutableStateOf<Double?>(edit.dose.units.takeIf { it > 0.0 }) }
-    var unitsKey by remember { mutableStateOf(0) }
-    var note by remember { mutableStateOf(edit.dose.note) }
+    var time by remember(edit.dose.id) { mutableStateOf(edit.dose.time) }
+    var units by remember(edit.dose.id) { mutableStateOf<Double?>(edit.dose.units.takeIf { it > 0.0 }) }
+    var unitsKey by remember(edit.dose.id) { mutableStateOf(0) }
+    var note by remember(edit.dose.id) { mutableStateOf(edit.dose.note) }
+    var confirmDelete by remember(edit.dose.id) { mutableStateOf(false) }
     val t = journal.therapy
     val suggestion = if (!basal && edit.dose.mealId.isEmpty()) vm.suggestion(null, time, edit.dose.id) else null
 
-    Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(16.dp)) {
-        Text(
-            (if (basal) "Basal (${t.basalName})" else "Bolus (${t.bolusName})") + if (edit.isNew) "" else " bearbeiten",
-            style = MaterialTheme.typography.titleLarge
-        )
-        Spacer(Modifier.height(8.dp))
-        TimeRow(time) { time = it }
-        Spacer(Modifier.height(12.dp))
-        if (basal) {
-            // Uebliche Dosen als Schnellwahl.
-            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                t.basalMorning?.let { d -> FilterChip(selected = units == d, onClick = { units = d; unitsKey++ }, label = { Text("morgens ${num(d)} IE") }) }
-                t.basalEvening?.let { d -> FilterChip(selected = units == d, onClick = { units = d; unitsKey++ }, label = { Text("abends ${num(d)} IE") }) }
-            }
-        } else if (suggestion != null && suggestion.lines.isNotEmpty()) {
-            SuggestionBlock(suggestion, t.penStep) { units = it; unitsKey++ }
+    ModalBottomSheet(onDismissRequest = { onDone(false) }, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
+        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp)) {
+            Text(
+                (if (basal) "Basal (${t.basalName})" else "Bolus (${t.bolusName})") + if (edit.isNew) "" else " bearbeiten",
+                style = MaterialTheme.typography.titleLarge
+            )
             Spacer(Modifier.height(8.dp))
+            TimeRow(time) { time = it }
+            Spacer(Modifier.height(12.dp))
+            if (basal) {
+                // Uebliche Dosen als Schnellwahl.
+                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    t.basalMorning?.let { d -> FilterChip(selected = units == d, onClick = { units = d; unitsKey++ }, label = { Text("morgens ${num(d)} IE") }) }
+                    t.basalEvening?.let { d -> FilterChip(selected = units == d, onClick = { units = d; unitsKey++ }, label = { Text("abends ${num(d)} IE") }) }
+                }
+            } else if (suggestion != null && suggestion.lines.isNotEmpty()) {
+                SuggestionBlock(suggestion, t.penStep) { units = it; unitsKey++ }
+                Spacer(Modifier.height(8.dp))
+            }
+            androidx.compose.runtime.key(unitsKey) {
+                NumberField("Gespritzt", units, { units = it }, Modifier.fillMaxWidth(), "IE")
+            }
+            if (!basal) {
+                val active = t.bolusCurve().active(journal.doses.filter { it.id != edit.dose.id }, time)
+                if (active > 0.05) Text("Noch aktiv aus früheren Gaben: ${num(active)} IE", style = MaterialTheme.typography.bodySmall)
+                if (edit.dose.mealId.isEmpty()) {
+                    val glucoseSettings by vm.glucoseSettings.collectAsStateWithLifecycle()
+                    val unit = glucoseSettings.unit
+                    val corrSummary by produceState<Pair<Int, Double>?>(null, journal.doses.size, journal.meals.size) {
+                        value = vm.recentCorrectionSummary()
+                    }
+                    corrSummary?.let { (n, cf) ->
+                        val cfTxt = if (unit == GlucoseUnit.MMOL_L) {
+                            "${String.format(Locale.GERMANY, "%.1f", cf / 18.0182)} mmol/L"
+                        } else {
+                            "${cf.roundToInt()} mg/dL"
+                        }
+                        Text(
+                            "Auswertung ($n ruhige Korrekturen): Ø −$cfTxt je 1 IE.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+            OutlinedTextField(value = note, onValueChange = { note = it }, singleLine = true, modifier = Modifier.fillMaxWidth(), label = { Text("Notiz") })
+            Spacer(Modifier.height(16.dp))
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                val u = units
+                Button(enabled = u != null && u > 0.0, onClick = {
+                    if (u != null) vm.saveDose(edit.dose.copy(time = time, units = u, note = note, calculated = suggestion?.total ?: edit.dose.calculated))
+                    onDone(true)
+                }) { Text("Speichern") }
+                OutlinedButton(onClick = { onDone(false) }) { Text("Abbrechen") }
+                if (!edit.isNew) TextButton(onClick = { confirmDelete = true }) {
+                    Text("Löschen", color = MaterialTheme.colorScheme.error)
+                }
+            }
+            Spacer(Modifier.height(24.dp))
         }
-        androidx.compose.runtime.key(unitsKey) {
-            NumberField("Gespritzt", units, { units = it }, Modifier.fillMaxWidth(), "IE")
-        }
-        if (!basal) {
-            val active = t.bolusCurve().active(journal.doses.filter { it.id != edit.dose.id }, time)
-            if (active > 0.05) Text("Noch aktiv aus früheren Gaben: ${num(active)} IE", style = MaterialTheme.typography.bodySmall)
-        }
-        Spacer(Modifier.height(8.dp))
-        OutlinedTextField(value = note, onValueChange = { note = it }, singleLine = true, modifier = Modifier.fillMaxWidth(), label = { Text("Notiz") })
-        Spacer(Modifier.height(16.dp))
-        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            val u = units
-            Button(enabled = u != null && u > 0.0, onClick = {
-                if (u != null) vm.saveDose(edit.dose.copy(time = time, units = u, note = note, calculated = suggestion?.total ?: edit.dose.calculated))
-                onDone()
-            }) { Text("Speichern") }
-            OutlinedButton(onClick = onDone) { Text("Abbrechen") }
-            if (!edit.isNew) TextButton(onClick = { vm.deleteDose(edit.dose.id); onDone() }) { Text("Löschen") }
-        }
+    }
+    if (confirmDelete) {
+        AlertDialog(
+            onDismissRequest = { confirmDelete = false },
+            title = { Text("Gabe löschen?") },
+            text = { Text("${if (basal) "Basal" else "Bolus"} (${num(edit.dose.units)} IE) endgültig entfernen?") },
+            confirmButton = {
+                TextButton(onClick = { confirmDelete = false; vm.deleteDose(edit.dose.id); onDone(true) }) {
+                    Text("Löschen", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text("Abbrechen") } }
+        )
     }
 }
 
@@ -685,29 +580,61 @@ internal fun DoseEditor(vm: JournalViewModel, journal: Journal, edit: Editing.Do
 @Composable
 internal fun TemplateEditor(vm: JournalViewModel, journal: Journal, edit: Editing.TemplateEdit, onDone: () -> Unit) {
     BackHandler(onBack = onDone)
-    var name by remember { mutableStateOf(edit.template.name) }
-    var items by remember { mutableStateOf(edit.template.items) }
-    var tags by remember { mutableStateOf(edit.template.tags) }
-    var favorite by remember { mutableStateOf(edit.template.favorite) }
-    Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(16.dp)) {
-        Text(if (edit.isNew) "Neues Gericht" else "Gericht bearbeiten", style = MaterialTheme.typography.titleLarge)
-        Spacer(Modifier.height(8.dp))
-        OutlinedTextField(value = name, onValueChange = { name = it }, singleLine = true, modifier = Modifier.fillMaxWidth(), label = { Text("Name") })
-        SectionTitle("Passt zu (mehrere möglich)")
-        TagChips(tags) { tags = tags.toggled(it) }
-        FilterChip(selected = favorite, onClick = { favorite = !favorite }, label = { Text(if (favorite) "★ Favorit – steht auf dem Start" else "☆ Kein Favorit – steht nicht auf dem Start") })
-        SectionTitle("Positionen (Standardmengen)")
-        ItemsEditor(vm, journal, items) { items = it }
-        Spacer(Modifier.height(8.dp))
-        Text("Summe: ${num(items.sumOf { it.carbs })} g KH", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-        Spacer(Modifier.height(16.dp))
-        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Button(enabled = name.isNotBlank() && items.isNotEmpty(), onClick = {
-                vm.saveTemplate(edit.template.copy(name = name.trim(), items = items, tags = tags, favorite = favorite))
-                onDone()
-            }) { Text("Speichern") }
-            OutlinedButton(onClick = onDone) { Text("Abbrechen") }
-            if (!edit.isNew) TextButton(onClick = { vm.deleteTemplate(edit.template.id); onDone() }) { Text("Löschen") }
+    var name by remember(edit.template.id) { mutableStateOf(edit.template.name) }
+    var items by remember(edit.template.id) { mutableStateOf(edit.template.items) }
+    var tags by remember(edit.template.id) { mutableStateOf(edit.template.tags) }
+    var favorite by remember(edit.template.id) { mutableStateOf(edit.template.favorite) }
+    var confirmDelete by remember(edit.template.id) { mutableStateOf(false) }
+    val canSave = name.isNotBlank() && items.isNotEmpty()
+    fun saveAndClose() {
+        if (!canSave) return
+        vm.saveTemplate(edit.template.copy(name = name.trim(), items = items, tags = tags, favorite = favorite))
+        onDone()
+    }
+
+    Column(Modifier.fillMaxSize()) {
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            TextButton(onClick = onDone) { Text("‹ Zurück") }
+            Text(
+                if (edit.isNew) "Neues Gericht" else "Gericht bearbeiten",
+                style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold,
+                modifier = Modifier.weight(1f).padding(horizontal = 4.dp), maxLines = 1
+            )
+            Button(enabled = canSave, onClick = { saveAndClose() }) { Text("Speichern") }
         }
+        HorizontalDivider()
+        Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()).padding(16.dp)) {
+            OutlinedTextField(value = name, onValueChange = { name = it }, singleLine = true, modifier = Modifier.fillMaxWidth(), label = { Text("Name") })
+            SectionTitle("Passt zu (mehrere möglich)")
+            TagChips(tags) { tags = tags.toggled(it) }
+            FilterChip(selected = favorite, onClick = { favorite = !favorite }, label = { Text(if (favorite) "★ Favorit – steht auf dem Start" else "☆ Kein Favorit – steht nicht auf dem Start") })
+            SectionTitle("Positionen (Standardmengen)")
+            ItemsEditor(vm, journal, items) { items = it }
+            Spacer(Modifier.height(8.dp))
+            Text("Summe: ${num(items.sumOf { it.carbs })} g KH", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+            if (!edit.isNew) {
+                Spacer(Modifier.height(12.dp))
+                TextButton(onClick = { confirmDelete = true }) {
+                    Text("Gericht löschen", color = MaterialTheme.colorScheme.error)
+                }
+            }
+            Spacer(Modifier.height(24.dp))
+        }
+    }
+    if (confirmDelete) {
+        AlertDialog(
+            onDismissRequest = { confirmDelete = false },
+            title = { Text("Gericht löschen?") },
+            text = { Text("„${name.ifBlank { edit.template.name }}“ aus den Vorlagen entfernen? Alte Mahlzeiten bleiben erhalten.") },
+            confirmButton = {
+                TextButton(onClick = { confirmDelete = false; vm.deleteTemplate(edit.template.id); onDone() }) {
+                    Text("Löschen", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text("Abbrechen") } }
+        )
     }
 }

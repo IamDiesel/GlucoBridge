@@ -103,4 +103,55 @@ class FoodMatchTest {
         assertEquals("", PhotoAnswer.result("Apfel; 150").dish)
         assertEquals("Linsensuppe", PhotoAnswer.dish("**Gericht:** Linsensuppe."))
     }
+
+    @Test fun adjective_noun_does_not_misfire_and_baseOf_handles_leading_state() {
+        val drinks = listOf(BlsFood("T1", "Grüner Tee (Getränk)", 0.0), BlsFood("G9", "Rote Grütze", 15.0))
+        assertNull(FoodMatcher.match("Grüner Salat", null, emptyList(), drinks).best)
+        assertNull(FoodMatcher.match("Rote Paprika", null, emptyList(), drinks).best)
+
+        assertEquals("reis", FoodMatcher.baseOf("Gekochter Reis"))
+        assertEquals("Reis poliert, roh", FoodMatcher.sibling("Gekochter Reis", bls)?.name)
+    }
+
+    @Test fun cook_rank_inflected_and_many_compounds_do_not_crowd_out_best() {
+        val potatoes = listOf(BlsFood("K1", "Kartoffeln frittierte", 28.0), BlsFood("K2", "Kartoffeln gekochte", 15.0))
+        assertEquals("Kartoffeln gekochte", FoodMatcher.match("Kartoffeln", true, emptyList(), potatoes).best?.food?.name)
+
+        val riceList = (1..30).map { BlsFood("RK$it", "Reiskuchen Sorte $it", 80.0) } + BlsFood("R2", "Reis poliert, gekocht", 26.0)
+        assertEquals("Reis poliert, gekocht", FoodMatcher.match("Reis", true, emptyList(), riceList).best?.food?.name)
+    }
+
+    @Test fun default_portions_and_synonyms_for_bls() {
+        assertEquals(150.0, DefaultPortions.gramsFor("Apfel roh")!!, 1e-9)
+        assertEquals(250.0, DefaultPortions.gramsFor("Apfelsaft")!!, 1e-9)
+        assertNull(DefaultPortions.gramsFor("Eisbergsalat"))
+        assertNull(DefaultPortions.gramsFor("Weintraube roh"))
+        assertEquals(180.0, DefaultPortions.gramsFor("Reis poliert, gekocht")!!, 1e-9)
+        assertNull(DefaultPortions.gramsFor("Reis poliert, roh"))
+
+        val saladItem = FoodMatcher.itemFor(RecognizedFood("Eisbergsalat", null), emptyList(), listOf(BlsFood("E1", "Eisbergsalat roh", 1.5)))
+        assertEquals(100.0, saladItem.grams, 1e-9)
+        val appleItem = FoodMatcher.itemFor(RecognizedFood("Apfel", null), emptyList(), listOf(BlsFood("A1", "Apfel roh", 11.4)))
+        assertEquals(150.0, appleItem.grams, 1e-9)
+
+        val fries = listOf(BlsFood("P1", "Kartoffel frittiert", 32.0))
+        assertEquals("Kartoffel frittiert", FoodMatcher.match("Pommes", true, emptyList(), fries).best?.food?.name)
+    }
+
+    @Test fun favorites_search_matches_dish_ingredients() {
+        val tpl = MealTemplate(
+            "t1", "Mein Frühstück",
+            listOf(MealItem("Haferflocken", 50.0, 58.0), MealItem("Heidelbeeren", 80.0, 9.0)),
+            favorite = true
+        )
+        val hits = Favorites.search(Journal(templates = listOf(tpl)), "Heidelbeeren", null)
+        assertEquals(listOf("Mein Frühstück"), hits.map { it.name })
+    }
+
+    @Test fun own_food_with_leading_prep_still_wins_exact_query() {
+        val myOwn = listOf(Food("fr1", "Gekochter Reis", 26.0, uses = 2)) + own
+        val m = FoodMatcher.match("Reis", true, myOwn, bls)
+        assertTrue(m.best!!.own)
+        assertEquals("fr1", m.best!!.food.id)
+    }
 }

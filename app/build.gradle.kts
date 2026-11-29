@@ -88,6 +88,7 @@ dependencies {
     // --- Export: Health Connect + HTTP (Nightscout) ---
     implementation(libs.androidx.health.connect)
     implementation(libs.okhttp)
+    implementation(libs.kotlinx.serialization.json)
 
     // --- Persistenz: Verlauf (Room, KSP) ---
     implementation(libs.androidx.room.runtime)

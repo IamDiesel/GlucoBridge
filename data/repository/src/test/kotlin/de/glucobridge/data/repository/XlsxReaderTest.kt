@@ -1,7 +1,11 @@
 package de.glucobridge.data.repository
 
+import de.glucobridge.domain.BlsFood
+import de.glucobridge.domain.Food
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayInputStream
@@ -135,5 +139,129 @@ class XlsxReaderTest {
     @Test fun recognises_zip() {
         assertTrue(XlsxReader.isZip(xlsx("<worksheet/>", null)))
         assertFalse(XlsxReader.isZip("Glukose".toByteArray()))
+    }
+
+    @Test fun prefers_numerically_lowest_worksheet_over_lexicographic() {
+        val out = ByteArrayOutputStream()
+        ZipOutputStream(out).use { zip ->
+            zip.putNextEntry(ZipEntry("xl/worksheets/sheet10.xml"))
+            zip.write("""<worksheet><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Zehntes</t></is></c></row></sheetData></worksheet>""".toByteArray(Charsets.UTF_8))
+            zip.closeEntry()
+            zip.putNextEntry(ZipEntry("xl/worksheets/sheet2.xml"))
+            zip.write("""<worksheet><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Zweites</t></is></c></row></sheetData></worksheet>""".toByteArray(Charsets.UTF_8))
+            zip.closeEntry()
+        }
+        val bytes = out.toByteArray()
+        assertEquals(listOf(listOf("Zweites")), XlsxReader.firstSheet(ByteArrayInputStream(bytes)))
+        val streamed = ArrayList<List<String>>()
+        XlsxReader.streamFirstSheet({ ByteArrayInputStream(bytes) }) { streamed.add(it) }
+        assertEquals(listOf(listOf("Zweites")), streamed)
+    }
+
+    @Test fun bls_store_saves_indexes_searches_and_clears() = runBlocking {
+        val dir = File(System.getProperty("java.io.tmpdir"), "gb_blsstore_" + System.nanoTime()).apply { mkdirs() }
+        try {
+            val store = BlsStore(dir)
+            val entries = listOf(
+                BlsFood("F1", "Apfel roh", 11.4, fiberPer100g = 2.0, sugarPer100g = 10.3),
+                BlsFood("R1", "Reis poliert, gekocht", 26.0)
+            )
+            store.save(entries)
+            val reopened = BlsStore(dir)
+            assertEquals(2, reopened.foods().size)
+            assertEquals(2, reopened.index().entries.size)
+            assertEquals("F1", reopened.search("Äpfel").single().code)
+            reopened.clear()
+            assertTrue(reopened.foods().isEmpty())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun photo_alias_store_persists_aliases() = runBlocking {
+        val dir = File(System.getProperty("java.io.tmpdir"), "gb_aliasstore_" + System.nanoTime()).apply { mkdirs() }
+        try {
+            PhotoAliasStore(dir).remember("Nudeln", Food("id-42", "Vollkornspaghetti", 65.0))
+            val hit = PhotoAliasStore(dir).lookup("nudeln")!!
+            assertEquals("id-42", hit.foodId)
+            assertEquals("Vollkornspaghetti", hit.name)
+            assertNull(PhotoAliasStore(dir).lookup("unbekannt"))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun streams_multiple_sheets_and_parses_swiss_xlsx() {
+        assertEquals(
+            "https://naehrwertdaten.ch/wp-content/uploads/2026/07/Schweizer_Nahrwertdatenbank.xlsx",
+            SwissFile.findLink("""<a href="/wp-content/uploads/2026/07/Schweizer_Nahrwertdatenbank.xlsx">Download</a>""")
+        )
+        val shared = "<sst>" +
+            "<si><t>ID</t></si><si><t>Name</t></si><si><t>Synonyme</t></si>" +
+            "<si><t>Kohlenhydrate, verfügbar (g)</t></si><si><t>Agavensirup</t></si>" +
+            "<si><t>Agavendicksaft</t></si><si><t>Zweifel Chips</t></si></sst>"
+        val sheet1 = "<worksheet><sheetData>" +
+            "<row r=\"1\"><c r=\"A1\" t=\"s\"><v>0</v></c><c r=\"B1\" t=\"s\"><v>1</v></c><c r=\"C1\" t=\"s\"><v>2</v></c><c r=\"D1\" t=\"s\"><v>3</v></c></row>" +
+            "<row r=\"2\"><c r=\"A2\" t=\"inlineStr\"><is><t>10536</t></is></c><c r=\"B2\" t=\"s\"><v>4</v></c><c r=\"C2\" t=\"s\"><v>5</v></c><c r=\"D2\"><v>75</v></c></row>" +
+            "</sheetData></worksheet>"
+        val sheet2 = "<worksheet><sheetData>" +
+            "<row r=\"1\"><c r=\"A1\" t=\"s\"><v>0</v></c><c r=\"B1\" t=\"s\"><v>1</v></c><c r=\"D1\" t=\"s\"><v>3</v></c></row>" +
+            "<row r=\"2\"><c r=\"A2\" t=\"inlineStr\"><is><t>538</t></is></c><c r=\"B2\" t=\"s\"><v>6</v></c><c r=\"D2\"><v>52</v></c></row>" +
+            "</sheetData></worksheet>"
+        val dir = File(System.getProperty("java.io.tmpdir"), "gb_swiss_" + System.nanoTime()).apply { mkdirs() }
+        try {
+            val file = File(dir, "swiss.xlsx")
+            ZipOutputStream(file.outputStream()).use { zip ->
+                zip.putNextEntry(ZipEntry("xl/worksheets/sheet1.xml")); zip.write(sheet1.toByteArray(Charsets.UTF_8)); zip.closeEntry()
+                zip.putNextEntry(ZipEntry("xl/worksheets/sheet2.xml")); zip.write(sheet2.toByteArray(Charsets.UTF_8)); zip.closeEntry()
+                zip.putNextEntry(ZipEntry("xl/sharedStrings.xml")); zip.write(shared.toByteArray(Charsets.UTF_8)); zip.closeEntry()
+            }
+            val parsed = SwissFile.parse(file)
+            assertEquals(listOf("CH10536", "CH538"), parsed.foods.map { it.code })
+            assertTrue(parsed.foods.all { it.origin == de.glucobridge.domain.FoodSource.SWISS })
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun bls_store_combines_bls_and_swiss_deduped() = runBlocking {
+        val dir = File(System.getProperty("java.io.tmpdir"), "gb_comb_" + System.nanoTime()).apply { mkdirs() }
+        try {
+            val store = BlsStore(dir)
+            store.save(listOf(BlsFood("F1", "Apfel roh", 11.4)))
+            store.saveSwiss(
+                listOf(
+                    BlsFood("CH1", "Apfel, roh", 11.4, synonyms = "Tafelapfel"),
+                    BlsFood("CH2", "Birne roh", 12.4)
+                )
+            )
+            val reopened = BlsStore(dir)
+            assertEquals(1, reopened.blsCount())
+            assertEquals(2, reopened.swissCount())
+            assertEquals(2, reopened.foods().size)
+            assertEquals("Apfel roh", reopened.search("Tafelapfel").single().name)
+            reopened.clearSwiss()
+            assertEquals(1, reopened.foods().size)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun journal_repository_deduplicates_foods_and_remaps_meals_and_templates() = runBlocking {
+        val f1 = Food("f1", "Apfel, roh", 11.4, source = de.glucobridge.domain.FoodSource.OWN, uses = 1)
+        val f2 = Food("f2", "Apfel roh", 11.4, source = de.glucobridge.domain.FoodSource.BLS, favorite = true, uses = 2)
+        val item = de.glucobridge.domain.MealItem("Apfel, roh", 150.0, 11.4, "f1")
+        val j = de.glucobridge.domain.Journal(
+            foods = listOf(f1, f2),
+            meals = listOf(de.glucobridge.domain.Meal("m1", 1000L, listOf(item))),
+            templates = listOf(de.glucobridge.domain.MealTemplate("t1", "Apfel", listOf(item)))
+        )
+        val repo = JournalRepository(de.glucobridge.domain.MemoryJournalStore(j))
+        val removed = repo.deduplicateFoods()
+        assertEquals(1, removed)
+        val updated = repo.journal.value!!
+        assertEquals(1, updated.foods.size)
+        assertEquals("f2", updated.meals.single().items.single().foodId)
+        assertEquals("f2", updated.templates.single().items.single().foodId)
     }
 }

@@ -36,30 +36,44 @@ class ExportSettingsStore(context: Context) {
 
     fun load(): ExportSettings {
         val d = ExportSettings()
+        var nsUrl = secure.getString(K_NS_URL, null)
+        if (nsUrl == null) {
+            val legacy = prefs.getString(K_NS_URL, d.nightscoutUrl) ?: d.nightscoutUrl
+            if (legacy.isNotEmpty()) {
+                secure.edit().putString(K_NS_URL, legacy).apply()
+                prefs.edit().remove(K_NS_URL).apply()
+            }
+            nsUrl = legacy
+        }
         return ExportSettings(
             rangeHours = prefs.getInt(K_RANGE, d.rangeHours),
             customFromMs = prefs.getLong(K_FROM, d.customFromMs),
             customToMs = prefs.getLong(K_TO, d.customToMs),
             healthConnectEnabled = prefs.getBoolean(K_HC, d.healthConnectEnabled),
             nightscoutEnabled = prefs.getBoolean(K_NS, d.nightscoutEnabled),
-            nightscoutUrl = prefs.getString(K_NS_URL, d.nightscoutUrl) ?: d.nightscoutUrl
+            nightscoutUrl = nsUrl
         )
     }
 
     fun save(s: ExportSettings) {
+        secure.edit().putString(K_NS_URL, s.nightscoutUrl).apply()
         prefs.edit()
             .putInt(K_RANGE, s.rangeHours)
             .putLong(K_FROM, s.customFromMs)
             .putLong(K_TO, s.customToMs)
             .putBoolean(K_HC, s.healthConnectEnabled)
             .putBoolean(K_NS, s.nightscoutEnabled)
-            .putString(K_NS_URL, s.nightscoutUrl)
+            .remove(K_NS_URL)
             .apply()
     }
 
     var nightscoutSecret: String
         get() = secure.getString(K_NS_SECRET, "") ?: ""
         set(v) { secure.edit().putString(K_NS_SECRET, v).apply() }
+
+    var usdaApiKey: String
+        get() = secure.getString(K_USDA_KEY, "") ?: ""
+        set(v) { secure.edit().putString(K_USDA_KEY, v.trim()).apply() }
 
     private companion object {
         const val K_RANGE = "range_hours"
@@ -69,5 +83,6 @@ class ExportSettingsStore(context: Context) {
         const val K_NS = "ns_enabled"
         const val K_NS_URL = "ns_url"
         const val K_NS_SECRET = "ns_secret"
+        const val K_USDA_KEY = "usda_api_key"
     }
 }

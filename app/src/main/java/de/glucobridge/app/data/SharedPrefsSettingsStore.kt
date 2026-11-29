@@ -73,7 +73,8 @@ class SharedPrefsSettingsStore(context: Context) : SettingsStore {
                 .coerceIn(TrendConfig.EXTREME_RATE_MIN, TrendConfig.EXTREME_RATE_MAX),
             fastPollOnFall = prefs.getBoolean(K_FAST_FALL, d.fastPollOnFall),
             sensorCleanup = prefs.getBoolean(K_SENSOR_CLEANUP, d.sensorCleanup),
-            gapAlarmEnabled = prefs.getBoolean(K_GAP_ALARM, d.gapAlarmEnabled)
+            gapAlarmEnabled = prefs.getBoolean(K_GAP_ALARM, d.gapAlarmEnabled),
+            dynamicColor = prefs.getBoolean(K_DYNAMIC_COLOR, d.dynamicColor)
         )
     }
 
@@ -128,6 +129,7 @@ class SharedPrefsSettingsStore(context: Context) : SettingsStore {
             .putBoolean(K_FAST_FALL, settings.fastPollOnFall)
             .putBoolean(K_SENSOR_CLEANUP, settings.sensorCleanup)
             .putBoolean(K_GAP_ALARM, settings.gapAlarmEnabled)
+            .putBoolean(K_DYNAMIC_COLOR, settings.dynamicColor)
             .apply()
     }
 
@@ -181,5 +183,6 @@ class SharedPrefsSettingsStore(context: Context) : SettingsStore {
         const val K_FAST_FALL = "fast_poll_on_fall"
         const val K_SENSOR_CLEANUP = "sensor_cleanup"
         const val K_GAP_ALARM = "gap_alarm_enabled"
+        const val K_DYNAMIC_COLOR = "dynamic_color"
     }
 }

@@ -34,9 +34,9 @@ internal fun ActivityDialog(
     event: ActivityEvent, isNew: Boolean,
     onSave: (ActivityEvent) -> Unit, onDelete: () -> Unit, onDismiss: () -> Unit
 ) {
-    var type by remember { mutableStateOf(event.type) }
-    var start by remember { mutableStateOf(event.start) }
-    var minutes by remember { mutableStateOf<Double?>(if (event.end > event.start) (event.end - event.start) / 60_000.0 else null) }
+    var type by remember(event.id) { mutableStateOf(event.type) }
+    var start by remember(event.id) { mutableStateOf(event.start) }
+    var minutes by remember(event.id) { mutableStateOf<Double?>(if (event.end > event.start) (event.end - event.start) / 60_000.0 else null) }
     val m = minutes
     // Ein laufender Eintrag der Uhr darf ohne Dauer bleiben - die Uhr beendet ihn.
     val valid = type.isNotBlank() && (m == null && event.ongoing && !isNew || m != null && m > 0.0 && m <= 24 * 60)

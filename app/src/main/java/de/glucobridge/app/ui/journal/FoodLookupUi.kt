@@ -13,84 +13,193 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import de.glucobridge.app.data.FoodLookup
 import de.glucobridge.domain.Food
-import kotlinx.coroutines.CoroutineScope
+import de.glucobridge.domain.label
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.net.URLEncoder
 
 /**
- * Lebensmittel von aussen holen, zum Suchtext [query]:
- *  - Bundeslebensmittelschluessel (falls eingelesen): sofort, ohne Internet, ohne Knopf;
- *  - Strichcode scannen oder verpackte Produkte online suchen (Open Food Facts);
- *  - im Browser bei Google nachsehen (der Wert wird dann von Hand eingetragen).
- * Ein gewaehlter Treffer landet in der eigenen Datenbank und wird ueber [onFood] gemeldet. Ein Strichcode,
- * der schon in der eigenen Datenbank steht, wird ohne Abfrage beantwortet.
+ * Einheitliche Suche ueber alle aktivierten Datenbanken zum Suchtext [query]:
+ *  - lokale Referenztabellen (BLS 4.0 + Schweizer DB), sofort ohne Internet;
+ *  - Strichcode-Scan (Open Food Facts, eigener Bestand) lifecycle-sicher im ViewModel;
+ *  - Smart-Hybrid Online-Suche (Cache sofort; automatisch bei < 3 Offline-Treffern, sonst auf Tippen/Suchen);
+ *  - im Browser bei Google nachsehen.
+ * Gewaehlte Treffer werden erst beim Speichern uebernommen; die Online-Trefferliste bleibt beim Abbrechen erhalten.
  */
 @Composable
-internal fun FoodLookupBar(vm: JournalViewModel, query: String, showScan: Boolean = true, showBls: Boolean = true, onFood: (Food) -> Unit) {
+internal fun FoodLookupBar(
+    vm: JournalViewModel,
+    query: String,
+    showScan: Boolean = true,
+    showBls: Boolean = true,
+    autoOnline: Boolean = false,
+    ownMatchCount: Int = 0,
+    searchTriggerSeq: Int = 0,
+    scanTarget: String = "lookup_bar",
+    onFood: (Food) -> Unit
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val small = MaterialTheme.typography.bodySmall
     val muted = MaterialTheme.colorScheme.onSurfaceVariant
+    val journal by vm.journal.collectAsStateWithLifecycle()
+    val blsUi by vm.blsUi.collectAsStateWithLifecycle()
+    val swissUi by vm.swissUi.collectAsStateWithLifecycle()
+    val scanUi by vm.scanUi.collectAsStateWithLifecycle()
+    val usdaEnabled = journal?.therapy?.usdaEnabled ?: true
+    var searchJob by remember { mutableStateOf<Job?>(null) }
     var busy by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf<String?>(null) }
     var results by remember { mutableStateOf<List<Food>?>(null) }
+    var fromCache by remember { mutableStateOf(false) }
     val q = query.trim()
+    val latestQuery by rememberUpdatedState(q)
 
-    // Bundeslebensmittelschluessel zuerst: Unverpacktes und Gerichte, auch gekocht/gebraten - ohne Internet.
-    val blsHits by produceState<List<Food>?>(null, q) { value = if (q.length >= 3) vm.searchBls(q) else emptyList() }
-    val blsCount by produceState(-1) { value = vm.blsCount() }
-    if (showBls && q.length >= 3) {
-        val hits = blsHits
-        when {
-            blsCount == 0 -> Text(
-                "Unverpacktes wie Obst, Brot oder Gerichte steht im Bundeslebensmittelschlüssel – einmal einlesen unter " +
-                    "Einstellungen, dann erscheint es hier ohne Internet. Die Online-Suche kennt nur verpackte Produkte.",
-                style = small, color = muted
-            )
-            hits != null && hits.isNotEmpty() -> {
-                Text("Bundeslebensmittelschlüssel – Durchschnittswerte, ohne Internet:", style = small, color = muted)
-                hits.forEach { food ->
-                    ListRow(food.name, "", "${num(food.carbsPer100g)} /100 g") { scope.launch { onFood(vm.adoptFood(food)) } }
-                    HorizontalDivider()
+    fun launchOnlineSearch(forceRefresh: Boolean) {
+        val targetQuery = q
+        if (targetQuery.length < 3) return
+        searchJob?.cancel()
+        busy = true
+        message = null
+        fromCache = false
+        searchJob = scope.launch {
+            try {
+                val wasCached = !forceRefresh && vm.cachedOnlineSearch(targetQuery) != null
+                val found = vm.searchOnline(targetQuery, forceRefresh = forceRefresh)
+                if (latestQuery == targetQuery) {
+                    results = found
+                    fromCache = wasCached
+                    if (found.isEmpty()) message = "Online nichts zu „$targetQuery“ gefunden."
                 }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                if (latestQuery == targetQuery) {
+                    message = "Suche fehlgeschlagen: ${e.message ?: "keine Verbindung"}"
+                }
+            } finally {
+                if (latestQuery == targetQuery) busy = false
             }
-            hits != null && blsCount > 0 -> Text("Im Bundeslebensmittelschlüssel steht nichts zu „$q“.", style = small, color = muted)
         }
     }
 
+    LaunchedEffect(q, usdaEnabled) {
+        searchJob?.cancel()
+        searchJob = null
+        busy = false
+        message = null
+        if (scanUi.target == scanTarget && !scanUi.busy) vm.clearScanMessage()
+        if (q.length >= 3) {
+            val cached = vm.cachedOnlineSearch(q)
+            if (cached != null) {
+                results = cached
+                fromCache = true
+                if (cached.isEmpty()) message = "Online nichts zu „$q“ gefunden."
+            } else {
+                results = null
+                fromCache = false
+            }
+        } else {
+            results = null
+            fromCache = false
+        }
+    }
+    LaunchedEffect(scanUi.seq) {
+        val food = scanUi.food
+        if (food != null && scanUi.target == scanTarget) {
+            vm.consumeScanResult()
+            onFood(food)
+        }
+    }
+
+    // Lokale Referenztabellen (BLS + Schweizer DB): ohne Internet, ohne Knopf.
+    val refHits by produceState<List<Food>?>(null, q, blsUi.count, swissUi.count) {
+        if (q.length >= 3) {
+            value = null
+            delay(200)
+            value = vm.searchBls(q)
+        } else {
+            value = emptyList()
+        }
+    }
+    val refCount by produceState(-1, blsUi.count, swissUi.count) { value = vm.blsCount() }
+    val offlineTotal = ownMatchCount + (if (showBls) refHits?.size ?: 0 else 0)
+
+    // Smart-Hybrid: bei weniger als 3 Offline-Treffern nach kurzer Tipp-Pause automatisch online suchen.
+    LaunchedEffect(q, autoOnline, refHits, ownMatchCount, usdaEnabled) {
+        if (!autoOnline || q.length < 3 || results != null || busy || message != null) return@LaunchedEffect
+        if (showBls && refHits == null) return@LaunchedEffect
+        if (offlineTotal >= 3) return@LaunchedEffect
+        delay(450)
+        if (q.length >= 3 && results == null && !busy && message == null) {
+            launchOnlineSearch(forceRefresh = false)
+        }
+    }
+    LaunchedEffect(searchTriggerSeq) {
+        if (searchTriggerSeq > 0 && q.length >= 3) {
+            launchOnlineSearch(forceRefresh = false)
+        }
+    }
+
+    if (showBls && q.length >= 3) {
+        val hits = refHits
+        when {
+            refCount == 0 -> Text(
+                "Tipp: Unter Tagebuch → Einstellungen lassen sich BLS 4.0 (DE) und Schweizer Nährwertdatenbank (BLV) offline laden.",
+                style = small, color = muted
+            )
+            hits != null && hits.isNotEmpty() -> {
+                Text("Offline-Referenz (BLS / Schweizer DB):", style = small, color = muted)
+                hits.forEach { food ->
+                    ListRow(food.name, food.source.label(), "${num(food.carbsPer100g)} /100 g") { onFood(food) }
+                    HorizontalDivider()
+                }
+            }
+            hits != null && refCount > 0 -> Text("In BLS / Schweizer DB steht nichts zu „$q“.", style = small, color = muted)
+        }
+    }
+
+    val scanBusy = scanUi.busy
     Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         if (showScan) {
-            OutlinedButton(enabled = !busy, onClick = {
+            OutlinedButton(enabled = !busy && !scanBusy, onClick = {
                 message = null
                 results = null
-                scanFood(context, scope, vm, onFood, onMessage = { message = it })
+                fromCache = false
+                scanFood(context, vm, scanTarget)
             }) { Text("Strichcode scannen") }
         }
         if (q.length >= 3) {
-            OutlinedButton(enabled = !busy, onClick = {
-                scope.launch {
-                    busy = true
-                    message = null
-                    runCatching { vm.searchOnline(q) }
-                        .onSuccess { found ->
-                            results = found
-                            if (found.isEmpty()) message = "Bei den verpackten Produkten nichts zu „$q“ gefunden."
-                        }
-                        .onFailure { message = "Suche fehlgeschlagen: ${it.message ?: "keine Verbindung"}" }
-                    busy = false
+            if (results == null) {
+                val onlineLabel = when {
+                    autoOnline && offlineTotal >= 3 -> "Auch online suchen"
+                    usdaEnabled -> "Online suchen (OFF & USDA)"
+                    else -> "Verpacktes online suchen"
                 }
-            }) { Text("Verpacktes online suchen") }
+                OutlinedButton(enabled = !busy && !scanBusy, onClick = { launchOnlineSearch(forceRefresh = false) }) {
+                    Text(onlineLabel)
+                }
+            } else {
+                OutlinedButton(enabled = !busy && !scanBusy, onClick = { launchOnlineSearch(forceRefresh = true) }) {
+                    Text("Neu laden")
+                }
+            }
             // Oeffnet nur den Browser mit der Suche; uebernommen wird nichts - der Wert wird von Hand eingetragen.
             OutlinedButton(onClick = {
                 val url = "https://www.google.com/search?q=" + URLEncoder.encode("$q kohlenhydrate pro 100 g", "UTF-8")
@@ -99,47 +208,37 @@ internal fun FoodLookupBar(vm: JournalViewModel, query: String, showScan: Boolea
             }) { Text("Bei Google nachsehen") }
         }
     }
-    if (busy) Text("Frage Open Food Facts …", style = small, color = muted)
-    message?.let { Text(it, style = small, color = MaterialTheme.colorScheme.error) }
+    if (busy) Text("Frage Online-Datenbanken …", style = small, color = muted)
+    if (scanUi.busy && scanUi.target == scanTarget) Text("Frage Strichcode ab …", style = small, color = muted)
+    val err = message ?: if (scanUi.target == scanTarget && !scanUi.busy) scanUi.message else null
+    err?.let { Text(it, style = small, color = MaterialTheme.colorScheme.error) }
+    val scanInfo = if (scanUi.target == scanTarget && !scanUi.busy) scanUi.info else null
+    scanInfo?.let { Text(it, style = small, color = muted) }
     results?.takeIf { it.isNotEmpty() }?.let { found ->
+        val srcNote = if (usdaEnabled) "Online-Treffer (Open Food Facts & USDA) – Angaben bitte prüfen"
+        else "Open Food Facts – Angaben pflegen Freiwillige, bitte mit der Packung vergleichen"
         Text(
-            "Verpackte Produkte von Open Food Facts – die Angaben pflegen Freiwillige, bitte mit der Packung vergleichen.",
+            srcNote + (if (fromCache) " · aus Cache." else "."),
             style = small, color = muted
         )
         found.forEach { food ->
-            ListRow(
-                food.name,
-                if (food.portionGrams > 0.0) "Portion ${num(food.portionGrams)} g" else "",
-                "${num(food.carbsPer100g)} /100 g"
-            ) {
-                scope.launch {
-                    val adopted = vm.adoptFood(food)
-                    results = null
-                    onFood(adopted)
-                }
+            val detail = listOfNotNull(
+                food.source.label(),
+                if (food.portionGrams > 0.0) "Portion ${num(food.portionGrams)} g" else null
+            ).joinToString(" · ")
+            ListRow(food.name, detail, "${num(food.carbsPer100g)} /100 g") {
+                onFood(food)
             }
             HorizontalDivider()
         }
     }
 }
 
-/**
- * Strichcode mit der Kamera lesen und das Lebensmittel dazu melden (aus der eigenen Datenbank oder von
- * Open Food Facts); [onMessage] bekommt, was nicht geklappt hat.
- */
-internal fun scanFood(context: Context, scope: CoroutineScope, vm: JournalViewModel, onFood: (Food) -> Unit, onMessage: (String) -> Unit) {
+/** Startet den Barcode-Scanner; die Abfrage selbst laeuft lifecycle-sicher im ViewModel. */
+internal fun scanFood(context: Context, vm: JournalViewModel, target: String) {
     FoodLookup.scan(
         context,
-        onCode = { code ->
-            scope.launch {
-                runCatching { vm.foodByBarcode(code) }
-                    .onSuccess { food ->
-                        if (food != null) onFood(food)
-                        else onMessage("Zum Strichcode $code steht bei Open Food Facts nichts oder die Kohlenhydrate fehlen dort. Bitte von Hand anlegen.")
-                    }
-                    .onFailure { onMessage("Abfrage fehlgeschlagen: ${it.message ?: "keine Verbindung"}") }
-            }
-        },
-        onError = onMessage
+        onCode = { code -> vm.lookupBarcodeAsync(code, target) },
+        onError = { msg -> vm.setScanMessage(msg, target) }
     )
 }

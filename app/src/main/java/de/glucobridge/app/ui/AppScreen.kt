@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.fillMaxSize
@@ -60,6 +61,8 @@ fun AppScreen(vm: GlucoseViewModel, journalVm: JournalViewModel) {
     BackgroundServiceController(vm)
     LaunchedEffect(loggedOut) { if (loggedOut) { showSettings = false; area = 0 } }
     val inJournal = area == 1 && !showSettings && !loggedOut
+    BackHandler(enabled = showSettings) { showSettings = false }
+    BackHandler(enabled = inJournal) { area = 0 }
 
     Scaffold(
         modifier = Modifier.fillMaxSize(),

@@ -57,6 +57,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
@@ -374,7 +375,7 @@ private fun ValueView(
                     color = if (weakArrow) color.copy(alpha = 0.45f) else color
                 )
             }
-            Text("${unitLabel(settings.unit)} · ${ageLabel(s.reading.timestampEpochMillis)}", style = MaterialTheme.typography.titleMedium)
+            Text("${unitLabel(settings.unit)} · ${ageLabel(s.reading.timestampEpochMillis, now)}", style = MaterialTheme.typography.titleMedium)
             val info = s.trend
             if (inGap) {
                 // Keine neuen Werte: letzten Wert mit Alter zeigen und mit der Vorschau ueberbruecken.
@@ -638,6 +639,14 @@ private fun GlucoseChart(
     val lineColor = MaterialTheme.colorScheme.onSurface
     // Kurve im Zielbereich in der Akzentfarbe; ausserhalb faerbt sie sich in der Zonenfarbe.
     val accent = MaterialTheme.colorScheme.primary
+    val lowZoneColor = zoneColor(Zone.LOW)
+    val highZoneColor = zoneColor(Zone.HIGH)
+    val inRangeZoneColor = zoneColor(Zone.IN_RANGE)
+    fun zoneCol(z: Zone): Color = when (z) {
+        Zone.LOW -> lowZoneColor
+        Zone.HIGH -> highZoneColor
+        Zone.IN_RANGE -> inRangeZoneColor
+    }
     val surfaceColor = MaterialTheme.colorScheme.surface
     // Marken aus dem Tagebuch tragen dessen Farbton - so ist sichtbar, dass sie nicht vom Sensor stammen.
     val journalColor = MaterialTheme.colorScheme.tertiary
@@ -842,7 +851,7 @@ private fun GlucoseChart(
 
             // Alarmgrenzen (gestrichelt) - nur, wenn sie im dargestellten Wertebereich liegen
             val dash = PathEffect.dashPathEffect(floatArrayOf(12f, 10f), 0f)
-            listOf(alarmLowMgDl to Color(0xFFD32F2F), alarmHighMgDl to Color(0xFFF9A825)).forEach { (limit, c) ->
+            listOf(alarmLowMgDl to lowZoneColor, alarmHighMgDl to highZoneColor).forEach { (limit, c) ->
                 if (limit != null) {
                     val y = sy(limit.toFloat())
                     if (y in plotTop..plotBottom) {
@@ -914,13 +923,13 @@ private fun GlucoseChart(
                 val stroke = Stroke(width = 4f, cap = StrokeCap.Round, join = StrokeJoin.Round)
                 val topEdge = bandTop.coerceIn(plotTop, plotBottom)
                 val bottomEdge = bandBottom.coerceIn(plotTop, plotBottom)
-                clipRect(plotLeft, plotTop, plotRight, topEdge) { drawPath(curve, zoneColor(Zone.HIGH), style = stroke) }
+                clipRect(plotLeft, plotTop, plotRight, topEdge) { drawPath(curve, highZoneColor, style = stroke) }
                 clipRect(plotLeft, topEdge, plotRight, bottomEdge) { drawPath(curve, accent, style = stroke) }
-                clipRect(plotLeft, bottomEdge, plotRight, plotBottom) { drawPath(curve, zoneColor(Zone.LOW), style = stroke) }
+                clipRect(plotLeft, bottomEdge, plotRight, plotBottom) { drawPath(curve, lowZoneColor, style = stroke) }
 
                 fun colorOf(v: Int): Color = when (target.zoneFor(v)) {
-                    Zone.HIGH -> zoneColor(Zone.HIGH)
-                    Zone.LOW -> zoneColor(Zone.LOW)
+                    Zone.HIGH -> highZoneColor
+                    Zone.LOW -> lowZoneColor
                     Zone.IN_RANGE -> accent
                 }
                 val markPaint = Paint().apply {
@@ -989,7 +998,7 @@ private fun GlucoseChart(
                             for (k in mins.indices) lineTo(fx(mins[k]), sy(ex[k].toFloat()))
                         }
                         drawPath(
-                            exPath, zoneColor(Zone.LOW),
+                            exPath, lowZoneColor,
                             style = Stroke(
                                 width = 2.5f, cap = StrokeCap.Round,
                                 pathEffect = PathEffect.dashPathEffect(floatArrayOf(2f, 7f), 0f)
@@ -1096,7 +1105,7 @@ private fun GlucoseChart(
                 val p = pts[ci]
                 cursorX = sx(fracOf(ci))
                 cursorY = sy(p.valueMgDl.toFloat())
-                cursorColor = zoneColor(target.zoneFor(p.valueMgDl))
+                cursorColor = zoneCol(target.zoneFor(p.valueMgDl))
                 line1 = "${formatGlucose(p.valueMgDl, unit)} ${unitLabel(unit)}"
                 line2 = if (multiDay) "${fmtDate(p.timestampEpochMillis)} ${fmtTime(p.timestampEpochMillis)}"
                 else fmtTime(p.timestampEpochMillis)
@@ -1113,7 +1122,7 @@ private fun GlucoseChart(
                 val tk = fc.anchorTs + minutes * 60_000L
                 cursorX = sx((tk - t0).toFloat() / (tAxis1 - t0).toFloat())
                 cursorY = sy(fc.mid[k].toFloat())
-                cursorColor = zoneColor(target.zoneFor(fc.mid[k]))
+                cursorColor = zoneCol(target.zoneFor(fc.mid[k]))
                 line1 = "${formatGlucose(fc.mid[k], unit)} (${formatGlucose(fc.lo[k], unit)}–${formatGlucose(fc.hi[k], unit)})"
                 line2 = "in $minutes min · ${fmtTime(tk)}"
             }
@@ -1193,10 +1202,14 @@ private fun markLabel(m: ChartMark): String {
     return if (parts.isEmpty()) "•" else parts.joinToString(" · ")
 }
 
-internal fun zoneColor(zone: Zone): Color = when (zone) {
-    Zone.LOW -> Color(0xFFD32F2F)
-    Zone.HIGH -> Color(0xFFF9A825)
-    Zone.IN_RANGE -> Color(0xFF2E7D32)
+@Composable
+internal fun zoneColor(zone: Zone): Color {
+    val dark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
+    return when (zone) {
+        Zone.LOW -> if (dark) Color(0xFFEF5350) else Color(0xFFC62828)
+        Zone.HIGH -> if (dark) Color(0xFFFFCA28) else Color(0xFFC67C00)
+        Zone.IN_RANGE -> if (dark) Color(0xFF66BB6A) else Color(0xFF2E7D32)
+    }
 }
 
 private fun trendGlyph(t: Trend): String = when (t) {
@@ -1216,8 +1229,8 @@ private fun fmtDate(ms: Long): String =
 internal fun fmtTime(ms: Long): String =
     Instant.ofEpochMilli(ms).atZone(ZoneId.systemDefault()).format(HM)
 
-private fun ageLabel(timestampEpochMillis: Long): String {
-    val diffMin = (System.currentTimeMillis() - timestampEpochMillis) / 60_000L
+private fun ageLabel(timestampEpochMillis: Long, nowMillis: Long): String {
+    val diffMin = (nowMillis - timestampEpochMillis) / 60_000L
     return when {
         diffMin < 1 -> "gerade eben"
         diffMin == 1L -> "vor 1 min"

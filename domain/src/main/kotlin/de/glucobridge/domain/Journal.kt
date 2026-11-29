@@ -12,7 +12,17 @@ import kotlin.math.exp
 
 enum class DayPart(val label: String) { MORNING("morgens"), NOON("mittags"), EVENING("abends") }
 
-enum class FoodSource { OWN, BARCODE, BLS, PHOTO, IMPORT }
+enum class FoodSource { OWN, BARCODE, BLS, SWISS, USDA, PHOTO, IMPORT }
+
+fun FoodSource.label(): String = when (this) {
+    FoodSource.OWN -> "Eigenes"
+    FoodSource.BARCODE -> "Open Food Facts"
+    FoodSource.BLS -> "BLS"
+    FoodSource.SWISS -> "Schweizer DB"
+    FoodSource.USDA -> "USDA"
+    FoodSource.PHOTO -> "Foto"
+    FoodSource.IMPORT -> "Import"
+}
 
 /** Marke an einem Lebensmittel oder Gericht: wozu es passt. Mehrere moeglich; die ersten drei haengen an der Uhrzeit. */
 enum class MealTag(val label: String) {
@@ -25,7 +35,15 @@ enum class MealTag(val label: String) {
     }
 }
 
-/** Ein Lebensmittel der eigenen Datenbank. Naehrwerte je 100 g; [portionGrams] = uebliche Portion (0 = keine). */
+/** Wie der Umrechnungsfaktor roh -> gegart ermittelt wurde. */
+enum class CookFactorSource(val label: String) {
+    USER("selbst gewogen"),
+    PACKAGING("Packung"),
+    REFERENCE("Referenz"),
+    ESTIMATED("geschätzt")
+}
+
+/** Ein Lebensmittel der eigenen Datenbank. Naehrwerte je 100 g (Basis i. d. R. Packung/roh); [portionGrams] = uebliche Portion (0 = keine). */
 data class Food(
     val id: String,
     val name: String,
@@ -40,15 +58,45 @@ data class Food(
     val fatPer100g: Double? = null,
     val proteinPer100g: Double? = null,
     val kcalPer100g: Double? = null,
-    val tags: Set<MealTag> = emptySet()
-)
+    val tags: Set<MealTag> = emptySet(),
+    /** Zeitpunkt der letzten Online-Pruefung/Uebernahme (ms); 0 = noch nicht online geprueft. */
+    val verifiedAt: Long = 0L,
+    val sugarPer100g: Double? = null,
+    val fiberPer100g: Double? = null,
+    /** Gar-/Quellfaktor (Gewicht gegart / Gewicht roh, z. B. 2,4 fuer Nudeln). */
+    val cookFactor: Double? = null,
+    /** Zuletzt gewogenes Rohgewicht (g) als Referenz fuer den Nutzer. */
+    val cookRawGrams: Double? = null,
+    /** Zuletzt gewogenes gekochtes/zubereitetes Gewicht (g) als Referenz. */
+    val cookPreparedGrams: Double? = null,
+    /** Expliziter KH-Wert je 100 g im zubereiteten Zustand (z. B. Open Food Facts prepared), falls abweichend von Reinwasser-Skalierung. */
+    val preparedCarbsPer100g: Double? = null,
+    val cookFactorSource: CookFactorSource? = null,
+    /** Ob beim Auswaehlen dieses Lebensmittels direkt "gekocht" aktiv sein soll. */
+    val defaultCooked: Boolean = false,
+    /** Zwischengespeichertes Rohgewicht (g), bis nach dem Kochen das Endgewicht gewogen wird. */
+    val pendingRawGrams: Double? = null
+) {
+    /** KH je 100 g im gekochten/zubereiteten Zustand, falls Umrechnung oder Herstellerwert vorliegt. */
+    fun cookedCarbsPer100g(): Double? {
+        preparedCarbsPer100g?.takeIf { it.isFinite() && it in 0.0..100.0 }?.let { return it }
+        val cf = cookFactor?.takeIf { it.isFinite() && it in 0.2..8.0 } ?: return null
+        return (carbsPer100g / cf).coerceIn(0.0, 100.0)
+    }
+
+    fun hasCookConversion(): Boolean = cookedCarbsPer100g() != null
+
+    fun effectiveCarbsPer100g(cooked: Boolean): Double =
+        if (cooked) cookedCarbsPer100g() ?: carbsPer100g else carbsPer100g
+}
 
 /** Eine Position einer Mahlzeit. Werte sind kopiert - spaeteres Aendern des Lebensmittels aendert alte Eintraege nicht. */
 data class MealItem(
     val name: String,
     val grams: Double,
     val carbsPer100g: Double,
-    val foodId: String = ""
+    val foodId: String = "",
+    val cooked: Boolean = false
 ) {
     val carbs: Double get() = grams * carbsPer100g / 100.0
     /** Schnelleintrag "nur KH": Gramm = KH. */
@@ -79,12 +127,17 @@ data class Meal(
     val templateId: String = "",
     val note: String = "",
     val photo: String = "",
-    /** Fett, Eiweiss, Brennwert der ganzen Mahlzeit, falls bekannt (z. B. aus einem Import). */
+    /** Fett, Eiweiss, Brennwert, Zucker und Ballaststoffe der ganzen Mahlzeit, falls bekannt. */
     val fat: Double? = null,
     val protein: Double? = null,
-    val kcal: Double? = null
+    val kcal: Double? = null,
+    val sugar: Double? = null,
+    val fiber: Double? = null
 ) {
     val carbs: Double get() = items.sumOf { it.carbs }
+    /** Fett-Protein-Einheiten (FPE): (Fett * 9 + Eiweiss * 4) / 100 kcal. null, wenn weder Fett noch Eiweiss bekannt ist. */
+    val fpe: Double?
+        get() = if (fat != null || protein != null) ((fat ?: 0.0) * 9.0 + (protein ?: 0.0) * 4.0) / 100.0 else null
 }
 
 /** Gespeicherte Mahlzeit ("Fruehstueck") zum Wiederverwenden. */
@@ -156,7 +209,11 @@ data class TherapySettings(
     val basalMorning: Double? = null,
     val basalEvening: Double? = null,
     /** Mahlzeiten und Insulin als Marken im Glukose-Diagramm zeigen. */
-    val showInChart: Boolean = true
+    val showInChart: Boolean = true,
+    /** USDA FoodData Central bei der Online-Suche mit abfragen. */
+    val usdaEnabled: Boolean = true,
+    /** Mindestzahl ruhiger Faelle fuer eine Erfahrungskurve / Auswertung (1..20). */
+    val minQuietCases: Int = 3
 ) {
     /** Tageszeit zu einer Minute des Tages (0..1439). Abends reicht ueber Mitternacht bis zum Morgen. */
     fun dayPart(minuteOfDay: Int): DayPart = when {
@@ -229,8 +286,22 @@ interface DoseSuggester {
     fun suggest(input: DoseInput, settings: TherapySettings): DoseSuggestion
 }
 
-/** Freie Notiz mit Zeit (z. B. "blutig gemessen 92", "Sport"). */
-data class JournalNote(val id: String, val time: Long, val text: String)
+/** Kontext-/Ausnahmetyp fuer Notizen und separate Auswertungen (Alkohol, Krankheit, Stress, Sensor, Ausnahme). */
+enum class ContextTag(val label: String, val effectWindowMs: Long) {
+    ALCOHOL("Alkohol", 12L * 60 * 60_000L),
+    ILLNESS("Krankheit", 24L * 60 * 60_000L),
+    STRESS("Stress", 6L * 60 * 60_000L),
+    NEW_SENSOR("Neuer Sensor", 24L * 60 * 60_000L),
+    OTHER("Ausnahme", 6L * 60 * 60_000L);
+
+    companion object {
+        fun parseOrNull(text: String): ContextTag? =
+            entries.firstOrNull { it.name.equals(text.trim(), ignoreCase = true) }
+    }
+}
+
+/** Freie Notiz mit Zeit und optionaler Kontext-Marke (z. B. "blutig gemessen 92", Krankheit, Alkohol). */
+data class JournalNote(val id: String, val time: Long, val text: String, val tag: ContextTag? = null)
 
 /** Der ganze Tagebuch-Bestand. Klein genug, um ihn im Speicher zu halten. */
 data class Journal(
@@ -303,12 +374,13 @@ object JournalCodec {
     private fun line(vararg fields: Any?): String = fields.joinToString("\t") { esc(it?.toString() ?: "") }
     private fun split(line: String): List<String> = line.split('\t').map { unesc(it) }
     private fun List<String>.s(i: Int): String = getOrNull(i) ?: ""
-    private fun List<String>.d(i: Int): Double? = getOrNull(i)?.toDoubleOrNull()
+    private fun List<String>.d(i: Int): Double? = getOrNull(i)?.toDoubleOrNull()?.takeIf { it.isFinite() }
     private fun List<String>.l(i: Int): Long = getOrNull(i)?.toLongOrNull() ?: 0L
     private fun List<String>.n(i: Int): Int = getOrNull(i)?.toIntOrNull() ?: 0
 
     private fun items(list: List<MealItem>): String = list.joinToString(ITEM_SEP.toString()) {
-        listOf(esc(it.name), it.grams.toString(), it.carbsPer100g.toString(), esc(it.foodId)).joinToString(FIELD_SEP.toString())
+        if (it.cooked) listOf(esc(it.name), it.grams.toString(), it.carbsPer100g.toString(), esc(it.foodId), "1").joinToString(FIELD_SEP.toString())
+        else listOf(esc(it.name), it.grams.toString(), it.carbsPer100g.toString(), esc(it.foodId)).joinToString(FIELD_SEP.toString())
     }
 
     private fun parseItems(s: String): List<MealItem> =
@@ -316,7 +388,7 @@ object JournalCodec {
             val f = part.split(FIELD_SEP)
             val grams = f.getOrNull(1)?.toDoubleOrNull() ?: return@mapNotNull null
             val c100 = f.getOrNull(2)?.toDoubleOrNull() ?: return@mapNotNull null
-            MealItem(unesc(f[0]), grams, c100, unesc(f.getOrNull(3) ?: ""))
+            MealItem(unesc(f[0]), grams, c100, unesc(f.getOrNull(3) ?: ""), f.getOrNull(4) == "1")
         }
 
     // Die Positionen stehen als ein Feld in der Zeile; ihre Trennzeichen kommen in Namen nicht vor (esc).
@@ -324,7 +396,10 @@ object JournalCodec {
 
     fun foodLine(f: Food): String = line(
         f.id, f.name, f.carbsPer100g, f.portionName, f.portionGrams, if (f.favorite) 1 else 0, f.source.name,
-        f.barcode, f.uses, f.lastUsed, num(f.fatPer100g), num(f.proteinPer100g), num(f.kcalPer100g), MealTag.text(f.tags)
+        f.barcode, f.uses, f.lastUsed, num(f.fatPer100g), num(f.proteinPer100g), num(f.kcalPer100g), MealTag.text(f.tags),
+        f.verifiedAt, num(f.sugarPer100g), num(f.fiberPer100g),
+        num(f.cookFactor), num(f.cookRawGrams), num(f.cookPreparedGrams), num(f.preparedCarbsPer100g),
+        f.cookFactorSource?.name ?: "", if (f.defaultCooked) 1 else 0, num(f.pendingRawGrams)
     )
 
     fun parseFood(line: String): Food? {
@@ -333,14 +408,22 @@ object JournalCodec {
         return Food(
             f.s(0), f.s(1), f.d(2) ?: return null, f.s(3), f.d(4) ?: 0.0, f.s(5) == "1",
             runCatching { FoodSource.valueOf(f.s(6)) }.getOrDefault(FoodSource.OWN),
-            f.s(7), f.n(8), f.l(9), f.d(10), f.d(11), f.d(12), MealTag.parse(f.s(13))
+            f.s(7), f.n(8), f.l(9), f.d(10), f.d(11), f.d(12), MealTag.parse(f.s(13)),
+            f.l(14), f.d(15), f.d(16),
+            f.d(17)?.takeIf { it in 0.2..8.0 },
+            f.d(18)?.takeIf { it > 0.0 },
+            f.d(19)?.takeIf { it > 0.0 },
+            f.d(20)?.takeIf { it in 0.0..100.0 },
+            f.s(21).takeIf { it.isNotEmpty() }?.let { srcName -> CookFactorSource.entries.firstOrNull { it.name == srcName } },
+            f.s(22) == "1",
+            f.d(23)?.takeIf { it > 0.0 }
         )
     }
 
     fun mealLine(m: Meal): String =
         listOf(
             esc(m.id), m.time.toString(), itemsField(m.items), esc(m.name), esc(m.templateId), esc(m.note), esc(m.photo),
-            num(m.fat), num(m.protein), num(m.kcal)
+            num(m.fat), num(m.protein), num(m.kcal), num(m.sugar), num(m.fiber)
         ).joinToString("\t")
 
     fun parseMeal(line: String): Meal? {
@@ -351,7 +434,8 @@ object JournalCodec {
         return Meal(
             id, time, parseItems(raw.getOrNull(2) ?: ""), unesc(raw.getOrNull(3) ?: ""),
             unesc(raw.getOrNull(4) ?: ""), unesc(raw.getOrNull(5) ?: ""), unesc(raw.getOrNull(6) ?: ""),
-            raw.getOrNull(7)?.toDoubleOrNull(), raw.getOrNull(8)?.toDoubleOrNull(), raw.getOrNull(9)?.toDoubleOrNull()
+            raw.getOrNull(7)?.toDoubleOrNull(), raw.getOrNull(8)?.toDoubleOrNull(), raw.getOrNull(9)?.toDoubleOrNull(),
+            raw.getOrNull(10)?.toDoubleOrNull(), raw.getOrNull(11)?.toDoubleOrNull()
         )
     }
 
@@ -393,12 +477,14 @@ object JournalCodec {
         )
     }
 
-    fun noteLine(n: JournalNote): String = line(n.id, n.time, n.text)
+    fun noteLine(n: JournalNote): String = line(n.id, n.time, n.text, n.tag?.name ?: "")
 
     fun parseNote(line: String): JournalNote? {
         val f = split(line)
-        if (f.s(0).isEmpty() || f.s(2).isBlank()) return null
-        return JournalNote(f.s(0), f.getOrNull(1)?.toLongOrNull() ?: return null, f.s(2))
+        if (f.s(0).isEmpty()) return null
+        val tag = ContextTag.parseOrNull(f.s(3))
+        if (f.s(2).isBlank() && tag == null) return null
+        return JournalNote(f.s(0), f.getOrNull(1)?.toLongOrNull() ?: return null, f.s(2), tag)
     }
 
     fun episodeLine(e: Episode): String = line(e.mealId, e.mealTime, e.values.joinToString(","))
@@ -408,7 +494,11 @@ object JournalCodec {
         if (f.s(0).isEmpty()) return null
         val time = f.getOrNull(1)?.toLongOrNull() ?: return null
         val values = f.s(2).split(',').map { it.toIntOrNull() ?: return null }
-        return if (values.size == Episodes.SIZE) Episode(f.s(0), time, values) else null
+        return when (values.size) {
+            Episodes.SIZE -> Episode(f.s(0), time, values)
+            Episodes.LEGACY_SIZE -> Episode(f.s(0), time, values + List(Episodes.SIZE - Episodes.LEGACY_SIZE) { 0 })
+            else -> null
+        }
     }
 
     private fun triple(list: List<Any?>): String = (0..2).joinToString(";") { list.getOrNull(it)?.toString() ?: "" }
@@ -423,7 +513,8 @@ object JournalCodec {
         "penStep=${t.penStep}", "maxDose=${num(t.maxDose)}",
         "bolusName=${esc(t.bolusName)}", "bolusPeakMin=${t.bolusPeakMin}", "bolusDurationMin=${t.bolusDurationMin}",
         "basalName=${esc(t.basalName)}", "basalMorning=${num(t.basalMorning)}", "basalEvening=${num(t.basalEvening)}",
-        "showInChart=${t.showInChart}"
+        "showInChart=${t.showInChart}", "usdaEnabled=${t.usdaEnabled}",
+        "minQuietCases=${t.minQuietCases}"
     )
 
     fun parseTherapy(lines: List<String>): TherapySettings {
@@ -450,7 +541,9 @@ object JournalCodec {
             basalName = m["basalName"]?.let { unesc(it) } ?: d.basalName,
             basalMorning = m["basalMorning"]?.toDoubleOrNull(),
             basalEvening = m["basalEvening"]?.toDoubleOrNull(),
-            showInChart = m["showInChart"] != "false"
+            showInChart = m["showInChart"] != "false",
+            usdaEnabled = m["usdaEnabled"] != "false",
+            minQuietCases = m["minQuietCases"]?.toIntOrNull()?.coerceIn(1, 20) ?: d.minQuietCases
         )
     }
 }

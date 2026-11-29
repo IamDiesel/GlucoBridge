@@ -43,12 +43,15 @@ class AppContainer(context: Context) {
     val journalRepository = de.glucobridge.data.repository.JournalRepository(
         de.glucobridge.data.repository.FileJournalStore(java.io.File(context.applicationContext.filesDir, "journal"))
     )
-    /** Lebensmittel online nachschlagen (Open Food Facts) - nur auf Tippen des Nutzers. */
+    /** Lebensmittel online nachschlagen (Open Food Facts + USDA) mit persistentem Such-Cache. */
     val foodLookup = de.glucobridge.app.data.FoodLookup(
-        runCatching { context.packageManager.getPackageInfo(context.packageName, 0).versionName }.getOrNull() ?: "?"
+        appVersion = runCatching { context.packageManager.getPackageInfo(context.packageName, 0).versionName }.getOrNull() ?: "?",
+        cacheFile = java.io.File(context.applicationContext.cacheDir, "food_lookup_cache.json")
     )
     /** Nachschlagetabelle des Bundeslebensmittelschluessels (leer, bis der Nutzer die Datei einliest). */
     val blsStore = de.glucobridge.data.repository.BlsStore(java.io.File(context.applicationContext.filesDir, "journal"))
+    /** Persoenliche Alias-Zuordnungen fuer die Foto-Erkennung. */
+    val photoAliasStore = de.glucobridge.data.repository.PhotoAliasStore(java.io.File(context.applicationContext.filesDir, "journal"))
     /** Fotos der Mahlzeiten (privater Speicher der App). */
     val mealPhotos = de.glucobridge.app.data.MealPhotos(context.applicationContext)
 

@@ -4,6 +4,7 @@ import android.content.Intent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -11,6 +12,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
@@ -21,10 +23,12 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import de.glucobridge.app.data.JournalFiles
 import de.glucobridge.app.ui.SectionTitle
 import de.glucobridge.app.ui.SwitchRow
 import de.glucobridge.domain.ImportBatch
@@ -51,7 +55,21 @@ internal fun DataSection(vm: JournalViewModel, j: Journal) {
     var status by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
     var pending by remember { mutableStateOf<Pair<ImportBatch, ImportResult>?>(null) }
+    var pendingBackup by remember { mutableStateOf<JournalFiles.FullBackupData?>(null) }
+    var backupIncludeTherapy by remember { mutableStateOf(false) }
+    var backupIncludeRefs by remember { mutableStateOf(true) }
     var confirmRemove by remember { mutableStateOf(false) }
+
+    val backupPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) scope.launch {
+            busy = true
+            status = null
+            runCatching { vm.readFullBackup(uri) }
+                .onSuccess { pendingBackup = it }
+                .onFailure { status = "Backup ließ sich nicht lesen: ${it.message ?: it.javaClass.simpleName}" }
+            busy = false
+        }
+    }
 
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) scope.launch {
@@ -82,11 +100,7 @@ internal fun DataSection(vm: JournalViewModel, j: Journal) {
 
     SectionTitle("Aus anderen Apps übernehmen")
     Text(
-        "Snaq: der Bericht als Excel-Datei (.xlsx). LibreView: die heruntergeladenen Glukosedaten (.csv) – daraus werden nur " +
-            "die selbst eingetragenen Kohlenhydrate und Insulingaben gelesen, keine Glukosewerte. Vor dem Speichern siehst du, " +
-            "was übernommen würde. Dieselbe Datei kann mehrfach eingelesen werden, es entsteht nichts doppelt. " +
-            "Aus dem LibreView-Export wird außerdem zu jeder Mahlzeit der Glukoseverlauf danach festgehalten (nur für die " +
-            "Auswertung, nicht im Glukose-Teil) – darum zuerst Snaq, dann LibreView einlesen, oder LibreView danach noch einmal.",
+        "Importiert Mahlzeiten und Insulin aus Snaq (.xlsx) oder LibreView (.csv) inkl. Auswertungsverlauf ohne Dubletten (für den Verlauf zuerst Snaq, dann LibreView einlesen).",
         style = small, color = muted
     )
     Spacer(Modifier.height(8.dp))
@@ -98,7 +112,7 @@ internal fun DataSection(vm: JournalViewModel, j: Journal) {
         TextButton(onClick = { confirmRemove = true }) { Text("Übernommene Einträge wieder entfernen ($imported)") }
     }
 
-    BlsSection(vm)
+    FoodDatabasesSection(vm, j)
     TransferSettingsSection()
 
     SectionTitle("Tagebuch exportieren")
@@ -127,6 +141,44 @@ internal fun DataSection(vm: JournalViewModel, j: Journal) {
         modifier = Modifier.fillMaxWidth()
     ) { Text("Als Nightscout-Behandlungen (JSON) teilen") }
     Text("Für Nightscout und Programme, die dessen Format lesen. Hochgeladen wird nichts.", style = small, color = muted)
+
+    SectionTitle("Datenbanken & Komplett-Backup")
+    OutlinedButton(
+        onClick = {
+            scope.launch {
+                runCatching {
+                    val intent = vm.shareFoodsCsv()
+                    if (intent != null) context.startActivity(Intent.createChooser(intent, "Lebensmittel-Datenbank teilen"))
+                }.onFailure { status = "Export-Fehler: ${it.message}" }
+            }
+        },
+        modifier = Modifier.fillMaxWidth()
+    ) { Text("Lebensmittel-Datenbank als CSV teilen") }
+    Text("Eigene Lebensmittel (${j.foods.size}) inkl. Garfaktoren (roh ↔ gekocht) und Nährwerten.", style = small, color = muted)
+    Spacer(Modifier.height(8.dp))
+    OutlinedButton(
+        onClick = {
+            scope.launch {
+                runCatching {
+                    val intent = vm.shareFullBackup()
+                    if (intent != null) context.startActivity(Intent.createChooser(intent, "Komplett-Backup teilen"))
+                }.onFailure { status = "Backup-Fehler: ${it.message}" }
+            }
+        },
+        modifier = Modifier.fillMaxWidth()
+    ) { Text("Komplett-Backup aller Datenbanken (.zip) teilen") }
+    Text(
+        "Enthält Lebensmittel, Garfaktoren, Gerichte, Tagebuch, Foto-Zuordnungen, Referenzdatenbanken (BLS/Schweiz) & Online-Cache.",
+        style = small, color = muted
+    )
+    Spacer(Modifier.height(8.dp))
+    OutlinedButton(
+        enabled = !busy,
+        onClick = { backupPicker.launch(arrayOf("application/zip", "application/octet-stream", "*/*")) },
+        modifier = Modifier.fillMaxWidth()
+    ) { Text("Komplett-Backup (.zip) einlesen") }
+    Text("Führt ein vorhandenes Backup ohne Dubletten wieder in die App ein (z. B. nach Gerätewechsel).", style = small, color = muted)
+
     status?.let {
         Spacer(Modifier.height(8.dp))
         Text(it, style = MaterialTheme.typography.bodyMedium)
@@ -201,6 +253,54 @@ internal fun DataSection(vm: JournalViewModel, j: Journal) {
                 TextButton(onClick = { vm.removeImported(); confirmRemove = false; status = "Übernommene Einträge entfernt." }) { Text("Entfernen") }
             },
             dismissButton = { TextButton(onClick = { confirmRemove = false }) { Text("Abbrechen") } }
+        )
+    }
+
+    pendingBackup?.let { backup ->
+        val bj = backup.journal
+        AlertDialog(
+            onDismissRequest = { pendingBackup = null },
+            title = { Text("Komplett-Backup einlesen?") },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    Text(
+                        "Im Backup enthalten: ${bj.foods.size} Lebensmittel, ${bj.templates.size} Gerichte, " +
+                            "${bj.meals.size} Mahlzeiten, ${bj.doses.size} Insulingaben, " +
+                            "${backup.photoAliases.size} Foto-Zuordnungen" +
+                            (if (backup.bls.isNotEmpty() || backup.swiss.isNotEmpty()) ", BLS ${backup.bls.size} / Schweiz ${backup.swiss.size}" else "") +
+                            "."
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Text("Vorhandene Einträge bleiben erhalten; selbst gewogene Garfaktoren werden bevorzugt behalten.", style = small, color = muted)
+                    Spacer(Modifier.height(8.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(checked = backupIncludeTherapy, onCheckedChange = { backupIncludeTherapy = it })
+                        Text("Therapie-Einstellungen übernehmen", style = MaterialTheme.typography.bodyMedium)
+                    }
+                    if (backup.bls.isNotEmpty() || backup.swiss.isNotEmpty()) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Checkbox(checked = backupIncludeRefs, onCheckedChange = { backupIncludeRefs = it })
+                            Text("Referenztabellen (BLS / Schweiz), falls lokal leer", style = MaterialTheme.typography.bodyMedium)
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val snap = backup
+                    val incTherapy = backupIncludeTherapy
+                    val incRefs = backupIncludeRefs
+                    pendingBackup = null
+                    scope.launch {
+                        busy = true
+                        runCatching { vm.restoreFullBackup(snap, incTherapy, incRefs) }
+                            .onSuccess { status = it }
+                            .onFailure { status = "Wiederherstellung fehlgeschlagen: ${it.message ?: it.javaClass.simpleName}" }
+                        busy = false
+                    }
+                }) { Text("Einlesen") }
+            },
+            dismissButton = { TextButton(onClick = { pendingBackup = null }) { Text("Abbrechen") } }
         )
     }
 }
