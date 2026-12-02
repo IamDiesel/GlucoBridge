@@ -13,6 +13,7 @@ import java.time.ZoneId
 data class FavoriteEntry(val food: Food?, val dish: MealTemplate?, val count: Int = 0) {
     val name: String get() = dish?.name ?: food?.name ?: ""
     val tags: Set<MealTag> get() = dish?.tags ?: food?.tags ?: emptySet()
+    val isPotRecipe: Boolean get() = dish?.isPotRecipe == true
     /** Was ein Tippen in die Liste legt. */
     val items: List<MealItem>
         get() = dish?.items ?: listOfNotNull(food?.let {
@@ -25,7 +26,7 @@ data class FavoriteEntry(val food: Food?, val dish: MealTemplate?, val count: In
                 cooked = useCooked
             )
         })
-    val carbs: Double get() = items.sumOf { it.carbs }
+    val carbs: Double get() = if (dish?.isPotRecipe == true) dish.displayCarbs else items.sumOf { it.carbs }
 }
 
 /** Eine fruehere Mahlzeit als Vorschlag; [times] = wie oft diese Zusammenstellung im Tagebuch steht, [dish] = schon als Gericht gemerkt. */

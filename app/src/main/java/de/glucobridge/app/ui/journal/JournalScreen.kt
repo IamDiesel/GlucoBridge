@@ -323,11 +323,21 @@ private fun FoodsTab(vm: JournalViewModel, j: Journal, onEdit: (Editing) -> Unit
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         TextButton(onClick = { vm.saveTemplate(t.copy(favorite = !t.favorite)) }) { Text(if (t.favorite) "★" else "☆") }
                         Column(Modifier.weight(1f)) {
-                            ListRow(
-                                t.name,
-                                (tagText(t.tags).ifEmpty { "ohne Marke" }) + " · ${t.items.size} Positionen · ${t.uses}× benutzt",
-                                "${num(t.carbs)} g"
-                            ) { onEdit(Editing.TemplateEdit(t, false)) }
+                            val potTag = if (t.isPotRecipe) {
+                                "Topf ${num(t.yieldGrams ?: 0.0)} g (${num(t.carbsPer100gYield ?: 0.0)} /100 g)"
+                            } else null
+                            val dishDetail = listOfNotNull(
+                                tagText(t.tags).ifEmpty { "ohne Marke" },
+                                potTag,
+                                "${t.items.size} Positionen",
+                                "${t.uses}× benutzt"
+                            ).joinToString(" · ")
+                            val dishVal = if (t.isPotRecipe && t.defaultPortionGrams == null) {
+                                "${num(t.carbsPer100gYield ?: 0.0)} /100 g"
+                            } else {
+                                "${num(t.displayCarbs)} g"
+                            }
+                            ListRow(t.name, dishDetail, dishVal) { onEdit(Editing.TemplateEdit(t, false)) }
                         }
                     }
                     HorizontalDivider()

@@ -44,9 +44,17 @@ class FullBackupTest {
         )
         val dose = InsulinDose("d_1", 1_700_000_000_000L, 7.5, InsulinKind.BOLUS, "m_1")
         val template = MealTemplate("t_1", "Standard Pasta", meal.items)
+        val potTemplate = MealTemplate(
+            id = "t_pot",
+            name = "Topf Bolognese",
+            items = meal.items,
+            yieldGrams = 1200.0,
+            defaultPortionGrams = 350.0,
+            potTareGrams = 680.0
+        )
         val journal = Journal(
             foods = listOf(spaghetti),
-            templates = listOf(template),
+            templates = listOf(template, potTemplate),
             meals = listOf(meal),
             doses = listOf(dose)
         )
@@ -65,6 +73,10 @@ class FullBackupTest {
         assertTrue(restoredFood.defaultCooked)
         assertEquals(180.0, restoredFood.pendingRawGrams!!, 0.01)
         assertTrue(restored.journal.meals.single().items.single().cooked)
+        val restoredPot = restored.journal.templates.first { it.id == "t_pot" }
+        assertEquals(1200.0, restoredPot.yieldGrams!!, 0.01)
+        assertEquals(350.0, restoredPot.defaultPortionGrams!!, 0.01)
+        assertEquals(680.0, restoredPot.potTareGrams!!, 0.01)
         assertEquals(aliases, restored.photoAliases)
         assertEquals(1, restored.bls.size)
         assertEquals(1, restored.swiss.size)

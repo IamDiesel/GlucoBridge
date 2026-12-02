@@ -107,6 +107,11 @@ data class MealItem(
     val carbsOnly: Boolean get() = isPlainCarbs || isNamedCarbs
     /** KH je 100 g sind nur geschaetzt (Foto-Erkennung ohne Treffer in einer Datenbank) - der Nutzer soll pruefen. */
     val isEstimated: Boolean get() = foodId == ESTIMATED
+    /** Portion aus einem fertigen Topf-Rezept (Gewicht = fertiges Tellergewicht, KH/100g = fertig). */
+    val isPotPortion: Boolean get() = foodId == POT_UNSAVED || foodId.startsWith(POT_PREFIX)
+    /** ID des zugrundeliegenden Topf-Rezepts, falls gespeichert. */
+    val potTemplateId: String?
+        get() = if (foodId.startsWith(POT_PREFIX)) foodId.removePrefix(POT_PREFIX).takeIf { it.isNotEmpty() } else null
 
     companion object {
         const val PLAIN_CARBS = "KH"
@@ -114,6 +119,11 @@ data class MealItem(
         const val CARBS_ONLY = "~kh"
         /** Kennung statt eines Lebensmittels: KH je 100 g geschaetzt, nicht aus einer Datenbank (siehe [isEstimated]). */
         const val ESTIMATED = "~ki"
+        /** Kennung fuer eine Portion aus einem gespeicherten Topf-Rezept (`~pot:<templateId>`). */
+        const val POT_PREFIX = "~pot:"
+        /** Kennung fuer eine einmalig abgenommene Topf-Portion ohne gespeichertes Rezept. */
+        const val POT_UNSAVED = "~pot"
+        fun potRef(templateId: String): String = "$POT_PREFIX$templateId"
         fun plainCarbs(carbs: Double) = MealItem(PLAIN_CARBS, carbs, 100.0)
         fun namedCarbs(name: String, carbs: Double) = MealItem(name, carbs, 100.0, CARBS_ONLY)
     }
@@ -140,7 +150,7 @@ data class Meal(
         get() = if (fat != null || protein != null) ((fat ?: 0.0) * 9.0 + (protein ?: 0.0) * 4.0) / 100.0 else null
 }
 
-/** Gespeicherte Mahlzeit ("Fruehstueck") zum Wiederverwenden. */
+/** Gespeicherte Mahlzeit ("Fruehstueck") oder Topf-Rezept ("Bolognese") zum Wiederverwenden. */
 data class MealTemplate(
     val id: String,
     val name: String,
@@ -149,9 +159,24 @@ data class MealTemplate(
     val lastUsed: Long = 0L,
     val tags: Set<MealTag> = emptySet(),
     /** Auf dem Start unter den Favoriten zeigen. */
-    val favorite: Boolean = true
+    val favorite: Boolean = true,
+    /** Fertiges Gesamtgewicht des ganzen Topfes / Blechs (g); null = normales Gericht. */
+    val yieldGrams: Double? = null,
+    /** Uebliche Tellerportion (g) fuer Topf-Rezepte. */
+    val defaultPortionGrams: Double? = null,
+    /** Gemerktes Leergewicht des Topfes / der Form (Tara in g). */
+    val potTareGrams: Double? = null
 ) {
     val carbs: Double get() = items.sumOf { it.carbs }
+    val isPotRecipe: Boolean get() = (yieldGrams ?: 0.0).let { it.isFinite() && it > 0.0 }
+    val carbsPer100gYield: Double?
+        get() = yieldGrams?.takeIf { it.isFinite() && it > 0.0 }?.let { (carbs / it * 100.0).coerceIn(0.0, 100.0) }
+    val displayCarbs: Double
+        get() {
+            val y = yieldGrams?.takeIf { it.isFinite() && it > 0.0 } ?: return carbs
+            val p = defaultPortionGrams?.takeIf { it.isFinite() && it > 0.0 } ?: return carbs
+            return carbs * (p / y)
+        }
 }
 
 enum class InsulinKind { BOLUS, BASAL }
@@ -441,7 +466,8 @@ object JournalCodec {
 
     fun templateLine(t: MealTemplate): String =
         listOf(
-            esc(t.id), esc(t.name), itemsField(t.items), t.uses.toString(), t.lastUsed.toString(), MealTag.text(t.tags), if (t.favorite) "1" else "0"
+            esc(t.id), esc(t.name), itemsField(t.items), t.uses.toString(), t.lastUsed.toString(), MealTag.text(t.tags),
+            if (t.favorite) "1" else "0", num(t.yieldGrams), num(t.defaultPortionGrams), num(t.potTareGrams)
         ).joinToString("\t")
 
     fun parseTemplate(line: String): MealTemplate? {
@@ -451,7 +477,10 @@ object JournalCodec {
         return MealTemplate(
             id, unesc(raw.getOrNull(1) ?: ""), parseItems(raw.getOrNull(2) ?: ""),
             raw.getOrNull(3)?.toIntOrNull() ?: 0, raw.getOrNull(4)?.toLongOrNull() ?: 0L,
-            MealTag.parse(raw.getOrNull(5) ?: ""), raw.getOrNull(6) != "0"
+            MealTag.parse(raw.getOrNull(5) ?: ""), raw.getOrNull(6) != "0",
+            raw.getOrNull(7)?.toDoubleOrNull()?.takeIf { it.isFinite() && it > 0.0 },
+            raw.getOrNull(8)?.toDoubleOrNull()?.takeIf { it.isFinite() && it > 0.0 },
+            raw.getOrNull(9)?.toDoubleOrNull()?.takeIf { it.isFinite() && it >= 0.0 }
         )
     }
 

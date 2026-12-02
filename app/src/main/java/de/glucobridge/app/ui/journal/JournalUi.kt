@@ -199,6 +199,7 @@ internal fun ItemDialog(
     val plain = initial.isPlainCarbs
     // Benannte Position, von der nur die KH bekannt sind (aus einem Import): Name und KH, kein Gewicht.
     val named = initial.isNamedCarbs
+    val potPortion = initial.isPotPortion
     val journalState = vm?.journal?.collectAsStateWithLifecycle()?.value
     var name by remember(initial) { mutableStateOf(initial.name) }
     var grams by remember(initial) { mutableStateOf<Double?>(initial.grams.takeIf { it > 0.0 }) }
@@ -262,7 +263,7 @@ internal fun ItemDialog(
     }
 
     val checkFoodId = pickedId ?: initial.foodId
-    if (vm != null && checkFoodId.isNotEmpty() && !plain && !named) {
+    if (vm != null && checkFoodId.isNotEmpty() && !plain && !named && !potPortion) {
         LaunchedEffect(checkFoodId) {
             val saved = vm.journal.value?.foods?.firstOrNull { it.id == checkFoodId } ?: return@LaunchedEffect
             if (!vm.isFoodStale(saved)) return@LaunchedEffect
@@ -347,7 +348,12 @@ internal fun ItemDialog(
         ) {
             Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(16.dp)) {
                 Text(
-                    if (plain) "Kohlenhydrate" else if (initial.name.isBlank() || isNewFood) "Neues Lebensmittel" else "Zutat ändern",
+                    when {
+                        plain -> "Kohlenhydrate"
+                        potPortion -> "Topf-Portion ändern"
+                        initial.name.isBlank() || isNewFood -> "Neues Lebensmittel"
+                        else -> "Zutat ändern"
+                    },
                     style = MaterialTheme.typography.titleLarge
                 )
                 Spacer(Modifier.height(8.dp))
@@ -412,7 +418,14 @@ internal fun ItemDialog(
                         val rawRef = activeFood?.carbsPer100g ?: rawBaseCarbs
                         (rawRef / estimate.factor).coerceIn(0.0, 100.0)
                     } else null
-                    val canUseRawCookedBar = name.isNotBlank() && ((activeFood?.carbsPer100g ?: rawBaseCarbs) > 0.0 || savedCookedCarbs != null || blsSibling != null)
+                    val canUseRawCookedBar = !potPortion && name.isNotBlank() && ((activeFood?.carbsPer100g ?: rawBaseCarbs) > 0.0 || savedCookedCarbs != null || blsSibling != null)
+                    if (potPortion) {
+                        Text(
+                            "Aus fertigem Topf-Rezept – Menge (g) einfach anpassen (z. B. für Nachschlag).",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                     if (canUseRawCookedBar) {
                         val rawRef = activeFood?.carbsPer100g ?: rawBaseCarbs
                         Spacer(Modifier.height(6.dp))
@@ -553,11 +566,11 @@ internal fun ItemDialog(
                             label = { Text(if (confirmedEstimate) "✓ Schätzwert geprüft" else "Schätzwert bestätigen") }
                         )
                     }
-                    if (vm != null) {
+                    if (vm != null && !potPortion) {
                         ItemAssign(vm, name, showRawCooked = activeFood?.hasCookConversion() != true && !canUseRawCookedBar) { food -> applyFood(food) }
                     }
                 }
-                if (vm != null && !plain && !named) {
+                if (vm != null && !plain && !named && !potPortion) {
                     Spacer(Modifier.height(8.dp))
                     Text("Anders suchen:", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     FoodLookupBar(vm, name, showScan = true, showBls = false, scanTarget = "item_dialog") { food -> applyFood(food) }

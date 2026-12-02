@@ -81,7 +81,7 @@ internal fun TransferCard(j: Journal) {
                     Spacer(Modifier.height(8.dp))
                     Text(
                         "GlucoBridge trägt diese Einträge dort ein, einen nach dem anderen. Bitte das Handy währenddessen nicht " +
-                            "bedienen. Jeder Wert wird vor dem Speichern zurückgelesen; passt etwas nicht, wird der Eintrag verworfen.",
+                            "bedienen und den Bildschirm anlassen. Jeder Wert wird vor dem Speichern zurückgelesen; passt etwas nicht, wird der Eintrag verworfen.",
                         style = small
                     )
                 }

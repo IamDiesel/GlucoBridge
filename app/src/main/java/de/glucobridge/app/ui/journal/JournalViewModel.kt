@@ -199,9 +199,10 @@ class JournalViewModel(
                     }
                 }
                 val foodsById = journal.value?.foods.orEmpty().associateByTo(HashMap()) { it.id }.apply { putAll(adopted) }
+                val templatesById = journal.value?.templates.orEmpty().associateBy { it.id }
                 val photoNames = photos.files(meal.id).joinToString(",") { it.name }
                 val tempMeal = meal.copy(items = linkedItems, photo = photoNames)
-                val nut = ContextDetector.mealNutrition(tempMeal, foodsById)
+                val nut = ContextDetector.mealNutrition(tempMeal, foodsById, templatesById)
                 val baseMeal = tempMeal.copy(
                     fat = nut.fat,
                     protein = nut.protein,
@@ -467,6 +468,22 @@ class JournalViewModel(
     fun saveFood(food: Food) = viewModelScope.launch { repo.saveFood(food) }
     fun deleteFood(id: String) = viewModelScope.launch { repo.deleteFood(id) }
     fun saveTemplate(template: MealTemplate) = viewModelScope.launch { repo.saveTemplate(template) }
+
+    /** Speichert ein Topf-Rezept und gibt es mit fester ID zurueck (fuer direkte Referenz in Positionen). */
+    suspend fun savePotTemplate(template: MealTemplate): MealTemplate {
+        val resolved = if (template.id.isEmpty()) template.copy(id = repo.newId()) else template
+        repo.saveTemplate(resolved)
+        return resolved
+    }
+
+    /** Merkt die gewaehlte Tellerportion als Standardportion, sofern am Topf-Rezept noch keine gesetzt ist. */
+    fun updateTemplatePortion(templateId: String, portionGrams: Double) = viewModelScope.launch {
+        if (!portionGrams.isFinite() || portionGrams <= 0.0) return@launch
+        val cur = journal.value?.templates?.firstOrNull { it.id == templateId } ?: return@launch
+        if (cur.isPotRecipe && cur.defaultPortionGrams == null) {
+            repo.saveTemplate(cur.copy(defaultPortionGrams = portionGrams))
+        }
+    }
     fun saveActivity(event: ActivityEvent) = viewModelScope.launch { repo.saveActivity(event) }
     fun deleteActivity(id: String) = viewModelScope.launch { repo.deleteActivity(id) }
     fun saveNote(note: JournalNote) = viewModelScope.launch { repo.saveNote(note) }

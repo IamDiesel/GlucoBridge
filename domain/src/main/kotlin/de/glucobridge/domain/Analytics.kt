@@ -580,10 +580,11 @@ object BasalAnalytics {
 
         val since = now - days * DAY_MS
         val foodsById = journal.foods.associateBy { it.id }
+        val templatesById = journal.templates.associateBy { it.id }
         val lowFpeDrifts = MealAnalysis.cases(journal, zone, now)
             .filter { it.quiet && it.meal.time in since..now && !hasLateDisturbance3to6h(it.meal, journal, now) }
             .mapNotNull { c ->
-                val fpe = ContextDetector.mealNutrition(c.meal, foodsById).fpe ?: return@mapNotNull null
+                val fpe = ContextDetector.mealNutrition(c.meal, foodsById, templatesById).fpe ?: return@mapNotNull null
                 if (fpe >= 1.0) return@mapNotNull null
                 val d4 = c.episode.delta(240) ?: return@mapNotNull null
                 val d6 = c.episode.delta(360) ?: return@mapNotNull null
@@ -813,8 +814,9 @@ object ExceptionAnalytics {
         // 1) Alkohol-Anlaesse aus Mahlzeiten und markierten Notizen zusammenfuehren (Abstand < 3 h = ein Anlass).
         data class RawOccasion(val time: Long, val label: String, val fromMeal: Boolean)
         val rawAlcohol = ArrayList<RawOccasion>()
+        val templatesById = journal.templates.associateBy { it.id }
         for (m in journal.meals) {
-            if (m.time in since..now && ContextDetector.containsAlcohol(m)) {
+            if (m.time in since..now && ContextDetector.containsAlcohol(m, templatesById)) {
                 val lbl = m.name.ifBlank { m.items.joinToString(", ") { it.name }.ifBlank { "Alkohol" } }
                 rawAlcohol.add(RawOccasion(m.time, lbl.take(40), fromMeal = true))
             }
@@ -892,7 +894,7 @@ object ExceptionAnalytics {
                 if (n.time <= dEnd && n.time + tag.effectWindowMs >= dStart) tags.add(tag)
             }
             for (m in journal.meals) {
-                if (ContextDetector.containsAlcohol(m) && m.time <= dEnd && m.time + ContextTag.ALCOHOL.effectWindowMs >= dStart) {
+                if (ContextDetector.containsAlcohol(m, templatesById) && m.time <= dEnd && m.time + ContextTag.ALCOHOL.effectWindowMs >= dStart) {
                     tags.add(ContextTag.ALCOHOL)
                 }
             }
@@ -970,6 +972,7 @@ object MacroAnalytics {
     ): MacroImpactReport {
         val since = if (days != null) now - days * DAY_MS else Long.MIN_VALUE
         val foodsById = journal.foods.associateBy { it.id }
+        val templatesById = journal.templates.associateBy { it.id }
         val quiet = MealAnalysis.cases(journal, zone, now).filter { it.quiet && it.meal.time in since..now }
 
         val fpeHighLate = ArrayList<Int>()
@@ -982,7 +985,7 @@ object MacroAnalytics {
         val fiberLowPeakDelta = ArrayList<Int>()
 
         for (c in quiet) {
-            val nut = ContextDetector.mealNutrition(c.meal, foodsById)
+            val nut = ContextDetector.mealNutrition(c.meal, foodsById, templatesById)
             val o = Episodes.outcome(c.episode)
             val d3 = c.episode.delta(180)
             val d6 = c.episode.delta(360)
@@ -1265,7 +1268,8 @@ object MealDetailAnalytics {
         }
 
         val foodsById = journal.foods.associateBy { it.id }
-        val nutrition = ContextDetector.mealNutrition(meal, foodsById)
+        val templatesById = journal.templates.associateBy { it.id }
+        val nutrition = ContextDetector.mealNutrition(meal, foodsById, templatesById)
         val fpe = nutrition.fpe
         val sugarShare = nutrition.sugarSharePct
         val fiber = nutrition.fiber
@@ -1284,7 +1288,7 @@ object MealDetailAnalytics {
         val totalCarbs = meal.carbs
         val itemBreakdowns = meal.items.map { item ->
             val pct = if (totalCarbs > 0.0) ((item.carbs / totalCarbs) * 100.0).roundToInt().coerceIn(0, 100) else 0
-            MealItemBreakdown(item, pct, ContextDetector.itemsNutrition(listOf(item), foodsById))
+            MealItemBreakdown(item, pct, ContextDetector.itemsNutrition(listOf(item), foodsById, templatesById))
         }
 
         val markers = ArrayList<MealTimelineMarker>()

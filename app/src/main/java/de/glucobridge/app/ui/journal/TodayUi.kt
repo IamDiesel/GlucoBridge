@@ -1209,7 +1209,7 @@ private fun dayEntryReaction(
         }
         val tags = buildList {
             if (ContextDetector.isHypoRescue(entry, ep, journal.doses, lowTarget)) add("Hypo-KH")
-            if (ContextDetector.containsAlcohol(entry)) add("Alkohol")
+            if (ContextDetector.containsAlcohol(entry, journal.templates.associateBy { it.id })) add("Alkohol")
             if (ContextDetector.hasNearbySport(entry.time, entry.time + 4L * 3_600_000L, journal.activities, now)) add("Sport")
             if (ContextDetector.hasMealStacking(entry, journal.meals, journal.doses)) add("überlagert")
         }

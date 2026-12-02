@@ -69,6 +69,7 @@ import de.glucobridge.domain.Meal
 import de.glucobridge.domain.MealItem
 import de.glucobridge.domain.MealTag
 import de.glucobridge.domain.MealTemplate
+import de.glucobridge.domain.PotCalculator
 import de.glucobridge.domain.label
 import kotlinx.coroutines.launch
 import java.util.Locale
@@ -86,7 +87,12 @@ internal sealed interface Editing {
 }
 
 /** Ein ausgewaehltes Gericht oder Lebensmittel samt zugehoerigem Namen und Vorlagen-ID. */
-internal data class PickedEntry(val items: List<MealItem>, val name: String = "", val templateId: String = "")
+internal data class PickedEntry(
+    val items: List<MealItem>,
+    val name: String = "",
+    val templateId: String = "",
+    val potTemplate: MealTemplate? = null
+)
 
 /** Eine Position der Liste: Haekchen (zaehlt mit), Name, Menge und Wert; geschaetzte Werte rot. Antippen = aendern. */
 @Composable
@@ -97,6 +103,7 @@ internal fun ItemRow(item: MealItem, checked: Boolean, onCheck: () -> Unit, onCl
         item.isPlainCarbs -> ""
         item.isNamedCarbs -> "nur Kohlenhydrate bekannt"
         item.isEstimated -> "${num(item.grams)} g · geschätzt ${num(item.carbsPer100g)} je 100 g – bitte prüfen"
+        item.isPotPortion -> "${num(item.grams)} g · ${num(item.carbsPer100g)} g KH je 100 g (Topf-Portion)"
         else -> "${num(item.grams)} g · ${num(item.carbsPer100g)} g KH je 100 g" + (if (item.cooked) " (gekocht)" else "")
     }
     Row(Modifier.fillMaxWidth().alpha(if (checked) 1f else 0.5f), verticalAlignment = Alignment.CenterVertically) {
@@ -236,8 +243,19 @@ internal fun FavoritePicker(journal: Journal, onPick: (PickedEntry) -> Unit, onD
             Text("Antippen legt den Eintrag in die Mahlzeit. Bearbeiten: Reiter „Lebensmittel“.", style = small, color = muted)
             val hits = Favorites.search(journal, query.trim(), tag).filter { kind == 0 || (kind == 1) == (it.food != null) }
             hits.forEach { f ->
-                ListRow(f.name, (if (f.dish != null) "Gericht" else "Lebensmittel") + tagText(f.tags).let { if (it.isEmpty()) "" else " · $it" }, "${num(f.carbs)} g KH") {
-                    onPick(PickedEntry(f.items, f.dish?.name ?: "", f.dish?.id ?: ""))
+                val pot = f.dish?.takeIf { it.isPotRecipe }
+                val baseDetail = when {
+                    pot != null -> "Topf-Rezept · ${num(pot.carbsPer100gYield ?: 0.0)} g/100 g"
+                    f.dish != null -> "Gericht"
+                    else -> "Lebensmittel"
+                }
+                val valueText = when {
+                    pot != null && pot.defaultPortionGrams != null -> "${num(pot.displayCarbs)} g KH"
+                    pot != null -> "${num(pot.carbsPer100gYield ?: 0.0)} /100 g"
+                    else -> "${num(f.carbs)} g KH"
+                }
+                ListRow(f.name, baseDetail + tagText(f.tags).let { if (it.isEmpty()) "" else " · $it" }, valueText) {
+                    onPick(PickedEntry(f.items, f.dish?.name ?: "", f.dish?.id ?: "", potTemplate = pot))
                 }
                 HorizontalDivider()
             }
@@ -306,9 +324,19 @@ internal fun StartFavorites(vm: JournalViewModel, journal: Journal, time: Long, 
             if (page == 0) {
                 val favs = remember(journal.foods, journal.templates, journal.meals, tag) { Favorites.forTag(journal, tag) }
                 favs.forEach { f ->
-                    val detail = f.dish?.let { "Gericht" } ?: "Lebensmittel · ${num(f.items.firstOrNull()?.grams ?: 0.0)} g"
-                    ListRow(f.name, detail, "${num(f.carbs)} g KH") {
-                        add(PickedEntry(f.items, f.dish?.name ?: "", f.dish?.id ?: ""))
+                    val pot = f.dish?.takeIf { it.isPotRecipe }
+                    val detail = when {
+                        pot != null -> "Topf-Rezept · ${num(pot.carbsPer100gYield ?: 0.0)} g/100 g"
+                        f.dish != null -> "Gericht"
+                        else -> "Lebensmittel · ${num(f.items.firstOrNull()?.grams ?: 0.0)} g"
+                    }
+                    val valueText = when {
+                        pot != null && pot.defaultPortionGrams != null -> "${num(pot.displayCarbs)} g KH"
+                        pot != null -> "${num(pot.carbsPer100gYield ?: 0.0)} /100 g"
+                        else -> "${num(f.carbs)} g KH"
+                    }
+                    ListRow(f.name, detail, valueText) {
+                        add(PickedEntry(f.items, f.dish?.name ?: "", f.dish?.id ?: "", potTemplate = pot))
                     }
                     HorizontalDivider()
                 }
@@ -576,7 +604,7 @@ internal fun DoseSheet(vm: JournalViewModel, journal: Journal, edit: Editing.Dos
     }
 }
 
-/** Gespeicherte Mahlzeit (Vorlage) anlegen oder bearbeiten: Name und Positionen mit Standardmengen. */
+/** Gespeicherte Mahlzeit (Vorlage) oder Topf-Rezept anlegen oder bearbeiten: Name, Positionen und optionales Fertiggewicht. */
 @Composable
 internal fun TemplateEditor(vm: JournalViewModel, journal: Journal, edit: Editing.TemplateEdit, onDone: () -> Unit) {
     BackHandler(onBack = onDone)
@@ -584,11 +612,38 @@ internal fun TemplateEditor(vm: JournalViewModel, journal: Journal, edit: Editin
     var items by remember(edit.template.id) { mutableStateOf(edit.template.items) }
     var tags by remember(edit.template.id) { mutableStateOf(edit.template.tags) }
     var favorite by remember(edit.template.id) { mutableStateOf(edit.template.favorite) }
+    var isPotRecipe by remember(edit.template.id) { mutableStateOf(edit.template.isPotRecipe) }
+    var yieldGrams by remember(edit.template.id) { mutableStateOf(edit.template.yieldGrams) }
+    var yieldKey by remember(edit.template.id) { mutableIntStateOf(0) }
+    var defaultPortionGrams by remember(edit.template.id) { mutableStateOf(edit.template.defaultPortionGrams) }
+    var potTareGrams by remember(edit.template.id) { mutableStateOf(edit.template.potTareGrams) }
+    var showTare by remember(edit.template.id) { mutableStateOf(edit.template.potTareGrams != null) }
+    var fullGrams by remember(edit.template.id) {
+        val y = edit.template.yieldGrams
+        val t = edit.template.potTareGrams
+        mutableStateOf<Double?>(if (y != null && t != null) y + t else null)
+    }
     var confirmDelete by remember(edit.template.id) { mutableStateOf(false) }
-    val canSave = name.isNotBlank() && items.isNotEmpty()
+    val validYield = !isPotRecipe || (yieldGrams ?: 0.0) > 0.0
+    val canSave = name.isNotBlank() && items.isNotEmpty() && validYield
+    val foodsById = remember(journal.foods) { journal.foods.associateBy { it.id } }
+    val potYield = remember(isPotRecipe, items, yieldGrams, foodsById) {
+        val y = yieldGrams
+        if (isPotRecipe && y != null && y > 0.0) PotCalculator.yieldPer100g(items, y, foodsById) else null
+    }
     fun saveAndClose() {
         if (!canSave) return
-        vm.saveTemplate(edit.template.copy(name = name.trim(), items = items, tags = tags, favorite = favorite))
+        vm.saveTemplate(
+            edit.template.copy(
+                name = name.trim(),
+                items = items,
+                tags = tags,
+                favorite = favorite,
+                yieldGrams = if (isPotRecipe) yieldGrams?.takeIf { it > 0.0 } else null,
+                defaultPortionGrams = if (isPotRecipe) defaultPortionGrams?.takeIf { it > 0.0 } else null,
+                potTareGrams = if (isPotRecipe) potTareGrams?.takeIf { it >= 0.0 } else null
+            )
+        )
         onDone()
     }
 
@@ -615,6 +670,58 @@ internal fun TemplateEditor(vm: JournalViewModel, journal: Journal, edit: Editin
             ItemsEditor(vm, journal, items) { items = it }
             Spacer(Modifier.height(8.dp))
             Text("Summe: ${num(items.sumOf { it.carbs })} g KH", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+
+            SectionTitle("Topf-Rezept (nach Gewicht portionieren)")
+            FilterChip(
+                selected = isPotRecipe,
+                onClick = {
+                    isPotRecipe = !isPotRecipe
+                    if (isPotRecipe && yieldGrams == null) {
+                        val raw = Favorites.totalWeight(items)
+                        if (raw > 0.0) { yieldGrams = raw; yieldKey++ }
+                    }
+                },
+                label = { Text(if (isPotRecipe) "✓ Als Topf-Rezept nach Fertiggewicht" else "Als Topf-Rezept nach Fertiggewicht portionieren") }
+            )
+            if (isPotRecipe) {
+                Spacer(Modifier.height(6.dp))
+                androidx.compose.runtime.key(yieldKey) {
+                    NumberField("Fertiges Gesamtgewicht", yieldGrams, { v ->
+                        yieldGrams = v
+                        if (showTare && v != null && potTareGrams != null) fullGrams = v + potTareGrams!!
+                    }, Modifier.fillMaxWidth(), "g")
+                }
+                TextButton(onClick = { showTare = !showTare }) {
+                    Text(if (showTare) "Topf-Tara ausblenden" else "Topf-Tara abziehen (voll − leer)")
+                }
+                if (showTare) {
+                    PotTareFields(
+                        fullGrams = fullGrams,
+                        tareGrams = potTareGrams,
+                        onFullChange = { full ->
+                            fullGrams = full
+                            val t = potTareGrams
+                            if (full != null && t != null) PotCalculator.netWeightFromTare(full, t)?.let { yieldGrams = it; yieldKey++ }
+                        },
+                        onTareChange = { tare ->
+                            potTareGrams = tare
+                            val f = fullGrams
+                            if (f != null && tare != null) PotCalculator.netWeightFromTare(f, tare)?.let { yieldGrams = it; yieldKey++ }
+                        }
+                    )
+                }
+                potYield?.let { yn -> PotYieldSummaryCard(yn) }
+                Spacer(Modifier.height(6.dp))
+                NumberField("Übliche Tellerportion (optional)", defaultPortionGrams, { defaultPortionGrams = it }, Modifier.fillMaxWidth(), "g")
+                val dp = defaultPortionGrams
+                if (potYield != null && dp != null && dp > 0.0) {
+                    Text(
+                        "Standardportion (${num(dp)} g) = ${num(potYield.carbsPer100g * dp / 100.0)} g KH",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+            }
             if (!edit.isNew) {
                 Spacer(Modifier.height(12.dp))
                 TextButton(onClick = { confirmDelete = true }) {

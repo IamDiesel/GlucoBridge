@@ -234,10 +234,15 @@ object ContextDetector {
         return words.any { it in FOLDED_ALCOHOL_WORDS }
     }
 
-    fun containsAlcohol(meal: Meal): Boolean =
-        containsAlcohol(meal.name) ||
-            containsAlcohol(meal.note) ||
-            meal.items.any { containsAlcohol(it.name) }
+    fun containsAlcohol(meal: Meal, templatesById: Map<String, MealTemplate> = emptyMap()): Boolean {
+        if (containsAlcohol(meal.name) || containsAlcohol(meal.note)) return true
+        if (meal.items.any { item ->
+                containsAlcohol(item.name) ||
+                    (item.potTemplateId != null && templatesById[item.potTemplateId]?.items?.any { containsAlcohol(it.name) } == true)
+            }) return true
+        val tpl = meal.templateId.takeIf { it.isNotEmpty() }?.let { templatesById[it] }
+        return tpl?.items?.any { containsAlcohol(it.name) } == true
+    }
 
     fun noteTag(note: JournalNote): ContextTag? {
         if (note.tag != null) return note.tag
@@ -259,8 +264,9 @@ object ContextDetector {
             val tag = noteTag(n) ?: continue
             if (time in n.time..(n.time + tag.effectWindowMs)) out.add(tag)
         }
+        val templatesById = if (journal.templates.isEmpty()) emptyMap() else journal.templates.associateBy { it.id }
         for (m in journal.meals) {
-            if (!containsAlcohol(m)) continue
+            if (!containsAlcohol(m, templatesById)) continue
             if (time in (m.time - 30L * 60_000L)..(m.time + ContextTag.ALCOHOL.effectWindowMs)) {
                 out.add(ContextTag.ALCOHOL)
                 break
@@ -305,12 +311,28 @@ object ContextDetector {
     }
 
     /** Naehrwertsumme einer Positionsliste (Zucker, Ballaststoffe, Fett, Eiweiss, kcal, FPE). */
-    fun itemsNutrition(items: List<MealItem>, foodsById: Map<String, Food>): MealNutrition {
+    fun itemsNutrition(
+        items: List<MealItem>,
+        foodsById: Map<String, Food>,
+        templatesById: Map<String, MealTemplate> = emptyMap()
+    ): MealNutrition {
         val carbs = items.sumOf { it.carbs }
         var sugar = 0.0; var fiber = 0.0; var fat = 0.0; var prot = 0.0; var kcal = 0.0
         var hasSugar = false; var hasFiber = false; var hasFat = false; var hasProt = false; var hasKcal = false
         for (item in items) {
             if (item.carbsOnly || item.grams <= 0.0) continue
+            val potTpl = item.potTemplateId?.let { templatesById[it] }
+            val potYield = potTpl?.yieldGrams?.takeIf { it.isFinite() && it > 0.0 }
+            if (potTpl != null && potYield != null) {
+                val base = itemsNutrition(potTpl.items, foodsById, emptyMap())
+                val frac = item.grams / potYield
+                base.sugar?.let { sugar += it * frac; hasSugar = true }
+                base.fiber?.let { fiber += it * frac; hasFiber = true }
+                base.fat?.let { fat += it * frac; hasFat = true }
+                base.protein?.let { prot += it * frac; hasProt = true }
+                base.kcal?.let { kcal += it * frac; hasKcal = true }
+                continue
+            }
             val f = foodsById[item.foodId] ?: continue
             val prepScale = if (!item.cooked) 1.0 else {
                 f.cookFactor?.takeIf { it.isFinite() && it in 0.2..8.0 }?.let { 1.0 / it }
@@ -334,8 +356,12 @@ object ContextDetector {
     }
 
     /** Gesamtnaehrwerte einer Mahlzeit: bevorzugt gespeicherte Werte und ergaenzt fehlende aus den Zutaten. */
-    fun mealNutrition(meal: Meal, foodsById: Map<String, Food>): MealNutrition {
-        val fromItems = itemsNutrition(meal.items, foodsById)
+    fun mealNutrition(
+        meal: Meal,
+        foodsById: Map<String, Food>,
+        templatesById: Map<String, MealTemplate> = emptyMap()
+    ): MealNutrition {
+        val fromItems = itemsNutrition(meal.items, foodsById, templatesById)
         return MealNutrition(
             carbs = meal.carbs,
             sugar = meal.sugar ?: fromItems.sugar,
@@ -347,8 +373,12 @@ object ContextDetector {
     }
 
     /** Fett, Eiweiss und kcal einer Mahlzeit (entweder direkt gespeichert oder ueber verknuepfte Lebensmittel). */
-    fun mealMacros(meal: Meal, foodsById: Map<String, Food>): Triple<Double?, Double?, Double?> {
-        val n = mealNutrition(meal, foodsById)
+    fun mealMacros(
+        meal: Meal,
+        foodsById: Map<String, Food>,
+        templatesById: Map<String, MealTemplate> = emptyMap()
+    ): Triple<Double?, Double?, Double?> {
+        val n = mealNutrition(meal, foodsById, templatesById)
         return Triple(n.fat, n.protein, n.kcal)
     }
 }

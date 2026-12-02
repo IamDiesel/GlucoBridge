@@ -56,7 +56,10 @@ import de.glucobridge.domain.JournalNote
 import de.glucobridge.domain.Meal
 import de.glucobridge.domain.MealAnalysis
 import de.glucobridge.domain.MealItem
+import de.glucobridge.domain.MealNutrition
 import de.glucobridge.domain.MealTag
+import de.glucobridge.domain.MealTemplate
+import de.glucobridge.domain.PotYieldNutrition
 import de.glucobridge.domain.RecognizedFood
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -97,6 +100,10 @@ internal class MealDraft(val edit: Editing.MealEdit) {
     var photoItemsByFile by mutableStateOf<Map<String, List<MealItem>>>(emptyMap())
     var photoItemKeys by mutableStateOf<Set<String>>(emptySet())
     var recognizedOrigins by mutableStateOf<Map<String, String>>(emptyMap())
+    /** Original-Zutaten vor dem Teilen eines Topfes (fuer direktes Nachjustieren im selben Entwurf). */
+    var potSourceItems by mutableStateOf<List<MealItem>?>(null)
+    /** Naehrwertdichten einmalig geteilter Töpfe (ohne gespeichertes Rezept), geschluesselt per FoodSearch.fold(name). */
+    var potYields by mutableStateOf<Map<String, PotYieldNutrition>>(emptyMap())
     /** Ist das Mahlzeit-Blatt aufgeklappt? Und welcher Schritt: 0 = Liste, 1 = Abschluss. */
     var sheet by mutableStateOf(!edit.isNew)
     var step by mutableStateOf(0)
@@ -105,6 +112,47 @@ internal class MealDraft(val edit: Editing.MealEdit) {
     val scaled: List<MealItem> get() = if (scale == 1f) items else items.map { it.copy(grams = it.grams * scale) }
     val isEmpty: Boolean get() = items.isEmpty() && parked.isEmpty()
     val title: String get() = mealName.ifBlank { templateName }.ifBlank { dishName }.ifBlank { "Mahlzeit" }
+
+    fun resolveNutrition(
+        currentItems: List<MealItem>,
+        foodsById: Map<String, Food>,
+        templatesById: Map<String, MealTemplate>,
+        savedMeal: Meal? = null
+    ): MealNutrition {
+        if (savedMeal != null && currentItems == savedMeal.items) {
+            return ContextDetector.mealNutrition(savedMeal, foodsById, templatesById)
+        }
+        val base = ContextDetector.itemsNutrition(currentItems, foodsById, templatesById)
+        if (potYields.isEmpty() || currentItems.none { it.foodId == MealItem.POT_UNSAVED }) return base
+        var sugar = base.sugar ?: 0.0
+        var fiber = base.fiber ?: 0.0
+        var fat = base.fat ?: 0.0
+        var prot = base.protein ?: 0.0
+        var kcal = base.kcal ?: 0.0
+        var hasSugar = base.sugar != null
+        var hasFiber = base.fiber != null
+        var hasFat = base.fat != null
+        var hasProt = base.protein != null
+        var hasKcal = base.kcal != null
+        for (item in currentItems) {
+            if (item.foodId != MealItem.POT_UNSAVED || item.grams <= 0.0) continue
+            val yn = potYields[FoodSearch.fold(item.name)] ?: continue
+            val part = de.glucobridge.domain.PotCalculator.nutritionForPortion(yn, item.grams)
+            part.sugar?.let { sugar += it; hasSugar = true }
+            part.fiber?.let { fiber += it; hasFiber = true }
+            part.fat?.let { fat += it; hasFat = true }
+            part.protein?.let { prot += it; hasProt = true }
+            part.kcal?.let { kcal += it; hasKcal = true }
+        }
+        return MealNutrition(
+            carbs = base.carbs,
+            sugar = if (hasSugar) sugar else null,
+            fiber = if (hasFiber) fiber else null,
+            fat = if (hasFat) fat else null,
+            protein = if (hasProt) prot else null,
+            kcal = if (hasKcal) kcal else null
+        )
+    }
 
     fun add(more: List<MealItem>) { items = mergeItems(items, more) }
 
@@ -169,6 +217,7 @@ internal fun NewTab(
     var pendingFood by remember { mutableStateOf<Food?>(null) }
     var pendingIsNew by remember { mutableStateOf(false) }
     var finishWeighFood by remember { mutableStateOf<Food?>(null) }
+    var potPickTemplate by remember { mutableStateOf<MealTemplate?>(null) }
     var doseEdit by remember { mutableStateOf<Editing.DoseEdit?>(null) }
     var activityDialog by remember { mutableStateOf<ActivityEvent?>(null) }
     var noteDialog by remember { mutableStateOf<JournalNote?>(null) }
@@ -191,6 +240,16 @@ internal fun NewTab(
             food.id,
             cooked = useCooked
         )
+    }
+
+    fun handlePicked(picked: PickedEntry) {
+        if (picked.potTemplate != null) {
+            potPickTemplate = picked.potTemplate
+            return
+        }
+        val first = draft.isEmpty
+        draft.applyPicked(picked)
+        if (first) { draft.step = 0; draft.sheet = true }
     }
 
     LaunchedEffect(scanUi.seq) {
@@ -370,11 +429,7 @@ internal fun NewTab(
             // --- Favoriten zur Uhrzeit und zuletzt Gegessenes ---
             if (!searching) {
                 Spacer(Modifier.height(12.dp))
-                StartFavorites(vm, journal, time, add = { picked ->
-                    val first = draft.isEmpty
-                    draft.applyPicked(picked)
-                    if (first) { draft.step = 0; draft.sheet = true }
-                }, onBrowse = { picking = true })
+                StartFavorites(vm, journal, time, add = { picked -> handlePicked(picked) }, onBrowse = { picking = true })
             }
             if (editing || isExternal) {
                 TextButton(onClick = onClose) { Text(if (editing) "Bearbeiten abbrechen" else "Nachtragen abbrechen") }
@@ -388,11 +443,30 @@ internal fun NewTab(
 
     if (picking) {
         FavoritePicker(journal, onPick = { picked ->
-            val first = draft.isEmpty
-            draft.applyPicked(picked)
             picking = false
-            if (first) { draft.step = 0; draft.sheet = true }
+            handlePicked(picked)
         }, onDismiss = { picking = false })
+    }
+
+    potPickTemplate?.let { tpl ->
+        PotPortionDialog(
+            template = tpl,
+            journal = journal,
+            onPickPortion = { portionItem, portionGrams ->
+                val first = draft.isEmpty
+                draft.applyPicked(PickedEntry(listOf(portionItem), tpl.name, tpl.id))
+                potPickTemplate = null
+                if (tpl.defaultPortionGrams == null) vm.updateTemplatePortion(tpl.id, portionGrams)
+                if (first) { draft.step = 0; draft.sheet = true }
+            },
+            onPickRawItems = {
+                val first = draft.isEmpty
+                draft.applyPicked(PickedEntry(tpl.items, tpl.name, tpl.id))
+                potPickTemplate = null
+                if (first) { draft.step = 0; draft.sheet = true }
+            },
+            onDismiss = { potPickTemplate = null }
+        )
     }
 
     // Menge einer neu gewaehlten Zutat abfragen; direkt weiter zur Mahlzeit/Bolus oder weitere Zutat suchen.
@@ -501,6 +575,7 @@ private fun MealList(vm: JournalViewModel, journal: Journal, draft: MealDraft, o
     var editIndex by remember { mutableStateOf<Int?>(null) }
     var nameDialog by remember { mutableStateOf(false) }
     var weightDialog by remember { mutableStateOf(false) }
+    var potDialog by remember { mutableStateOf(false) }
     var confirmDelete by remember { mutableStateOf(false) }
     var showName by remember { mutableStateOf(draft.mealName.isNotBlank()) }
     var showNote by remember { mutableStateOf(draft.note.isNotBlank()) }
@@ -638,6 +713,12 @@ private fun MealList(vm: JournalViewModel, journal: Journal, draft: MealDraft, o
                     }
                     val weight = Favorites.totalWeight(scaled)
                     if (weight > 0.0) OutlinedButton(onClick = { weightDialog = true }) { Text("Gesamt ${num(weight)} g ändern") }
+                    val canSharePot = items.any { !it.carbsOnly } || draft.potSourceItems != null
+                    if (canSharePot) {
+                        OutlinedButton(onClick = { potDialog = true }) {
+                            Text(if (draft.potSourceItems != null) "Topf anpassen" else "Topf teilen")
+                        }
+                    }
                 }
             }
 
@@ -645,7 +726,8 @@ private fun MealList(vm: JournalViewModel, journal: Journal, draft: MealDraft, o
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 // Zuklappen und weitersuchen - die Mahlzeit bleibt in der Leiste.
                 OutlinedButton(onClick = { draft.sheet = false }, modifier = Modifier.weight(1f)) { Text("+ Zutat") }
-                if (items.isNotEmpty() && (draft.templateId.isEmpty() || draft.scale != 1f || items != edit.meal.items)) {
+                val hasPotOnly = items.isNotEmpty() && items.all { it.isPotPortion }
+                if (!hasPotOnly && items.isNotEmpty() && (draft.templateId.isEmpty() || draft.scale != 1f || items != edit.meal.items)) {
                     OutlinedButton(onClick = { nameDialog = true }, modifier = Modifier.weight(1f)) {
                         Text(if (draft.templateName.isBlank()) "Als Gericht merken" else "Gericht: ${draft.templateName}", maxLines = 1)
                     }
@@ -658,9 +740,9 @@ private fun MealList(vm: JournalViewModel, journal: Journal, draft: MealDraft, o
             }
             // Naehrwerte (Zucker, Ballaststoffe, Fett, Eiweiss, FPE, kcal) live aus Zutaten oder gespeicherter Mahlzeit.
             val foodsById = remember(journal.foods) { journal.foods.associateBy { it.id } }
-            val nut = remember(scaled, foodsById, edit.meal) {
-                if (scaled == edit.meal.items) ContextDetector.mealNutrition(edit.meal, foodsById)
-                else ContextDetector.itemsNutrition(scaled, foodsById)
+            val templatesById = remember(journal.templates) { journal.templates.associateBy { it.id } }
+            val nut = remember(scaled, foodsById, templatesById, draft.potYields, edit.meal) {
+                draft.resolveNutrition(scaled, foodsById, templatesById, edit.meal)
             }
             val extras = listOfNotNull(
                 nut.sugar?.let { s -> "davon Zucker ${num(s)} g" + (nut.sugarSharePct?.let { " ($it %)" } ?: "") },
@@ -822,6 +904,42 @@ private fun MealList(vm: JournalViewModel, journal: Journal, draft: MealDraft, o
             dismissButton = { TextButton(onClick = { weightDialog = false }) { Text("Abbrechen") } }
         )
     }
+    if (potDialog) {
+        val currentTpl = journal.templates.firstOrNull { it.id == draft.templateId }
+            ?: items.firstNotNullOfOrNull { it.potTemplateId?.let { tid -> journal.templates.firstOrNull { t -> t.id == tid } } }
+        val sourceItems = draft.potSourceItems
+            ?: currentTpl?.takeIf { items.all { item -> item.isPotPortion } }?.items
+            ?: scaled
+        PotDividerDialog(
+            items = sourceItems,
+            journal = journal,
+            initialName = draft.mealName.ifBlank { draft.templateName.ifBlank { draft.dishName } },
+            initialTemplate = currentTpl,
+            defaultTag = Favorites.tagAt(draft.time, journal.therapy),
+            onApply = { portionItem, yieldNut, saveTemplate ->
+                scope.launch {
+                    val finalItem = if (saveTemplate != null) {
+                        val savedTpl = vm.savePotTemplate(saveTemplate)
+                        draft.templateId = savedTpl.id
+                        draft.templateName = ""
+                        draft.templateTags = null
+                        draft.updateTemplateId = null
+                        portionItem.copy(foodId = MealItem.potRef(savedTpl.id))
+                    } else {
+                        draft.potYields = draft.potYields + (FoodSearch.fold(portionItem.name) to yieldNut)
+                        portionItem
+                    }
+                    draft.potSourceItems = sourceItems
+                    draft.items = listOf(finalItem)
+                    draft.parked = emptyList()
+                    draft.scale = 1f
+                    if (finalItem.name.isNotBlank()) draft.mealName = finalItem.name
+                    potDialog = false
+                }
+            },
+            onDismiss = { potDialog = false }
+        )
+    }
 }
 
 /**
@@ -845,9 +963,9 @@ private fun MealFinish(vm: JournalViewModel, journal: Journal, draft: MealDraft,
     val hasDose = units != null && units > 0.0
     val resolvedName = draft.mealName.trim().ifBlank { draft.templateName.trim() }.ifBlank { draft.dishName }
     val foodsById = remember(journal.foods) { journal.foods.associateBy { it.id } }
-    val nut = remember(scaled, foodsById, edit.meal) {
-        if (scaled == edit.meal.items) ContextDetector.mealNutrition(edit.meal, foodsById)
-        else ContextDetector.itemsNutrition(scaled, foodsById)
+    val templatesById = remember(journal.templates) { journal.templates.associateBy { it.id } }
+    val nut = remember(scaled, foodsById, templatesById, draft.potYields, edit.meal) {
+        draft.resolveNutrition(scaled, foodsById, templatesById, edit.meal)
     }
 
     fun save(withDose: Boolean) {
@@ -950,7 +1068,7 @@ private fun MealFinish(vm: JournalViewModel, journal: Journal, draft: MealDraft,
                 OutcomeLine(past, unit)
             } else if (carbs > 0.0) {
                 val previewMeal = Meal(edit.meal.id, time, scaled, resolvedName, draft.templateId, draft.note)
-                if (ContextDetector.containsAlcohol(previewMeal)) {
+                if (ContextDetector.containsAlcohol(previewMeal, templatesById)) {
                     Spacer(Modifier.height(8.dp))
                     Text(
                         "Alkohol erkannt – wird in der Auswertung getrennt von ruhigen Mahlzeiten betrachtet.",
