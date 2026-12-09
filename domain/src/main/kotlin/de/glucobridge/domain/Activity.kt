@@ -27,41 +27,59 @@ data class WatchPacket(
     val receivedAt: Long
 )
 
+/** Letztes Rohsignal der Uhr fuers aktuelle Vorhersage-Kontextfenster (ohne Umweg ueber das Journal). */
+data class LiveWatchSignal(
+    val state: String,
+    val exercise: String,
+    val hr: Int,
+    val hrAt: Long,
+    val receivedAt: Long
+)
+
 object ActivityTracker {
     const val TYPE_SLEEP = "Schlaf"
     const val TYPE_WALK = "Gehen"
     const val TYPE_TRAINING = "Training"
+    const val TYPE_EFFORT = "Belastung"
 
-    /** Kennungen der von der Uhr erzeugten Eintraege; von Hand angelegte tragen eine andere. */
+    /** Kennungen der von der Uhr bzw. aus Health Connect erzeugten Eintraege; manuelle tragen eine andere. */
     const val WATCH = "uhr-"
+    const val HEALTH_CONNECT = "hc-"
     private const val TRAINING = WATCH + "t-"
     private const val SLEEP = WATCH + "s-"
     private const val WALK = WATCH + "w-"
+    private const val EFFORT = WATCH + "e-"
 
     /** Schritte je Minute: ab hier beginnt "Gehen", darunter endet es (dazwischen laeuft es weiter). */
     const val WALK_ON = 70.0
     const val WALK_OFF = 40.0
+    /** Anhaltend erhoehter Puls ohne gestartetes Training/Gehen: Beginn ab 110 bpm, Ende unter 95 bpm. */
+    const val EFFORT_HR_ON = 110
+    const val EFFORT_HR_OFF = 95
     /** Kuerzere Abschnitte werden verworfen. */
     const val WALK_MIN_MS = 10L * 60_000L
     const val TRAINING_MIN_MS = 3L * 60_000L
     const val SLEEP_MIN_MS = 30L * 60_000L
+    const val EFFORT_MIN_MS = 10L * 60_000L
     /** Kommt so lange nichts mehr, gilt ein laufender Eintrag als beendet (zum Zeitpunkt der letzten Meldung). */
     const val TRAINING_STALE_MS = 6L * 60 * 60_000L
     const val SLEEP_STALE_MS = 16L * 60 * 60_000L
-    const val WALK_STALE_MS = 30L * 60_000L
+    const val WALK_STALE_MS = 40L * 60_000L
+    const val EFFORT_STALE_MS = 25L * 60_000L
     /** Abschnitte mit hoechstens dieser Luecke gehoeren zusammen. */
     const val JOIN_MS = 3L * 60_000L
     /** Zwei Schrittstaende taugen fuer ein Tempo, wenn sie so weit auseinanderliegen. */
     private const val STEP_SPAN_MIN = 1.0
-    private const val STEP_SPAN_MAX = 20.0
+    private const val STEP_SPAN_MAX = 35.0
 
     fun isFromWatch(e: ActivityEvent): Boolean = e.id.startsWith(WATCH)
+    fun isFromHealthConnect(e: ActivityEvent): Boolean = e.id.startsWith(HEALTH_CONNECT)
     fun isSleep(e: ActivityEvent): Boolean = e.id.startsWith(SLEEP) || e.type == TYPE_SLEEP
 
     /** Ende eines Eintrags fuer Anzeige und Rechnung: bei laufenden die letzte Meldung bzw. [now]. */
     fun endOf(e: ActivityEvent, now: Long): Long = when {
         e.end > 0L -> e.end
-        e.id.startsWith(WALK) -> maxOf(e.lastAt, e.start)
+        e.id.startsWith(WALK) || e.id.startsWith(EFFORT) -> maxOf(e.lastAt, e.start)
         else -> maxOf(now, e.start)
     }
 
@@ -88,12 +106,14 @@ object ActivityTracker {
     private fun minFor(e: ActivityEvent): Long = when {
         e.id.startsWith(SLEEP) -> SLEEP_MIN_MS
         e.id.startsWith(WALK) -> WALK_MIN_MS
+        e.id.startsWith(EFFORT) -> EFFORT_MIN_MS
         else -> TRAINING_MIN_MS
     }
 
     private fun staleFor(e: ActivityEvent): Long = when {
         e.id.startsWith(SLEEP) -> SLEEP_STALE_MS
         e.id.startsWith(WALK) -> WALK_STALE_MS
+        e.id.startsWith(EFFORT) -> EFFORT_STALE_MS
         else -> TRAINING_STALE_MS
     }
 
@@ -146,6 +166,7 @@ object ActivityTracker {
                     // Steht der Abschnitt schon abgeschlossen im Bestand, ist das Paket alt - nicht wieder oeffnen.
                     if (list.none { it.id == id }) {
                         if (prefix == TRAINING) open(WALK)?.let { close(it, minOf(start, maxOf(it.lastAt, it.start))) }
+                        open(EFFORT)?.let { close(it, minOf(start, maxOf(it.lastAt, it.start))) }
                         val type = if (prefix == SLEEP) TYPE_SLEEP else exerciseName(p.exercise)
                         list.add(ActivityEvent(id, start, 0L, type, lastAt = p.receivedAt))
                         changed = true
@@ -175,6 +196,7 @@ object ActivityTracker {
                     rate >= WALK_ON && w != null && p.prevStepsAt - w.lastAt <= JOIN_MS -> replace(w.copy(lastAt = p.stepsAt))
                     rate >= WALK_ON -> {
                         w?.let { close(it, maxOf(it.lastAt, it.start)) }
+                        open(EFFORT)?.let { close(it, minOf(p.prevStepsAt, maxOf(it.lastAt, it.start))) }
                         val id = WALK + (p.prevStepsAt / 60_000L)
                         if (list.none { it.id == id }) { list.add(ActivityEvent(id, p.prevStepsAt, 0L, TYPE_WALK, lastAt = p.stepsAt)); changed = true }
                     }
@@ -187,7 +209,120 @@ object ActivityTracker {
             }
         }
 
+        // 5) Anhaltend hoher Puls ohne gestartetes Training/Gehen/Schlaf -> als "Belastung" erfassen.
+        if (open(TRAINING) == null && open(SLEEP) == null && open(WALK) == null && p.hr > 0 && p.hrAt > 0L) {
+            val ef = open(EFFORT)
+            when {
+                p.hr >= EFFORT_HR_ON -> {
+                    if (ef != null && p.hrAt - maxOf(ef.lastAt, ef.start) <= EFFORT_STALE_MS) {
+                        replace(ef.copy(lastAt = maxOf(ef.lastAt, p.hrAt)))
+                    } else {
+                        ef?.let { close(it, maxOf(it.lastAt, it.start)) }
+                        val id = EFFORT + (p.hrAt / 60_000L)
+                        if (list.none { it.id == id }) {
+                            list.add(
+                                ActivityEvent(
+                                    id = id,
+                                    start = p.hrAt,
+                                    end = 0L,
+                                    type = TYPE_EFFORT,
+                                    avgHr = p.hr,
+                                    maxHr = p.hr,
+                                    samples = 1,
+                                    hrAt = p.hrAt,
+                                    lastAt = maxOf(p.receivedAt, p.hrAt)
+                                )
+                            )
+                            changed = true
+                        }
+                    }
+                }
+                ef != null && p.hr < EFFORT_HR_OFF && p.hrAt > ef.start -> close(ef, maxOf(ef.lastAt, ef.start))
+                ef != null && p.hrAt > ef.start -> replace(ef.copy(lastAt = maxOf(ef.lastAt, p.hrAt)))
+            }
+        }
+
         return if (changed) list.sortedBy { it.start } else activities
+    }
+
+    /**
+     * Externe Aktivitaeten (z. B. aus Health Connect) einmischen: vermeidet Duplikate zu Uhr- und manuellen
+     * Eintraegen und reichert generische Uhr-Eintraege ("Training", "Belastung", "Gehen") ggf. um genaue
+     * Sportart und Puls an. Manuelle Eintraege bleiben unberuehrt.
+     * @return (aktualisierte Liste oder selbe Instanz, Anzahl uebernommener/aktualisierter Eintraege)
+     */
+    fun mergeExternal(existing: List<ActivityEvent>, incoming: List<ActivityEvent>): Pair<List<ActivityEvent>, Int> {
+        if (incoming.isEmpty()) return existing to 0
+        val list = existing.toMutableList()
+        var changed = false
+        var touched = 0
+        for (inc in incoming) {
+            if (inc.end <= inc.start) continue
+            val incSleep = isSleep(inc)
+            val minDur = if (incSleep) SLEEP_MIN_MS else TRAINING_MIN_MS
+            if (inc.end - inc.start < minDur) continue
+
+            val sameIdIdx = list.indexOfFirst { it.id == inc.id }
+            if (sameIdIdx >= 0) {
+                if (list[sameIdIdx] != inc) {
+                    list[sameIdIdx] = inc
+                    changed = true
+                    touched++
+                }
+                continue
+            }
+
+            val overlapIdx = list.indexOfFirst { ex ->
+                if (isSleep(ex) != incSleep) return@indexOfFirst false
+                val exEnd = if (ex.end > 0L) ex.end else maxOf(ex.lastAt, ex.start)
+                val overlap = minOf(exEnd, inc.end) - maxOf(ex.start, inc.start)
+                if (overlap <= 0L) return@indexOfFirst false
+                val minLen = minOf((exEnd - ex.start).coerceAtLeast(1L), inc.end - inc.start)
+                overlap >= (minLen * 0.4).toLong() || overlap >= 5L * 60_000L || abs(ex.start - inc.start) <= 10L * 60_000L
+            }
+            if (overlapIdx >= 0) {
+                val ex = list[overlapIdx]
+                when {
+                    !isFromWatch(ex) && !isFromHealthConnect(ex) -> Unit
+                    isFromWatch(ex) -> {
+                        if (ex.ongoing) continue
+                        var updated = ex
+                        if (!incSleep && ex.type in setOf(TYPE_TRAINING, TYPE_EFFORT, TYPE_WALK) && inc.type != TYPE_TRAINING) {
+                            updated = updated.copy(type = inc.type)
+                        }
+                        if (ex.avgHr == 0 && inc.avgHr > 0) {
+                            updated = updated.copy(
+                                avgHr = inc.avgHr,
+                                maxHr = maxOf(ex.maxHr, inc.maxHr),
+                                samples = maxOf(ex.samples, inc.samples)
+                            )
+                        }
+                        if (updated != ex) {
+                            list[overlapIdx] = updated
+                            changed = true
+                            touched++
+                        }
+                    }
+                    else -> {
+                        if (ex.avgHr == 0 && inc.avgHr > 0) {
+                            list[overlapIdx] = ex.copy(
+                                avgHr = inc.avgHr,
+                                maxHr = maxOf(ex.maxHr, inc.maxHr),
+                                samples = maxOf(ex.samples, inc.samples)
+                            )
+                            changed = true
+                            touched++
+                        }
+                    }
+                }
+                continue
+            }
+
+            list.add(inc)
+            changed = true
+            touched++
+        }
+        return (if (changed) list.sortedBy { it.start } else existing) to touched
     }
 }
 

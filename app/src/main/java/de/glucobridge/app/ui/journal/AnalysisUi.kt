@@ -180,12 +180,31 @@ internal fun ReactionChart(
     }
 }
 
+@Composable
+private fun TableHeaderRow(left: String, right: String) {
+    Row(
+        Modifier.fillMaxWidth().padding(top = 2.dp, bottom = 4.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(left, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(right, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
+}
+
 /** Die Erfahrungskurve in Zahlen; mit [base] (aktueller Messwert) zusaetzlich als absolute Werte. */
 @Composable
 internal fun ReactionTable(r: Reaction, base: Int?, unit: GlucoseUnit = GlucoseUnit.MG_DL) {
     val small = MaterialTheme.typography.bodySmall
     val maxH = ((r.minutes.lastOrNull() ?: 240) / 60).coerceAtLeast(1)
     val hours = if (maxH > 6) listOf(1, 2, 4, 6, 9, 12).filter { it <= maxH } else (1..maxH).toList()
+    Text(
+        if (base != null) "Verlauf (${unitLabel(unit)} · Änderung → geschätzter Wert)"
+        else "Verlauf (Änderung in ${unitLabel(unit)})",
+        style = MaterialTheme.typography.labelSmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant
+    )
     for (hour in hours) {
         val (lo, mid, hi) = r.at(hour * 60) ?: continue
         Text(
@@ -383,7 +402,7 @@ private fun OverviewSection(
         if (ov.agp.size >= 6) {
             SectionTitle("24h-Tagesprofil (AGP)")
             AgpChart(ov.agp, lowTarget, highTarget, unit)
-            Text("Dunkle Linie = Median, inneres Band = 50 % der Werte (25.–75.), äußeres = 80 % (10.–90.).", style = small, color = muted)
+            Text("Dunkle Linie = Median (${unitLabel(unit)}), inneres Band = 50 % der Werte (25.–75.), äußeres = 80 % (10.–90.).", style = small, color = muted)
         }
     }
 
@@ -407,6 +426,7 @@ private fun OverviewSection(
             "Antippen öffnet die Eingabe zur passenden Zeit.",
             style = small, color = muted
         )
+        TableHeaderRow("Zeitpunkt · Verlauf (${unitLabel(unit)})", "Anstieg (${unitLabel(unit)})")
         rises.forEach { rise ->
             ListRow(
                 "${dayLabel(rise.start)}  ${clock(rise.start)}",
@@ -461,11 +481,11 @@ private fun TirBar(ov: OverviewReport, unit: GlucoseUnit) {
     }
     Spacer(Modifier.height(6.dp))
     val legend = listOf(
-        Triple("<${formatGlucose(54, unit)}", ov.veryLowPct, veryLowColor),
+        Triple("<${formatGlucose(54, unit)} ${unitLabel(unit)}", ov.veryLowPct, veryLowColor),
         Triple("Tief", ov.lowPct, lowColor),
         Triple("Ziel", ov.inRangePct, inColor),
         Triple("Hoch", ov.highPct, highColor),
-        Triple(">${formatGlucose(250, unit)}", ov.veryHighPct, veryHighColor)
+        Triple(">${formatGlucose(250, unit)} ${unitLabel(unit)}", ov.veryHighPct, veryHighColor)
     )
     FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
         legend.forEach { (lbl, pct, col) ->
@@ -590,6 +610,7 @@ private fun MealsSection(
 
     if (summaries.isNotEmpty()) {
         SectionTitle("Gerichte & Lebensmittel (${summaries.size})")
+        TableHeaderRow("Gericht / Lebensmittel", "Ø Gipfel (${unitLabel(unit)})")
         summaries.take(25).forEach { s ->
             DishReactionRow(s, expanded = expandedKey == s.key, unit = unit, j = j, onToggle = {
                 expandedKey = if (expandedKey == s.key) null else s.key
@@ -605,8 +626,8 @@ private fun MealsSection(
         if (fpeHi != null && fpeLo != null) {
             ListRow(
                 "Fett & Eiweiß (3→6 h Spätphase)",
-                "≥ 1,5 FPE (${macroImpact.fpeHighCount}×): ${formatDelta(fpeHi, unit)} vs. < 1,5 FPE (${macroImpact.fpeLowCount}×): ${formatDelta(fpeLo, unit)}",
-                formatDelta(fpeHi - fpeLo, unit)
+                "≥ 1,5 FPE (${macroImpact.fpeHighCount}×): ${formatDelta(fpeHi, unit)} vs. < 1,5 FPE (${macroImpact.fpeLowCount}×): ${formatDelta(fpeLo, unit)} ${unitLabel(unit)}",
+                "${formatDelta(fpeHi - fpeLo, unit)} ${unitLabel(unit)}"
             ) {}
             HorizontalDivider()
         }
@@ -616,12 +637,12 @@ private fun MealsSection(
         val sugLoPeak = macroImpact.sugarLowPeakDelta
         if (sugHiMin != null && sugLoMin != null) {
             val peakInfo = if (sugHiPeak != null && sugLoPeak != null) {
-                " · Gipfel ${formatDelta(sugHiPeak, unit)} vs. ${formatDelta(sugLoPeak, unit)}"
+                " · Gipfel ${formatDelta(sugHiPeak, unit)} vs. ${formatDelta(sugLoPeak, unit)} ${unitLabel(unit)}"
             } else ""
             ListRow(
                 "Zuckeranteil (≥ 35 % vs. < 35 % der KH)",
                 "Zuckerreich (${macroImpact.sugarHighCount}×) nach $sugHiMin min vs. komplex (${macroImpact.sugarLowCount}×) nach $sugLoMin min$peakInfo",
-                "${sugHiMin}m vs ${sugLoMin}m"
+                "${sugHiMin} vs. ${sugLoMin} min"
             ) {}
             HorizontalDivider()
         }
@@ -630,8 +651,8 @@ private fun MealsSection(
         if (fibHi != null && fibLo != null) {
             ListRow(
                 "Ballaststoffe (≥ 6 g vs. < 6 g)",
-                "Ballaststoffreich (${macroImpact.fiberHighCount}×): Gipfel ${formatDelta(fibHi, unit)} vs. niedrig (${macroImpact.fiberLowCount}×): ${formatDelta(fibLo, unit)}",
-                formatDelta(fibHi - fibLo, unit)
+                "Ballaststoffreich (${macroImpact.fiberHighCount}×): Gipfel ${formatDelta(fibHi, unit)} vs. niedrig (${macroImpact.fiberLowCount}×): ${formatDelta(fibLo, unit)} ${unitLabel(unit)}",
+                "${formatDelta(fibHi - fibLo, unit)} ${unitLabel(unit)}"
             ) {}
             HorizontalDivider()
         }
@@ -657,6 +678,7 @@ private fun MealsSection(
 
     if (cases.isNotEmpty()) {
         SectionTitle("Einzelne Verläufe (antippen für Details)")
+        TableHeaderRow("Mahlzeit · Verlauf (${unitLabel(unit)})", "Gipfel (${unitLabel(unit)})")
         cases.take(MAX_ROWS).forEach { c ->
             val o = Episodes.outcome(c.episode) ?: return@forEach
             val ctxTags = buildList {
@@ -664,9 +686,9 @@ private fun MealsSection(
                 if (c.stacked) add("überlagert")
                 c.contexts.forEach { add(it.label) }
             }
-            val leadTxt = c.leadMin?.let { if (it == 0) "SEA 0" else if (it > 0) "SEA ${it}m" else "nachher" }
+            val leadTxt = c.leadMin?.let { if (it == 0) "SEA 0 min" else if (it > 0) "SEA $it min" else "nachher" }
             val sub = buildList {
-                add("${num(c.meal.carbs)} g · ${num(c.units)} IE")
+                add("${num(c.meal.carbs)} g KH · ${num(c.units)} IE")
                 if (leadTxt != null) add(leadTxt)
                 add("Start ${formatGlucose(o.start, unit)} → Gipfel ${formatGlucose(o.peak, unit)} (${o.peakMinute} min)")
                 o.after3h?.let { add("3 h ${formatGlucose(it, unit)}") }
@@ -705,7 +727,7 @@ private fun DishReactionRow(
                 Text(s.title, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.SemiBold)
                 Text(
                     "$tag · ${s.quietCount} ruhig (${s.totalCount} gesamt) · Ø ${num(s.avgCarbs)} g KH" +
-                        (s.avgAfter3h?.let { " · 3 h ${formatDelta(it, unit)}" } ?: "") +
+                        (s.avgAfter3h?.let { " · 3 h ${formatDelta(it, unit)} ${unitLabel(unit)}" } ?: "") +
                         (if (macroNote.isNotEmpty()) " · $macroNote" else "") +
                         (if (s.lateRiseCount > 0) " · ${s.lateRiseCount}× Spätanstieg" else ""),
                     style = small, color = muted
@@ -731,11 +753,11 @@ private fun DishReactionRow(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        "${shortDate(c.meal.time)} ${clock(c.meal.time)} · ${num(c.meal.carbs)} g · ${num(c.units)} IE",
+                        "${shortDate(c.meal.time)} ${clock(c.meal.time)} · ${num(c.meal.carbs)} g KH · ${num(c.units)} IE",
                         style = small, modifier = Modifier.weight(1f)
                     )
                     Text(
-                        "${formatDelta(o.peak - o.start, unit)} (${o.peakMinute} min)" + (if (!c.quiet) " *" else ""),
+                        "${formatDelta(o.peak - o.start, unit)} ${unitLabel(unit)} (${o.peakMinute} min)" + (if (!c.quiet) " *" else ""),
                         style = small, fontWeight = FontWeight.Medium
                     )
                 }
@@ -777,7 +799,7 @@ private fun BolusSection(j: Journal, report: BolusReport?, unit: GlucoseUnit, on
                     if (avgTdd != null && ref1800 != null) {
                         val b = report.avgDailyBolus
                         val ba = report.avgDailyBasal
-                        val splitTxt = if (b != null && ba != null) " (${num(b)} Bolus + ${num(ba)} Basal)" else ""
+                        val splitTxt = if (b != null && ba != null) " (${num(b)} IE Bolus + ${num(ba)} IE Basal)" else ""
                         Text(
                             "Ø Tagesdosis (TDD): ${num(avgTdd)} IE$splitTxt · Orientierung nach 1800er-Regel: ~${formatGlucose(ref1800.roundToInt(), unit)} ${unitLabel(unit)}/IE",
                             style = small, color = muted
@@ -798,6 +820,10 @@ private fun BolusSection(j: Journal, report: BolusReport?, unit: GlucoseUnit, on
             ReactionChart(r, unit)
             ReactionTable(r, null, unit)
         }
+        if (report.corrections.isNotEmpty()) {
+            Spacer(Modifier.height(6.dp))
+            TableHeaderRow("Korrektur · Verlauf (${unitLabel(unit)})", "Wirkung (${unitLabel(unit)}/IE)")
+        }
         report.corrections.take(12).forEach { c ->
             val desc = "${num(c.dose.units)} IE · Start ${formatGlucose(c.start, unit)} → " +
                 (c.after3h?.let { "3 h ${formatGlucose(it, unit)}" } ?: "Tief ${formatGlucose(c.nadir, unit)}") +
@@ -805,7 +831,7 @@ private fun BolusSection(j: Journal, report: BolusReport?, unit: GlucoseUnit, on
             ListRow(
                 "${shortDate(c.dose.time)} ${clock(c.dose.time)}  Bolus",
                 desc,
-                "${formatDelta((-c.dropPerUnit).roundToInt(), unit)}/IE"
+                formatDelta((-c.dropPerUnit).roundToInt(), unit)
             ) { onEdit(Editing.DoseEdit(c.dose, false)) }
             HorizontalDivider()
         }
@@ -813,6 +839,7 @@ private fun BolusSection(j: Journal, report: BolusReport?, unit: GlucoseUnit, on
 
     if (report.seaBuckets.isNotEmpty()) {
         SectionTitle("Spritz-Ess-Abstand (SEA)")
+        TableHeaderRow("Abstand · Verlauf (${unitLabel(unit)})", "Ø Gipfel (${unitLabel(unit)})")
         report.seaBuckets.forEach { b ->
             ListRow(
                 "${b.label} (${b.count}×)",
@@ -831,12 +858,12 @@ private fun BolusSection(j: Journal, report: BolusReport?, unit: GlucoseUnit, on
             val observedCf = dp.observedCf
             val median3h = dp.medianMeal3hDelta
             val line1 = if (observedCf != null) {
-                "Korrektur (${dp.correctionCount}×): Ø ${formatDelta((-observedCf).roundToInt(), unit)}/IE" +
-                    (dp.configuredCf?.let { " (eingestellt ${formatGlucose(it.roundToInt(), unit)}/IE)" } ?: "")
+                "Korrektur (${dp.correctionCount}×): Ø ${formatDelta((-observedCf).roundToInt(), unit)} ${unitLabel(unit)}/IE" +
+                    (dp.configuredCf?.let { " (eingestellt ${formatGlucose(it.roundToInt(), unit)} ${unitLabel(unit)}/IE)" } ?: "")
             } else null
             val line2 = if (median3h != null) {
                 "Mahlzeiten (${dp.mealCount}×): nach 3 h ${formatDelta(median3h, unit)} ${unitLabel(unit)}" +
-                    (dp.configuredCarbFactor?.let { " (Faktor ${num(it)} IE/10 g)" } ?: "")
+                    (dp.configuredCarbFactor?.let { " (Faktor ${num(it)} IE/10 g KH)" } ?: "")
             } else null
             if (line1 != null || line2 != null) {
                 ListRow(title, listOfNotNull(line1, line2).joinToString("\n"), "") {}
@@ -930,6 +957,7 @@ private fun BasalSection(j: Journal, report: BasalReport?, unit: GlucoseUnit) {
 
     if (report.doseGroups.isNotEmpty()) {
         SectionTitle("Vergleich nach Basaldosis (24 h)")
+        TableHeaderRow("Basaldosis (24 h)", "Drift (${unitLabel(unit)}/h)")
         report.doseGroups.forEach { g ->
             ListRow("${num(g.units)} IE", "${g.nights} ruhige Nächte", formatRatePerHour(g.medianDriftPerHour, unit)) {}
             HorizontalDivider()
@@ -944,6 +972,7 @@ private fun BasalSection(j: Journal, report: BasalReport?, unit: GlucoseUnit) {
             color = muted
         )
         Spacer(Modifier.height(4.dp))
+        TableHeaderRow("Stunden nach Gabe", "Drift (${unitLabel(unit)}/h)")
         report.phaseBuckets.forEach { b ->
             ListRow(b.label, "${b.samples} ruhige 2h-Abschnitte", formatRatePerHour(b.medianDriftPerHour, unit)) {}
             HorizontalDivider()
@@ -964,6 +993,7 @@ private fun BasalSection(j: Journal, report: BasalReport?, unit: GlucoseUnit) {
     if (list.isEmpty()) {
         Text("Keine Nächte in dieser Kategorie.", style = small, color = muted)
     } else {
+        TableHeaderRow("Nacht · Verlauf (${unitLabel(unit)})", "Drift (${unitLabel(unit)}/h)")
         list.take(20).forEach { n ->
             val label = "${shortDate(n.start)} · ${if (n.fromSleep) "Schlaf" else "Nacht"} ${clock(n.start)}–${clock(n.end)}"
             val sub = "${formatGlucose(n.startVal, unit)} → ${formatGlucose(n.endVal, unit)} ${unitLabel(unit)} (Tief ${formatGlucose(n.minVal, unit)})" +
@@ -988,10 +1018,11 @@ private fun ActivitySection(
     var expandedType by rememberSaveable { mutableStateOf<String?>(null) }
 
     Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        listOf("Alle Einheiten", "Mit Bolus (IOB ≥ 0,5)", "Ohne Bolus").forEachIndexed { idx, lbl ->
+        listOf("Alle Einheiten", "Mit Bolus (IOB ≥ 0,5 IE)", "Ohne Bolus").forEachIndexed { idx, lbl ->
             FilterChip(selected = iobFilter == idx, onClick = { onIobFilter(idx) }, label = { Text(lbl) })
         }
     }
+    Text("IOB = noch aktives Bolus-Insulin im Körper (Insulin on Board).", style = small, color = muted)
 
     if (report.byType.isEmpty()) {
         Spacer(Modifier.height(6.dp))
@@ -1000,6 +1031,7 @@ private fun ActivitySection(
     }
 
     SectionTitle("Wirkung nach Sportart (${report.cases.size} Einheiten)")
+    TableHeaderRow("Sportart · Kennwerte", "Ø Verlauf (${unitLabel(unit)} / 30 min)")
     report.byType.forEach { s ->
         val expanded = expandedType == s.type
         Column(Modifier.fillMaxWidth().clickable { expandedType = if (expanded) null else s.type }.padding(vertical = 8.dp)) {
@@ -1008,18 +1040,23 @@ private fun ActivitySection(
                     Text("${s.type} (${s.count}×)", style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.SemiBold)
                     val meta = buildList {
                         add("Ø ${s.avgDurationMin} min")
-                        s.avgHr?.let { add("Ø Puls $it") }
-                        s.medianPostLow?.let { add("Tief danach ${formatGlucose(it, unit)} (Hypo ${s.hypoAfterPct} %)") }
+                        s.avgHr?.let { add("Ø Puls $it bpm") }
+                        s.medianPostLow?.let { add("Tief danach ${formatGlucose(it, unit)} ${unitLabel(unit)} (Hypo ${s.hypoAfterPct} %)") }
                     }.joinToString(" · ")
                     Text(meta, style = small, color = muted)
-                    val iobCompare = buildList {
-                        s.withIobDeltaPer30Min?.let { add("mit Bolus (${s.withIobCount}×): ${formatDelta(it.roundToInt(), unit)}/30 min") }
-                        s.noIobDeltaPer30Min?.let { add("ohne Bolus (${s.noIobCount}×): ${formatDelta(it.roundToInt(), unit)}/30 min") }
-                    }.joinToString(" · ")
+                    val iobCompare = when {
+                        s.withIobDeltaPer30Min != null && s.noIobDeltaPer30Min != null ->
+                            "mit Bolus (${s.withIobCount}×): ${formatDelta(s.withIobDeltaPer30Min!!.roundToInt(), unit)} · ohne Bolus (${s.noIobCount}×): ${formatDelta(s.noIobDeltaPer30Min!!.roundToInt(), unit)} ${unitLabel(unit)}/30 min"
+                        s.withIobDeltaPer30Min != null ->
+                            "mit Bolus (${s.withIobCount}×): ${formatDelta(s.withIobDeltaPer30Min!!.roundToInt(), unit)} ${unitLabel(unit)}/30 min"
+                        s.noIobDeltaPer30Min != null ->
+                            "ohne Bolus (${s.noIobCount}×): ${formatDelta(s.noIobDeltaPer30Min!!.roundToInt(), unit)} ${unitLabel(unit)}/30 min"
+                        else -> ""
+                    }
                     if (iobCompare.isNotEmpty()) Text(iobCompare, style = small, color = muted)
                 }
                 Text(
-                    "${formatDelta(s.medianDeltaPer30Min.roundToInt(), unit)}/30m",
+                    formatDelta(s.medianDeltaPer30Min.roundToInt(), unit),
                     style = MaterialTheme.typography.bodyLarge,
                     fontWeight = FontWeight.Bold
                 )
@@ -1033,7 +1070,7 @@ private fun ActivitySection(
                 s.cases.take(6).forEach { c ->
                     Text(
                         "${shortDate(c.event.start)} ${clock(c.event.start)} (${c.durationMin} min): " +
-                            "${formatGlucose(c.startVal, unit)} → ${formatGlucose(c.endVal, unit)} (${formatDelta(c.duringDelta, unit)})" +
+                            "${formatGlucose(c.startVal, unit)} → ${formatGlucose(c.endVal, unit)} ${unitLabel(unit)} (${formatDelta(c.duringDelta, unit)})" +
                             (if (c.withIob) " · IOB ${num(c.startIob)} IE" else ""),
                         style = small, color = muted
                     )
@@ -1084,10 +1121,14 @@ private fun ExceptionsSection(
             ReactionTable(curve, null, unit)
         } ?: Text("Verlaufskurve ab ${j.therapy.minQuietCases} Anlässen.", style = small, color = muted)
 
+        if (report.alcoholCases.isNotEmpty()) {
+            Spacer(Modifier.height(6.dp))
+            TableHeaderRow("Anlass · Verlauf (${unitLabel(unit)})", "Abfall (${unitLabel(unit)})")
+        }
         report.alcoholCases.take(10).forEach { a ->
             ListRow(
                 "${shortDate(a.time)} ${clock(a.time)}  ${a.label}",
-                "Start ${formatGlucose(a.startVal, unit)} → Tief ${formatGlucose(a.minVal, unit)} nach ${String.format(Locale.GERMANY, "%.1f", a.minHour)} h" +
+                "Start ${formatGlucose(a.startVal, unit)} → Tief ${formatGlucose(a.minVal, unit)} ${unitLabel(unit)} nach ${String.format(Locale.GERMANY, "%.1f", a.minHour)} h" +
                     (if (a.hypo) " · Tief!" else ""),
                 formatDelta(a.minVal - a.startVal, unit)
             ) {
@@ -1131,7 +1172,7 @@ private fun ExceptionsSection(
                 val bol = cmp.dailyBolus
                 val qBol = cmp.quietDailyBolus
                 if (bol != null && qBol != null && qBol > 0.0) {
-                    add("Bolus ${num(bol)} vs. ${num(qBol)} IE/T")
+                    add("Bolus ${num(bol)} vs. ${num(qBol)} IE/Tag")
                 }
             }.joinToString("\n")
             ListRow("${cmp.tag.label} (${cmp.days} Tage)", details, "") {}

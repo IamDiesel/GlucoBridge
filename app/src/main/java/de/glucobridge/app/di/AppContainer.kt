@@ -36,12 +36,24 @@ class AppContainer(context: Context) {
 
     private val lowDecisionStore = SharedPrefsLowDecisionStore(context.applicationContext)
 
-    val glucoseRepository: GlucoseRepository =
-        GlucoseRepositoryImpl(selector, sessionStore, historyStore, settingsStore, lowDecisionStore)
-
     // --- Tagebuch (Mahlzeiten, Insulin, Lebensmittel): eigener Bestand, getrennt vom Glukose-Verlauf ---
     val journalRepository = de.glucobridge.data.repository.JournalRepository(
         de.glucobridge.data.repository.FileJournalStore(java.io.File(context.applicationContext.filesDir, "journal"))
+    )
+    private val watchActivityLog = de.glucobridge.app.data.WatchActivityLog(context.applicationContext)
+
+    val glucoseRepository: GlucoseRepository = GlucoseRepositoryImpl(
+        selector = selector,
+        sessionStore = sessionStore,
+        historyStore = historyStore,
+        settingsStore = settingsStore,
+        decisionStore = lowDecisionStore,
+        journalFlow = journalRepository.journal,
+        liveWatchProvider = {
+            watchActivityLog.snapshot().current?.let {
+                de.glucobridge.domain.LiveWatchSignal(it.state, it.exercise, it.hr, it.hrAt, it.receivedAt)
+            }
+        }
     )
     /** Lebensmittel online nachschlagen (Open Food Facts + USDA) mit persistentem Such-Cache. */
     val foodLookup = de.glucobridge.app.data.FoodLookup(
@@ -84,7 +96,7 @@ class AppContainer(context: Context) {
     val healthConnectExporter = HealthConnectExporter(context.applicationContext)
     val nightscoutUploader = NightscoutUploader()
     @Suppress("unused")
-    private val exportSync = ExportSync(glucoseRepository, exportSettingsStore, healthConnectExporter, nightscoutUploader)
+    private val exportSync = ExportSync(glucoseRepository, exportSettingsStore, healthConnectExporter, nightscoutUploader, journalRepository)
 
     val aleAvailable: Boolean get() = selector.aleAvailable
 

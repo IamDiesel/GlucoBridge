@@ -22,7 +22,7 @@ import java.util.Locale
 
 /**
  * Reiter "Uhr": Was meldet die Uhr ueber Bewegung und Training, und wie schnell kommt es an?
- * Erster Versuch - hier wird nur mitgeschrieben; Vorschau und Alarme nutzen die Daten noch nicht.
+ * Training, Gehen, Schlaf und hoher Puls fliessen ins Tagebuch, in die Analyse und in die Vorschau ein.
  */
 @Composable
 internal fun WatchActivitySection() {
@@ -40,7 +40,7 @@ internal fun WatchActivitySection() {
     val small = MaterialTheme.typography.bodySmall
     val body = MaterialTheme.typography.bodyMedium
 
-    SectionTitle("Bewegung und Training von der Uhr (Versuch)")
+    SectionTitle("Bewegung und Training von der Uhr")
     val c = snap.current
     if (c == null) {
         Text(
@@ -84,7 +84,8 @@ internal fun WatchActivitySection() {
     Text(
         "Zustandswechsel und hoher Puls (ab 110) werden sofort gesendet, alles andere höchstens alle 5 Minuten " +
             "und darf vom System gebündelt werden. „Verzug“ = Zeit vom Ereignis auf der Uhr bis zur Ankunft hier. " +
-            "Zum Testen: Sportprogramm auf der Uhr starten und beenden, spazieren gehen, eine Nacht tragen.",
+            "Erkannt werden gestartete Trainings, zügiges Gehen, Schlaf sowie anhaltend hoher Puls (ab 110 bpm); " +
+            "Ergänzend lassen sich Trainings/Schlaf unter Export → Health Connect importieren.",
         style = small, color = muted
     )
     TextButton(onClick = { log.reset(); resets++ }) { Text("Protokoll leeren") }

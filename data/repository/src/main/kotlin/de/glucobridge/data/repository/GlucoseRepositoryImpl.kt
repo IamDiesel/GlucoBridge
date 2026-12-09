@@ -20,6 +20,8 @@ import de.glucobridge.domain.SensorInfo
 import de.glucobridge.domain.GlucoseRepository
 import de.glucobridge.domain.GlucoseState
 import de.glucobridge.domain.HistoryStore
+import de.glucobridge.domain.Journal
+import de.glucobridge.domain.LiveWatchSignal
 import de.glucobridge.domain.PollInterval
 import de.glucobridge.domain.PollPolicy
 import de.glucobridge.domain.SessionStore
@@ -41,12 +43,16 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Waehlt die Datenquelle gemaess Settings (FR-P7): Default ALE, Fallback REST.
@@ -73,7 +79,9 @@ class GlucoseRepositoryImpl(
     private val historyStore: HistoryStore,
     private val settingsStore: SettingsStore,
     private val decisionStore: LowDecisionStore = MemoryLowDecisionStore(),
-    private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
+    private val journalFlow: StateFlow<Journal?>? = null,
+    private val liveWatchProvider: () -> LiveWatchSignal? = { null }
 ) : GlucoseRepository {
 
     private val _state = MutableStateFlow<GlucoseState>(GlucoseState.LoggedOut)
@@ -108,6 +116,7 @@ class GlucoseRepositoryImpl(
     @Volatile private var lastContent: GlucoseState.Content? = null
     // Entscheidungen des Nutzers zu Tiefs (Fehlalarm / war echt). Nur unter fetchMutex aendern.
     @Volatile private var decisions: List<LowDecision> = emptyList()
+    private val rebuilding = AtomicBoolean(false)
 
     init {
         scope.launch {
@@ -116,6 +125,18 @@ class GlucoseRepositoryImpl(
             if (sessionStore.load() != null) {          // FR-A3: Auto-Restore
                 _state.value = GlucoseState.Loading
                 startPolling()
+            }
+        }
+        if (journalFlow != null) {
+            scope.launch {
+                journalFlow
+                    .map { j -> if (j == null) null else Triple(j.doses, j.meals, j.activities) }
+                    .distinctUntilChanged()
+                    .drop(1)
+                    .collect {
+                        delay(400L)
+                        fetchMutex.withLock { recompute(System.currentTimeMillis()) }
+                    }
             }
         }
     }
@@ -265,17 +286,40 @@ class GlucoseRepositoryImpl(
 
     private fun trendKey(s: Settings): String = listOf(
         s.trendSource, s.trendSensitivity, s.trendFallEarlier, s.trendRiseSlight, s.trendRiseStrong,
-        s.trendFallSlight, s.trendFallStrong, s.forecastEnabled, s.forecastCoverage, s.extremeEnabled,
-        s.extremeMode, s.extremeRarityPermille, s.extremeManualRate,
+        s.trendFallSlight, s.trendFallStrong, s.forecastEnabled, s.forecastContextEnabled, s.forecastCoverage,
+        s.extremeEnabled, s.extremeMode, s.extremeRarityPermille, s.extremeManualRate,
         s.sensorCleanup, s.alarmLowEnabled, s.alarmLowMgDl, s.target.lowMgDl
     ).joinToString("|")
 
-    /** Gelerntes Modell bei Bedarf (erstmals, danach alle 6 h) aus dem gespeicherten Verlauf aufbauen. */
+    /** Gelerntes Modell synchron aufbauen (z. B. beim Kaltstart oder fuer trendModelStatus). */
     private suspend fun ensureTrendModel(now: Long) {
         if (!trendEngine.modelDue(now)) return
         // Gelernt wird aus den bereinigten Werten: Sensorstoerungen sind kein Stoffwechsel.
         runCatching {
-            trendEngine.rebuild(cleaned(historyStore.since(now - TrendEngine.LEARN_WINDOW_MS), Long.MAX_VALUE).readings, now)
+            val cleanedReadings = cleaned(historyStore.since(now - TrendEngine.LEARN_WINDOW_MS), Long.MAX_VALUE).readings
+            trendEngine.rebuild(cleanedReadings, now, journalFlow?.value)
+        }
+    }
+
+    /** 6-h-Rebuild asynchron ausserhalb von fetchMutex anstossen, damit Live-Abrufe nicht warten. */
+    private suspend fun triggerRebuildIfDue(now: Long) {
+        if (!trendEngine.modelDue(now)) return
+        if (trendEngine.modelSize == 0 && !rebuilding.get()) {
+            ensureTrendModel(now)
+            return
+        }
+        if (rebuilding.compareAndSet(false, true)) {
+            scope.launch(Dispatchers.Default) {
+                try {
+                    runCatching {
+                        val cleanedReadings = cleaned(historyStore.since(now - TrendEngine.LEARN_WINDOW_MS), Long.MAX_VALUE).readings
+                        trendEngine.rebuild(cleanedReadings, now, journalFlow?.value)
+                    }
+                    fetchMutex.withLock { recompute(System.currentTimeMillis()) }
+                } finally {
+                    rebuilding.set(false)
+                }
+            }
         }
     }
 
@@ -288,10 +332,16 @@ class GlucoseRepositoryImpl(
     ): GlucoseState.Content {
         val s = _settings.value
         val info: TrendInfo? = runCatching {
-            if (s.forecastEnabled) ensureTrendModel(now)
+            if (s.forecastEnabled) triggerRebuildIfDue(now)
             // Aus den bereinigten Werten: ein widerlegter Einbruch darf Pfeil und Vorschau nicht verbiegen.
             val from = raw.timestampEpochMillis - TrendEngine.RECENT_WINDOW_MS
-            trendEngine.evaluate(history.filter { it.timestampEpochMillis >= from }, raw, s)
+            trendEngine.evaluate(
+                history.filter { it.timestampEpochMillis >= from },
+                raw,
+                s,
+                journal = journalFlow?.value,
+                liveWatch = liveWatchProvider()
+            )
         }.getOrNull()
         val shown = if (s.trendSource == TrendSource.COMPUTED) raw.copy(trend = info?.computed ?: Trend.UNKNOWN) else raw
         return GlucoseState.Content(shown, history, info, sensor)

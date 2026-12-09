@@ -812,6 +812,25 @@ private fun ExportSettingsTab(vm: GlucoseViewModel, modifier: Modifier = Modifie
         cfg = store.load()
         hcStatus = if (ok) "Health Connect freigegeben." else "Freigabe abgelehnt."
     }
+    val hcReadLauncher = rememberLauncherForActivityResult(
+        PermissionController.createRequestPermissionResultContract()
+    ) {
+        scope.launch {
+            val ok = hc.hasReadActivityPermission()
+            val updated = store.load().copy(healthConnectImportActivities = ok)
+            store.save(updated)
+            cfg = updated
+            if (ok) {
+                val now = System.currentTimeMillis()
+                val ev = runCatching { hc.readActivities(now - 30L * 86_400_000L, now) }.getOrDefault(emptyList())
+                val n = container.journalRepository.mergeExternalActivities(ev)
+                hcStatus = if (n > 0) "Training & Schlaf freigegeben · $n Einträge übernommen."
+                else "Training & Schlaf freigegeben (keine neuen Einträge in 30 Tagen)."
+            } else {
+                hcStatus = "Lese-Freigabe für Training & Schlaf abgelehnt."
+            }
+        }
+    }
 
     fun persist(next: ExportSettings) { cfg = next; store.save(next) }
 
@@ -1019,6 +1038,58 @@ private fun ExportSettingsTab(vm: GlucoseViewModel, modifier: Modifier = Modifie
             },
             modifier = Modifier.fillMaxWidth()
         ) { Text("Zeitraum nach Health Connect schreiben") }
+        Spacer(Modifier.height(12.dp))
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+            Text("Training & Schlaf automatisch einlesen", modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
+            Switch(
+                checked = cfg.healthConnectImportActivities,
+                onCheckedChange = { on ->
+                    if (on) {
+                        if (!hc.available()) {
+                            hcStatus = "Health Connect ist auf diesem Gerät nicht verfügbar."
+                        } else {
+                            scope.launch {
+                                if (hc.hasReadActivityPermission()) {
+                                    persist(cfg.copy(healthConnectImportActivities = true))
+                                    val now = System.currentTimeMillis()
+                                    val ev = runCatching { hc.readActivities(now - 30L * 86_400_000L, now) }.getOrDefault(emptyList())
+                                    val n = container.journalRepository.mergeExternalActivities(ev)
+                                    hcStatus = if (n > 0) "$n Aktivitäten aus Health Connect übernommen." else "Keine neuen Aktivitäten gefunden."
+                                } else {
+                                    hcReadLauncher.launch(hc.readActivityPermissions)
+                                }
+                            }
+                        }
+                    } else {
+                        persist(cfg.copy(healthConnectImportActivities = false))
+                    }
+                }
+            )
+        }
+        Text(
+            "Übernimmt Workouts (inkl. Fitbit/Pixel Watch), Schlafzeiten und Puls für Analyse & Vorhersage (ohne Duplikate).",
+            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Spacer(Modifier.height(8.dp))
+        OutlinedButton(
+            onClick = {
+                scope.launch {
+                    if (!hc.available()) { hcStatus = "Health Connect nicht verfügbar."; return@launch }
+                    if (!hc.hasReadActivityPermission()) {
+                        hcReadLauncher.launch(hc.readActivityPermissions)
+                        return@launch
+                    }
+                    runCatching {
+                        val now = System.currentTimeMillis()
+                        val ev = hc.readActivities(now - 30L * 86_400_000L, now)
+                        container.journalRepository.mergeExternalActivities(ev)
+                    }.onSuccess { n ->
+                        hcStatus = if (n > 0) "$n Aktivitäten übernommen oder aktualisiert." else "Keine neuen Aktivitäten in den letzten 30 Tagen."
+                    }.onFailure { hcStatus = "HC-Import-Fehler: ${it.message}" }
+                }
+            },
+            modifier = Modifier.fillMaxWidth()
+        ) { Text("Training & Schlaf jetzt importieren (30 Tage)") }
         hcStatus?.let {
             Spacer(Modifier.height(6.dp))
             Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)

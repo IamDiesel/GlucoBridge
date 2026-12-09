@@ -206,4 +206,56 @@ class TrendTest {
         assertEquals(blind.fan(0.0, 120, 0.0, 120.0, 80, 3 * 60 + 25)!!.mid[2].toDouble(), blind.fan(0.0, 120, 0.0, 120.0, 80, 15 * 60 + 25)!!.mid[2].toDouble(), 0.0001)
         assertNotNull(model.pinball(80, 60, 50))
     }
+
+    @Test fun `Bedingte Extremlinie spiegelt stark fallende Nachbarn statt flacher Naechte`() {
+        val t0 = 1_000_000_000_000L
+        // 3 Tage: meistens flach bei 130, aber alle 3 Stunden ein kraeftiger Sturz von 200 auf 110 (-2/min).
+        val n = 3 * 1440
+        val ts = LongArray(n) { t0 + it * min }
+        val values = IntArray(n) { i ->
+            val cyc = i % 180
+            when {
+                cyc < 30 -> 130 + (cyc * 70) / 30
+                cyc < 75 -> (200 - (cyc - 30) * 2).coerceAtLeast(110)
+                else -> 130
+            }
+        }
+        val model = ForecastModel.build(ts, values, ts.last())
+        val fastDrop = model.fan(-2.0, 170, -2.0, 170.0, 80, 600, extremePermille = 5)!!
+        val calm = model.fan(0.0, 130, 0.0, 130.0, 80, 600, extremePermille = 5)!!
+        assertNotNull(fastDrop.extreme)
+        assertTrue("Steiler Abfall hat tiefere Extremlinie: ${fastDrop.extreme!![2]} vs ${calm.extreme!![2]}",
+            fastDrop.extreme!![2] < calm.extreme!![2] - 10f)
+        assertNotNull(model.pinball(80, 60, 40))
+    }
+
+    @Test fun `Fehlende prevRate bleibt stabil bei Abfrage`() {
+        val t0 = 1_000_000_000_000L
+        val data = line(-1.0, 2 * 1440, t0 = t0)
+        val (ts, v) = arrays(data)
+        val model = ForecastModel.build(ts, v, ts.last())
+        val f = model.fan(-1.0, 130, prevRate = null, fitted = 130.0, coverage = 80, minuteOfDay = 720)
+        assertNotNull(f)
+        assertEquals(-15.0, f!!.mid[2].toDouble(), 2.0)
+    }
+
+    @Test fun `Kontext mit Sport und Rest-Bolus senkt Vorschau und erzeugt Kontext-Hinweis`() {
+        val t0 = 1_000_000_000_000L
+        val readings = List(30) { i -> GlucoseReading(130, Trend.STABLE, t0 + i * min) }
+        val bolus = InsulinDose("b1", t0 + 5 * min, 4.0, InsulinKind.BOLUS)
+        val sport = ActivityEvent("uhr-t-1", t0 + 10 * min, 0L, "Laufen", avgHr = 148, maxHr = 160, samples = 5, hrAt = t0 + 29 * min, lastAt = t0 + 29 * min)
+        val journal = Journal(doses = listOf(bolus), activities = listOf(sport))
+        val watch = LiveWatchSignal("EXERCISE", "ExerciseType(name=RUNNING)", 152, t0 + 29 * min, t0 + 29 * min)
+
+        val engine = TrendEngine()
+        val withCtx = engine.evaluate(readings, readings.last(), Settings(forecastContextEnabled = true), journal, watch)!!.forecast!!
+        val withoutCtx = engine.evaluate(readings, readings.last(), Settings(forecastContextEnabled = false), journal, watch)!!.forecast!!
+
+        assertNotNull(withCtx.contextNote)
+        assertTrue(withCtx.contextNote!!.contains("Laufen"))
+        assertTrue("Sport+IOB zeigt tiefere Vorschau (${withCtx.mid[2]} vs ${withoutCtx.mid[2]})", withCtx.mid[2] < withoutCtx.mid[2])
+        assertNotNull("Extremlinie greift bei Sport+IOB auch bei Seitwaerts-Pfeil", withCtx.extreme)
+        assertNotNull("30-min-Ausblick wird bei Sport+IOB erzeugt", withCtx.mid30)
+        assertNull(withoutCtx.contextNote)
+    }
 }

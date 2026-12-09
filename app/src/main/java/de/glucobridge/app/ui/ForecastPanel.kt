@@ -108,6 +108,9 @@ internal fun ForecastPanel(
     Column(modifier) {
         Text("Vorschau", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
         Text(info, style = MaterialTheme.typography.bodySmall, color = muted)
+        fc.contextNote?.let { note ->
+            Text("Kontext: $note", style = MaterialTheme.typography.bodySmall, color = muted)
+        }
         Spacer(Modifier.height(4.dp))
         Canvas(
             modifier = Modifier.fillMaxWidth().height(210.dp)

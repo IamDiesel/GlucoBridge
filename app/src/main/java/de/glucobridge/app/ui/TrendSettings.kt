@@ -186,6 +186,13 @@ internal fun TrendTab(vm: GlucoseViewModel, modifier: Modifier = Modifier) {
         )
         if (settings.forecastEnabled) {
             SwitchRow(
+                title = "Kontext einbeziehen (Insulin, KH, Bewegung)",
+                description = "Berücksichtigt aktives Bolus-Insulin, Mahlzeiten sowie Training, Gehen und Live-Puls " +
+                    "von der Uhr für Fächer, Extremlinie und 30-min-Ausblick.",
+                checked = settings.forecastContextEnabled,
+                onChange = { on -> vm.updateSettings { it.copy(forecastContextEnabled = on) } }
+            )
+            SwitchRow(
                 title = "Vorschau auch auf der Uhr",
                 description = "Uhr-App und Kachel zeigen den Fächer zum zuletzt übertragenen Wert.",
                 checked = settings.forecastOnWatch,
@@ -261,9 +268,8 @@ internal fun TrendTab(vm: GlucoseViewModel, modifier: Modifier = Modifier) {
                         }
                     }
                     Text(
-                        "Die Linie zeigt, wie stark der Wert in deinem Verlauf innerhalb von 5, 10 und 15 Minuten " +
-                            "gefallen ist – so, dass es nur im gewählten Anteil aller Zeitpunkte noch schneller ging. " +
-                            "Kleinerer Anteil = vorsichtigere, tiefere Linie.",
+                        "Die Linie orientiert sich direkt an den stärksten Abfällen in ähnlichen Situationen deines " +
+                            "Verlaufs (sowie aktivem Sport + Rest-Bolus). Kleinerer Anteil = vorsichtigere, tiefere Linie.",
                         style = small, color = muted
                     )
                 } else {

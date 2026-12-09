@@ -217,6 +217,19 @@ class JournalRepository(
         Unit
     }
 
+    /** Externe Aktivitaeten (z. B. aus Health Connect) einmischen und bei Bedarf speichern. */
+    suspend fun mergeExternalActivities(incoming: List<ActivityEvent>): Int = mutex.withLock {
+        if (incoming.isEmpty()) return@withLock 0
+        val current = _journal.value ?: runCatching { store.load() }.getOrDefault(Journal())
+        val (next, count) = ActivityTracker.mergeExternal(current.activities, incoming)
+        if (next !== current.activities) {
+            val journal = current.copy(activities = next)
+            _journal.value = journal
+            runCatching { store.save(journal, setOf(JournalPart.ACTIVITIES)) }
+        }
+        count
+    }
+
     /** Was das Einarbeiten von [batch] ergaebe - ohne etwas zu speichern (fuer die Vorschau). */
     fun previewImport(batch: ImportBatch): ImportResult = JournalImport.merge(_journal.value ?: Journal(), batch)
 

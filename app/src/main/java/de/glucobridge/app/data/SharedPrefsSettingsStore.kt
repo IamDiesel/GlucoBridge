@@ -66,6 +66,7 @@ class SharedPrefsSettingsStore(context: Context) : SettingsStore {
             trendFallSlight = prefs.getFloat(K_TREND_FALL_1, d.trendFallSlight),
             trendFallStrong = prefs.getFloat(K_TREND_FALL_2, d.trendFallStrong),
             forecastEnabled = prefs.getBoolean(K_FC_ON, d.forecastEnabled),
+            forecastContextEnabled = prefs.getBoolean(K_FC_CONTEXT, d.forecastContextEnabled),
             forecastOnWatch = prefs.getBoolean(K_FC_WATCH, d.forecastOnWatch),
             forecastCoverage = if (prefs.getInt(K_FC_COVERAGE, d.forecastCoverage) >= 90) 90 else 80,
             extremeEnabled = prefs.getBoolean(K_EX_ON, d.extremeEnabled),
@@ -141,6 +142,7 @@ class SharedPrefsSettingsStore(context: Context) : SettingsStore {
             .putFloat(K_TREND_FALL_1, settings.trendFallSlight)
             .putFloat(K_TREND_FALL_2, settings.trendFallStrong)
             .putBoolean(K_FC_ON, settings.forecastEnabled)
+            .putBoolean(K_FC_CONTEXT, settings.forecastContextEnabled)
             .putBoolean(K_FC_WATCH, settings.forecastOnWatch)
             .putInt(K_FC_COVERAGE, settings.forecastCoverage)
             .putBoolean(K_EX_ON, settings.extremeEnabled)
@@ -205,6 +207,7 @@ class SharedPrefsSettingsStore(context: Context) : SettingsStore {
         const val K_TREND_FALL_1 = "trend_fall_slight"
         const val K_TREND_FALL_2 = "trend_fall_strong"
         const val K_FC_ON = "forecast_enabled"
+        const val K_FC_CONTEXT = "forecast_context_enabled"
         const val K_FC_WATCH = "forecast_on_watch"
         const val K_FC_COVERAGE = "forecast_coverage"
         const val K_EX_ON = "extreme_enabled"

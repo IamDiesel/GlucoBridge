@@ -180,9 +180,10 @@ object TrendClassifier {
 }
 
 /**
- * Vorschau fuer 5/10/15 Minuten (absolute Werte in mg/dL, verankert am aktuellen Messwert).
+ * Vorschau fuer 5/10/15 Minuten (absolute Werte in mg/dL, verankert am aktuellen Messwert), optional mit
+ * 30-Minuten-Ausblick und aktivem Kontext.
  * [mid] = wahrscheinlicher Verlauf, [lo]..[hi] = ueblicher Bereich (8 bzw. 9 von 10 Faellen),
- * [extreme] = Extremlinie fuer Abfaelle (nur bei fallendem Pfeil gesetzt).
+ * [extreme] = Extremlinie fuer Abfaelle (bei fallendem Pfeil oder Sport+IOB-Risiko gesetzt).
  */
 data class Forecast(
     val anchorTs: Long,
@@ -193,7 +194,10 @@ data class Forecast(
     val extreme: List<Int>?,
     /** true = aus dem eigenen Verlauf gelernt, false = Startwerte (noch zu wenig Daten). */
     val learned: Boolean,
-    val samples: Int
+    val samples: Int,
+    val mid30: Int? = null,
+    val lo30: Int? = null,
+    val contextNote: String? = null
 ) {
     /** Minuten, bis die Extremlinie [limit] erreicht (linear zwischen den Stuetzstellen, bis 30 min); null = nicht absehbar. */
     fun extremeMinutesTo(limit: Int): Int? {
@@ -222,6 +226,138 @@ data class Forecast(
     }
 }
 
+/** Aktuelle Stoffwechsel- und Bewegungs-Situation fuer einen Zeitpunkt. */
+data class ForecastContext(
+    val bolusIob: Double = 0.0,
+    val activeCarbs: Double = 0.0,
+    val activityLoad: Double = 0.0,
+    val activeActivityLabel: String? = null,
+    val liveHr: Int = 0,
+    val minsSinceActivity: Int? = null
+) {
+    val hasContext: Boolean get() = bolusIob >= 0.25 || activeCarbs >= 5.0 || activityLoad >= 0.2
+}
+
+/** Bestimmt [ForecastContext] aus Tagebuch und optional dem Live-Signal der Pixel Watch. */
+object ForecastContextBuilder {
+    private const val CARBS_WINDOW_MS = 180L * 60_000L
+    private const val ACTIVITY_POST_MS = 4L * 60 * 60_000L
+    private const val WATCH_STALE_MS = 15L * 60_000L
+    private const val ONGOING_WATCH_STALE_MS = 35L * 60_000L
+
+    fun at(ts: Long, journal: Journal?, liveWatch: LiveWatchSignal? = null): ForecastContext {
+        val bolusIob = if (journal == null) 0.0 else journal.therapy.bolusCurve().active(journal.doses, ts)
+        var carbs = 0.0
+        if (journal != null) {
+            for (m in journal.meals) {
+                if (m.time > ts || ts - m.time >= CARBS_WINDOW_MS) continue
+                val elapsedMin = (ts - m.time) / 60_000.0
+                val rem = if (elapsedMin <= 15.0) 1.0 else ((180.0 - elapsedMin) / 165.0).coerceIn(0.0, 1.0)
+                carbs += m.carbs * rem
+            }
+        }
+
+        var activityLoad = 0.0
+        var activeLabel: String? = null
+        var minsSince: Int? = null
+        if (journal != null) {
+            for (a in journal.activities) {
+                if (ActivityTracker.isSleep(a) || a.start > ts) continue
+                val ongoing = a.end == 0L
+                val effectiveEnd = if (ongoing) maxOf(a.lastAt, a.start) else a.end
+                if (ongoing) {
+                    if (ts - effectiveEnd > ONGOING_WATCH_STALE_MS) continue
+                    val load = when {
+                        a.type == ActivityTracker.TYPE_WALK -> 0.65
+                        a.avgHr >= 140 -> 1.2
+                        else -> 1.0
+                    }
+                    if (load >= activityLoad) {
+                        activityLoad = load
+                        activeLabel = a.type
+                        minsSince = null
+                    }
+                } else if (a.end >= ts) {
+                    val load = when {
+                        a.type == ActivityTracker.TYPE_WALK -> 0.65
+                        a.avgHr >= 140 -> 1.2
+                        else -> 1.0
+                    }
+                    if (load >= activityLoad) {
+                        activityLoad = load
+                        activeLabel = a.type
+                        minsSince = null
+                    }
+                } else if (ts - a.end <= ACTIVITY_POST_MS) {
+                    val afterMin = ((ts - a.end) / 60_000.0).coerceAtLeast(0.0)
+                    val base = if (a.type == ActivityTracker.TYPE_WALK) 0.35 else 0.55
+                    val load = base * exp(-afterMin / 130.0)
+                    if (load > activityLoad) {
+                        activityLoad = load
+                        activeLabel = a.type
+                        minsSince = afterMin.roundToInt()
+                    }
+                }
+            }
+        }
+
+        var liveHr = 0
+        if (liveWatch != null && abs(ts - liveWatch.receivedAt) <= WATCH_STALE_MS) {
+            if (liveWatch.hr > 0 && abs(ts - liveWatch.hrAt) <= WATCH_STALE_MS) {
+                liveHr = liveWatch.hr
+                if (liveHr >= ActivityTracker.EFFORT_HR_ON) {
+                    val hrLoad = ((liveHr - 95) / 45.0).coerceIn(0.45, 1.2)
+                    if (hrLoad > activityLoad) {
+                        activityLoad = hrLoad
+                        if (activeLabel == null) activeLabel = "Puls $liveHr bpm"
+                        minsSince = null
+                    }
+                }
+            }
+            if (liveWatch.state == "EXERCISE") {
+                if (1.0 > activityLoad) {
+                    activityLoad = 1.0
+                    activeLabel = activeLabel ?: ActivityTracker.exerciseName(liveWatch.exercise)
+                    minsSince = null
+                }
+            }
+        }
+
+        return ForecastContext(
+            bolusIob = bolusIob,
+            activeCarbs = carbs,
+            activityLoad = activityLoad.coerceIn(0.0, 1.3),
+            activeActivityLabel = activeLabel,
+            liveHr = liveHr,
+            minsSinceActivity = minsSince
+        )
+    }
+
+    fun formatNote(ctx: ForecastContext): String? {
+        if (!ctx.hasContext) return null
+        val parts = ArrayList<String>(3)
+        if (ctx.activityLoad >= 0.2) {
+            val actText = when {
+                ctx.minsSinceActivity != null ->
+                    "Nachwirkung ${ctx.activeActivityLabel ?: "Sport"} (vor ${ctx.minsSinceActivity} min)"
+                ctx.activeActivityLabel != null && ctx.liveHr >= ActivityTracker.EFFORT_HR_ON &&
+                    !ctx.activeActivityLabel.startsWith("Puls ") ->
+                    "${ctx.activeActivityLabel} (${ctx.liveHr} bpm)"
+                ctx.activeActivityLabel != null -> ctx.activeActivityLabel
+                else -> "Bewegung"
+            }
+            parts.add(actText)
+        }
+        if (ctx.bolusIob >= 0.25) {
+            parts.add(String.format(java.util.Locale.GERMAN, "%.1f IE IOB", ctx.bolusIob))
+        }
+        if (ctx.activeCarbs >= 5.0) {
+            parts.add("${ctx.activeCarbs.roundToInt()} g KH aktiv")
+        }
+        return if (parts.isEmpty()) null else parts.joinToString(" · ")
+    }
+}
+
 /** Trend-Zusatzinfos zum aktuellen Messwert. */
 data class TrendInfo(
     val ratePerMin: Double,
@@ -233,82 +369,217 @@ data class TrendInfo(
     val forecast: Forecast?
 )
 
-/** Aenderungen (mg/dL gegenueber jetzt) fuer 5/10/15 min. */
-class FanDeltas(val mid: FloatArray, val lo: FloatArray, val hi: FloatArray, val samples: Int)
+/** Aenderungen (mg/dL gegenueber jetzt) fuer 5/10/15 min, optional mit bedingter Extremlinie und 30-min-Ausblick. */
+class FanDeltas(
+    val mid: FloatArray,
+    val lo: FloatArray,
+    val hi: FloatArray,
+    val samples: Int,
+    val extreme: FloatArray? = null,
+    val mid30: Float = Float.NaN,
+    val lo30: Float = Float.NaN,
+    val meanIob: Float = 0f,
+    val meanActivity: Float = 0f
+)
 
 /**
  * Lernt aus dem gespeicherten Verlauf: zu jedem frueheren Live-Wert sind Tempo, Niveau, Tempoaenderung,
- * Abweichung von der Ausgleichsgeraden und die Tageszeit gespeichert - und wie es 5/10/15 Minuten spaeter stand.
- * Fuer die Vorschau werden die [NEIGHBOURS] aehnlichsten Situationen herangezogen.
- * Tageszeit: als Punkt auf dem 24-Stunden-Kreis (23:50 und 00:10 liegen nebeneinander), Ortszeit des Geraets.
+ * geglaettete Abweichung, Tageszeit sowie optional Kontext (IOB, KH, Bewegung) gespeichert - und wie
+ * es 5/10/15/30 Minuten spaeter stand. Fuer die Vorschau werden die [NEIGHBOURS] aehnlichsten Situationen
+ * distanz- und aktualitaetsgewichtet herangezogen.
  */
 class ForecastModel private constructor(
-    private val feat: FloatArray,      // size * DIM, skaliert
-    private val outc: FloatArray,      // size * 3, NaN = unbekannt
-    private val tsMin: IntArray,       // Zeitpunkt in Minuten (fuer die Selbstkontrolle)
+    private val feat: FloatArray,        // size * DIM, skaliert
+    private val outc: FloatArray,        // size * HORIZONS (5, 10, 15, 30 min), NaN = unbekannt
+    private val tsMin: IntArray,         // Zeitpunkt in Minuten (fuer Selbstkontrolle & Aktualitaet)
+    private val iobAt: FloatArray,       // rohes Bolus-IOB je Situation
+    private val actAt: FloatArray,       // rohe Aktivitaetslast je Situation
     val size: Int,
     val builtAt: Long,
-    private val allFalls: Array<FloatArray>,  // je Horizont: alle Aenderungen, aufsteigend sortiert
-    private val dayWeight: Double
+    private val allFalls: Array<FloatArray>,  // je 5/10/15-Horizont: Aenderungen bei fallenden/allen Werten
+    private val dayWeight: Double,
+    private val contextWeight: Double,
+    private val hasJournalContext: Boolean
 ) {
+    private val maxTsMin: Int = if (tsMin.isEmpty()) 0 else tsMin.max()
+
     /** Genug eigene Daten fuer eine gelernte Vorschau? (entspricht grob einer Woche) */
     val learned: Boolean get() = size >= MIN_SAMPLES
 
     /** [minuteOfDay]: Ortszeit in Minuten seit Mitternacht (siehe [minuteOfDay]). */
-    fun fan(rate: Double, value: Int, prevRate: Double?, fitted: Double, coverage: Int, minuteOfDay: Int): FanDeltas? {
+    fun fan(
+        rate: Double,
+        value: Int,
+        prevRate: Double?,
+        fitted: Double,
+        coverage: Int,
+        minuteOfDay: Int,
+        context: ForecastContext? = null,
+        useContext: Boolean = true,
+        extremePermille: Int = 5
+    ): FanDeltas? {
+        val cw = if (useContext && hasJournalContext) contextWeight else 0.0
         val q = FloatArray(DIM)
-        fill(q, 0, rate, value, prevRate, fitted, minuteOfDay, dayWeight)
-        return fanFor(q, 0, coverage, -1, EXCLUDE_MIN)
+        fill(
+            q, 0, rate, value, prevRate, fitted, minuteOfDay, dayWeight,
+            iob = context?.bolusIob ?: 0.0,
+            carbs = context?.activeCarbs ?: 0.0,
+            activity = context?.activityLoad ?: 0.0,
+            contextWeight = cw
+        )
+        return fanFor(q, 0, coverage, -1, EXCLUDE_MIN, useContext = cw > 0.0, extremePermille = extremePermille)
     }
 
-    private fun fanFor(q: FloatArray, qo: Int, coverage: Int, excludeMin: Int, excludeSpan: Int): FanDeltas? {
+    private fun fanFor(
+        q: FloatArray,
+        qo: Int,
+        coverage: Int,
+        excludeMin: Int,
+        excludeSpan: Int,
+        useContext: Boolean = hasJournalContext && contextWeight > 0.0,
+        extremePermille: Int = 5
+    ): FanDeltas? {
         if (size < MIN_NEIGHBOURS) return null
-        val q0 = q[qo]; val q1 = q[qo + 1]; val q2 = q[qo + 2]; val q3 = q[qo + 3]; val q4 = q[qo + 4]; val q5 = q[qo + 5]
-        val d = FloatArray(size)
-        var usable = 0
-        for (i in 0 until size) {
-            if (excludeMin >= 0 && abs(tsMin[i] - excludeMin) <= excludeSpan) {
-                d[i] = Float.MAX_VALUE
-                continue
+        val q0 = q[qo]; val q1 = q[qo + 1]; val q2 = q[qo + 2]; val q3 = q[qo + 3]
+        val q4 = q[qo + 4]; val q5 = q[qo + 5]
+        val q6 = q[qo + 6]; val q7 = q[qo + 7]; val q8 = q[qo + 8]
+        val hasQ2 = !q2.isNaN()
+
+        val k = minOf(NEIGHBOURS, size)
+        val heapIdx = IntArray(k)
+        val heapDist = FloatArray(k)
+        var heapSize = 0
+
+        fun siftUp(pos0: Int) {
+            var pos = pos0
+            while (pos > 0) {
+                val p = (pos - 1) ushr 1
+                if (heapDist[pos] <= heapDist[p]) break
+                val td = heapDist[pos]; heapDist[pos] = heapDist[p]; heapDist[p] = td
+                val ti = heapIdx[pos]; heapIdx[pos] = heapIdx[p]; heapIdx[p] = ti
+                pos = p
             }
+        }
+
+        fun siftDown(pos0: Int) {
+            var pos = pos0
+            while (true) {
+                val left = (pos shl 1) + 1
+                if (left >= heapSize) break
+                val right = left + 1
+                val largest = if (right < heapSize && heapDist[right] > heapDist[left]) right else left
+                if (heapDist[pos] >= heapDist[largest]) break
+                val td = heapDist[pos]; heapDist[pos] = heapDist[largest]; heapDist[largest] = td
+                val ti = heapIdx[pos]; heapIdx[pos] = heapIdx[largest]; heapIdx[largest] = ti
+                pos = largest
+            }
+        }
+
+        for (i in 0 until size) {
+            if (excludeMin >= 0 && abs(tsMin[i] - excludeMin) <= excludeSpan) continue
             val o = i * DIM
             val a = feat[o] - q0
             val b = feat[o + 1] - q1
-            val c = feat[o + 2] - q2
+            val f2 = feat[o + 2]
+            val c = if (hasQ2 && !f2.isNaN()) f2 - q2 else 0f
             val e = feat[o + 3] - q3
             val f = feat[o + 4] - q4
             val g = feat[o + 5] - q5
-            d[i] = a * a + b * b + c * c + e * e + f * f + g * g
-            usable++
+            var dSq = a * a + b * b + c * c + e * e + f * f + g * g
+            if (useContext) {
+                val h6 = feat[o + 6] - q6
+                val h7 = feat[o + 7] - q7
+                val h8 = feat[o + 8] - q8
+                dSq += h6 * h6 + h7 * h7 + h8 * h8
+            }
+            if (heapSize < k) {
+                heapIdx[heapSize] = i
+                heapDist[heapSize] = dSq
+                siftUp(heapSize)
+                heapSize++
+            } else if (dSq < heapDist[0]) {
+                heapIdx[0] = i
+                heapDist[0] = dSq
+                siftDown(0)
+            }
         }
-        val k = minOf(NEIGHBOURS, usable)
-        if (k < MIN_NEIGHBOURS) return null
-        val sorted = d.copyOf()
-        sorted.sort()
-        val limit = sorted[k - 1]
+        if (heapSize < MIN_NEIGHBOURS) return null
+
+        val distSorted = heapDist.copyOf(heapSize)
+        distSorted.sort()
+        val scale = maxOf(distSorted[heapSize / 2], 0.08f).toDouble()
+
+        val weights = FloatArray(heapSize)
+        var sumW = 0.0
+        var sumIob = 0.0
+        var sumAct = 0.0
+        for (m in 0 until heapSize) {
+            val idx = heapIdx[m]
+            val wDist = exp(-0.5 * heapDist[m] / scale)
+            val ageDays = ((maxTsMin - tsMin[idx]) / 1440.0).coerceAtLeast(0.0)
+            val wAge = exp(-ageDays / RECENCY_TAU_DAYS)
+            val w = (wDist * wAge).toFloat().coerceAtLeast(1e-6f)
+            weights[m] = w
+            sumW += w
+            if (hasJournalContext) {
+                sumIob += w * iobAt[idx]
+                sumAct += w * actAt[idx]
+            }
+        }
+        val meanIob = if (sumW > 0.0 && hasJournalContext) (sumIob / sumW).toFloat() else 0f
+        val meanAct = if (sumW > 0.0 && hasJournalContext) (sumAct / sumW).toFloat() else 0f
+
         val loQ = (100 - coverage.coerceIn(50, 98)) / 200.0
+        val condExtQ = when {
+            extremePermille <= 2 -> 0.01
+            extremePermille <= 5 -> 0.025
+            else -> 0.045
+        }
         val mid = FloatArray(3)
         val lo = FloatArray(3)
         val hi = FloatArray(3)
+        val ext = FloatArray(3)
         var samples = Int.MAX_VALUE
-        val buf = FloatArray(size.coerceAtMost(k + 64))
+        val valBuf = FloatArray(heapSize)
+        val wtBuf = FloatArray(heapSize)
+
         for (h in 0 until 3) {
             var n = 0
-            for (i in 0 until size) {
-                if (d[i] <= limit && d[i] != Float.MAX_VALUE) {
-                    val v = outc[i * 3 + h]
-                    if (!v.isNaN() && n < buf.size) buf[n++] = v
+            for (m in 0 until heapSize) {
+                val v = outc[heapIdx[m] * HORIZONS + h]
+                if (!v.isNaN()) {
+                    valBuf[n] = v
+                    wtBuf[n] = weights[m]
+                    n++
                 }
             }
             if (n < MIN_NEIGHBOURS) return null
-            val part = buf.copyOf(n)
-            part.sort()
-            lo[h] = quantile(part, loQ)
-            mid[h] = quantile(part, 0.5)
-            hi[h] = quantile(part, 1.0 - loQ)
+            sortPairs(valBuf, wtBuf, n)
+            ext[h] = weightedQuantile(valBuf, wtBuf, n, condExtQ)
+            lo[h] = weightedQuantile(valBuf, wtBuf, n, loQ)
+            mid[h] = weightedQuantile(valBuf, wtBuf, n, 0.5)
+            hi[h] = weightedQuantile(valBuf, wtBuf, n, 1.0 - loQ)
             samples = minOf(samples, n)
         }
-        return FanDeltas(mid, lo, hi, samples)
+
+        var n30 = 0
+        for (m in 0 until heapSize) {
+            val v = outc[heapIdx[m] * HORIZONS + 3]
+            if (!v.isNaN()) {
+                valBuf[n30] = v
+                wtBuf[n30] = weights[m]
+                n30++
+            }
+        }
+        var mid30 = Float.NaN
+        var lo30 = Float.NaN
+        if (n30 >= MIN_NEIGHBOURS) {
+            sortPairs(valBuf, wtBuf, n30)
+            lo30 = weightedQuantile(valBuf, wtBuf, n30, loQ)
+            mid30 = weightedQuantile(valBuf, wtBuf, n30, 0.5)
+        }
+
+        return FanDeltas(mid, lo, hi, samples, ext, mid30, lo30, meanIob, meanAct)
     }
 
     /** Gelernte Extremlinie: so stark fiel der Wert nur in [permille] Promille aller Zeitpunkte (negativ). */
@@ -320,13 +591,13 @@ class ForecastModel private constructor(
 
     /**
      * Selbstkontrolle: wie oft lag der Wert nach 15 Minuten tatsaechlich im Faecher? Geprueft an bis zu
-     * [maxChecks] Zeitpunkten seit [sinceMillis]; die jeweilige Umgebung (+-[EXCLUDE_MIN] min) zaehlt
+     * [maxChecks] Zeitpunkten seit [sinceMillis]; die jeweilige Umgebung (+-[SELF_CHECK_EXCLUDE_MIN] min) zaehlt
      * dabei nicht als "aehnliche Situation". @return (Anteil in Prozent, Anzahl) oder null.
      */
     fun selfCheck(coverage: Int, sinceMillis: Long, maxChecks: Int = 200): Pair<Int, Int>? {
         val since = (sinceMillis / 60_000L).toInt()
         val idx = ArrayList<Int>()
-        for (i in 0 until size) if (tsMin[i] >= since && !outc[i * 3 + 2].isNaN()) idx.add(i)
+        for (i in 0 until size) if (tsMin[i] >= since && !outc[i * HORIZONS + 2].isNaN()) idx.add(i)
         if (idx.size < 20) return null
         val stride = maxOf(1, idx.size / maxChecks)
         var inside = 0
@@ -334,9 +605,9 @@ class ForecastModel private constructor(
         var p = 0
         while (p < idx.size) {
             val i = idx[p]
-            val f = fanFor(feat, i * DIM, coverage, tsMin[i], EXCLUDE_MIN)
+            val f = fanFor(feat, i * DIM, coverage, tsMin[i], SELF_CHECK_EXCLUDE_MIN)
             if (f != null) {
-                val y = outc[i * 3 + 2]
+                val y = outc[i * HORIZONS + 2]
                 if (y >= f.lo[2] && y <= f.hi[2]) inside++
                 total++
             }
@@ -361,7 +632,7 @@ class ForecastModel private constructor(
             val f = fanFor(feat, i * DIM, coverage, tsMin[i], excludeSpan)
             if (f != null) {
                 for (h in 0 until 3) {
-                    val y = outc[i * 3 + h]
+                    val y = outc[i * HORIZONS + h]
                     if (y.isNaN()) continue
                     fun loss(q: Double, pred: Float): Double = if (y >= pred) q * (y - pred) else (1 - q) * (pred - y)
                     sum[h] += (loss(loQ, f.lo[h]) + loss(0.5, f.mid[h]) + loss(1 - loQ, f.hi[h])) / 3.0
@@ -376,35 +647,102 @@ class ForecastModel private constructor(
     }
 
     companion object {
-        /** Merkmale je Situation: Tempo, Niveau, Tempoaenderung, Abweichung, Tageszeit (zwei Koordinaten). */
-        const val DIM = 6
+        /** Merkmale je Situation: Tempo, Niveau, Tempoaenderung, Abweichung, Tageszeit (2), IOB, KH, Aktivitaet. */
+        const val DIM = 9
+        const val HORIZONS = 4
+        val HORIZON_MINUTES = intArrayOf(5, 10, 15, 30)
         /** Gewicht der Tageszeit: 12 Stunden Abstand zaehlen so viel wie [DAY_WEIGHT] * 2 Einheiten der anderen Merkmale. */
         const val DAY_WEIGHT = 0.5
+        const val CONTEXT_WEIGHT = 0.65
+        const val RESIDUAL_SCALE = 12.0
         const val NEIGHBOURS = 200
         const val MIN_NEIGHBOURS = 30
         const val MIN_SAMPLES = 1500
         const val MIN_EXTREME_SAMPLES = 2000
         const val MAX_SAMPLES = 120_000
         const val EXCLUDE_MIN = 30
+        const val SELF_CHECK_EXCLUDE_MIN = 60
+        private const val RECENCY_TAU_DAYS = 90.0
         private const val HALF_WINDOW_MS = 150_000L          // Zielwert = Mittel der Live-Werte +-2,5 min
         private const val PREV_GAP_MS = 10L * 60_000L        // Tempo "vor 10 Minuten" ...
         private const val PREV_MAX_MS = 14L * 60_000L        // ... hoechstens 14 Minuten alt
 
         /** Merkmale skaliert ablegen (gleiche Skalierung fuer Aufbau und Abfrage). */
-        internal fun fill(dst: FloatArray, off: Int, rate: Double, value: Int, prevRate: Double?, fitted: Double, minuteOfDay: Int, dayWeight: Double) {
+        internal fun fill(
+            dst: FloatArray,
+            off: Int,
+            rate: Double,
+            value: Int,
+            prevRate: Double?,
+            fitted: Double,
+            minuteOfDay: Int,
+            dayWeight: Double,
+            iob: Double = 0.0,
+            carbs: Double = 0.0,
+            activity: Double = 0.0,
+            contextWeight: Double = 0.0
+        ) {
             dst[off] = rate.toFloat()
             dst[off + 1] = ((value - 140) / 40.0).toFloat()
-            dst[off + 2] = (if (prevRate == null) 0.0 else (rate - prevRate) * 0.7).toFloat()
-            dst[off + 3] = ((value - fitted) / 6.0).toFloat()
+            dst[off + 2] = if (prevRate == null) Float.NaN else ((rate - prevRate) * 0.7).toFloat()
+            dst[off + 3] = (((value - fitted) / RESIDUAL_SCALE).coerceIn(-2.0, 2.0)).toFloat()
             val angle = 2.0 * Math.PI * (((minuteOfDay % 1440) + 1440) % 1440) / 1440.0
             dst[off + 4] = (dayWeight * cos(angle)).toFloat()
             dst[off + 5] = (dayWeight * sin(angle)).toFloat()
+            dst[off + 6] = (contextWeight * (iob / 3.0).coerceIn(0.0, 3.0)).toFloat()
+            dst[off + 7] = (contextWeight * (carbs / 40.0).coerceIn(0.0, 3.0)).toFloat()
+            dst[off + 8] = (contextWeight * (activity * 1.1).coerceIn(0.0, 2.0)).toFloat()
         }
 
         /** Ortszeit des Geraets in Minuten seit Mitternacht (mit Sommerzeit). */
         fun minuteOfDay(epochMillis: Long, zone: java.util.TimeZone = java.util.TimeZone.getDefault()): Int {
             val local = epochMillis + zone.getOffset(epochMillis)
             return (((local / 60_000L) % 1440L + 1440L) % 1440L).toInt()
+        }
+
+        /** In-place Insertion-Sort nach [vals] (fuer <= 200 Nachbarn allokationsfrei). */
+        private fun sortPairs(vals: FloatArray, wts: FloatArray, n: Int) {
+            for (i in 1 until n) {
+                val v = vals[i]
+                val w = wts[i]
+                var j = i - 1
+                while (j >= 0 && vals[j] > v) {
+                    vals[j + 1] = vals[j]
+                    wts[j + 1] = wts[j]
+                    j--
+                }
+                vals[j + 1] = v
+                wts[j + 1] = w
+            }
+        }
+
+        /** Gewichtetes Quantil ueber sortierte [vals] mit zugehoerigen [wts] > 0. */
+        internal fun weightedQuantile(vals: FloatArray, wts: FloatArray, n: Int, q: Double): Float {
+            if (n <= 0) return Float.NaN
+            if (n == 1) return vals[0]
+            var totalW = 0.0
+            for (i in 0 until n) totalW += wts[i].toDouble()
+            if (totalW <= 0.0) return vals[n / 2]
+            val c0 = 0.5 * wts[0]
+            val cLast = totalW - 0.5 * wts[n - 1]
+            if (cLast <= c0) return vals[0]
+            val target = c0 + q.coerceIn(0.0, 1.0) * (cLast - c0)
+            var cum = wts[0].toDouble()
+            var prevC = c0
+            var prevV = vals[0]
+            for (i in 1 until n) {
+                val wi = wts[i].toDouble()
+                val c = cum + 0.5 * wi
+                if (target <= c) {
+                    val span = c - prevC
+                    val frac = if (span <= 1e-12) 0f else ((target - prevC) / span).toFloat()
+                    return prevV + frac * (vals[i] - prevV)
+                }
+                cum += wi
+                prevC = c
+                prevV = vals[i]
+            }
+            return vals[n - 1]
         }
 
         /** Quantil mit linearer Interpolation; [sorted] aufsteigend. */
@@ -446,10 +784,14 @@ class ForecastModel private constructor(
             return FanDeltas(mid, lo, hi, 0)
         }
 
-        /** [ts]/[values]: nur Live-Werte, aufsteigend nach Zeit. */
+        /** [ts]/[values]: nur Live-Werte, aufsteigend nach Zeit. Optional mit [journal] fuer IOB/KH/Bewegungs-Kontext. */
         fun build(
-            ts: LongArray, values: IntArray, now: Long,
-            zone: java.util.TimeZone = java.util.TimeZone.getDefault(), dayWeight: Double = DAY_WEIGHT
+            ts: LongArray,
+            values: IntArray,
+            now: Long,
+            zone: java.util.TimeZone = java.util.TimeZone.getDefault(),
+            dayWeight: Double = DAY_WEIGHT,
+            journal: Journal? = null
         ): ForecastModel {
             val n = ts.size
             val prefix = LongArray(n + 1)
@@ -461,31 +803,32 @@ class ForecastModel private constructor(
                 rate[i] = e.ratePerMin
                 fitted[i] = e.fitted
             }
-            val horizons = TrendConfig.FORECAST_MINUTES
-            val out = FloatArray(n * 3)
+            val out = FloatArray(n * HORIZONS)
             val allCount = IntArray(3)
             for (i in 0 until n) {
-                for (h in 0 until 3) {
-                    val target = ts[i] + horizons[h] * 60_000L
+                for (h in 0 until HORIZONS) {
+                    val target = ts[i] + HORIZON_MINUTES[h] * 60_000L
                     val a = lowerBound(ts, target - HALF_WINDOW_MS)
                     val b = lowerBound(ts, target + HALF_WINDOW_MS + 1)
                     if (b > a) {
-                        out[i * 3 + h] = ((prefix[b] - prefix[a]).toDouble() / (b - a) - values[i]).toFloat()
-                        allCount[h]++
-                    } else out[i * 3 + h] = Float.NaN
+                        out[i * HORIZONS + h] = ((prefix[b] - prefix[a]).toDouble() / (b - a) - values[i]).toFloat()
+                        if (h < 3) allCount[h]++
+                    } else {
+                        out[i * HORIZONS + h] = Float.NaN
+                    }
                 }
             }
             val allFalls = Array(3) { h ->
                 val arr = FloatArray(allCount[h])
                 var c = 0
                 for (i in 0 until n) {
-                    val v = out[i * 3 + h]
+                    val v = out[i * HORIZONS + h]
                     if (!v.isNaN()) arr[c++] = v
                 }
                 arr.sort()
                 arr
             }
-            // Brauchbare Punkte: Tempo jetzt und vor ~10 Minuten bekannt, mindestens ein Zielwert vorhanden.
+            // Brauchbare Punkte: Tempo jetzt und vor ~10 Minuten bekannt, mindestens ein 5..15-min-Zielwert vorhanden.
             val keep = ArrayList<Int>()
             val prevRate = DoubleArray(n) { Double.NaN }
             var j = -1
@@ -493,25 +836,105 @@ class ForecastModel private constructor(
                 while (j + 1 < n && ts[j + 1] <= ts[i] - PREV_GAP_MS) j++
                 if (rate[i].isNaN() || j < 0) continue
                 if (ts[i] - ts[j] > PREV_MAX_MS || rate[j].isNaN()) continue
-                val o = i * 3
+                val o = i * HORIZONS
                 if (out[o].isNaN() && out[o + 1].isNaN() && out[o + 2].isNaN()) continue
                 prevRate[i] = rate[j]
                 keep.add(i)
             }
+
+            val hasJournalContext = journal != null && (
+                journal.doses.count { it.kind == InsulinKind.BOLUS } +
+                    journal.meals.size +
+                    journal.activities.count { !ActivityTracker.isSleep(it) }
+                ) >= 5
+            val cw = if (hasJournalContext) CONTEXT_WEIGHT else 0.0
+
             val from = maxOf(0, keep.size - MAX_SAMPLES)
             val size = keep.size - from
             val feat = FloatArray(size * DIM)
-            val outc = FloatArray(size * 3)
+            val outc = FloatArray(size * HORIZONS)
             val tsMin = IntArray(size)
+            val iobAt = FloatArray(size)
+            val actAt = FloatArray(size)
+
+            // Sortierte Indizes fuer schnellen O(N)-Kontext-Abgleich ueber Sliding-Windows.
+            val bolusCurve = journal?.therapy?.bolusCurve()
+            val bolusWindowMs = if (journal != null) journal.therapy.bolusDurationMin.toLong() * 60_000L else 0L
+            val boluses = if (hasJournalContext) journal!!.doses.filter { it.kind == InsulinKind.BOLUS && it.units > 0.0 }.sortedBy { it.time } else emptyList()
+            val meals = if (hasJournalContext) journal!!.meals.filter { it.carbs > 0.0 }.sortedBy { it.time } else emptyList()
+            val acts = if (hasJournalContext) journal!!.activities.filter { !ActivityTracker.isSleep(it) }.sortedBy { it.start } else emptyList()
+            var dStart = 0; var dEnd = 0
+            var mStart = 0; var mEnd = 0
+            var aStart = 0; var aEnd = 0
+
             for (p in 0 until size) {
                 val i = keep[from + p]
-                fill(feat, p * DIM, rate[i], values[i], prevRate[i], fitted[i], minuteOfDay(ts[i], zone), dayWeight)
-                outc[p * 3] = out[i * 3]
-                outc[p * 3 + 1] = out[i * 3 + 1]
-                outc[p * 3 + 2] = out[i * 3 + 2]
-                tsMin[p] = (ts[i] / 60_000L).toInt()
+                val t = ts[i]
+                var iob = 0.0
+                var carbs = 0.0
+                var act = 0.0
+                if (hasJournalContext && bolusCurve != null) {
+                    while (dEnd < boluses.size && boluses[dEnd].time <= t) dEnd++
+                    while (dStart < dEnd && t - boluses[dStart].time >= bolusWindowMs) dStart++
+                    for (k in dStart until dEnd) {
+                        iob += boluses[k].units * bolusCurve.remaining((t - boluses[k].time) / 60_000.0)
+                    }
+
+                    while (mEnd < meals.size && meals[mEnd].time <= t) mEnd++
+                    while (mStart < mEnd && t - meals[mStart].time >= 180L * 60_000L) mStart++
+                    for (k in mStart until mEnd) {
+                        val el = (t - meals[k].time) / 60_000.0
+                        val rem = if (el <= 15.0) 1.0 else ((180.0 - el) / 165.0).coerceIn(0.0, 1.0)
+                        carbs += meals[k].carbs * rem
+                    }
+
+                    while (aEnd < acts.size && acts[aEnd].start <= t) aEnd++
+                    while (aStart < aEnd) {
+                        val ev = acts[aStart]
+                        val evEnd = if (ev.end > 0L) ev.end else maxOf(ev.lastAt, ev.start)
+                        if (t - evEnd > 4L * 60 * 60_000L) aStart++ else break
+                    }
+                    for (k in aStart until aEnd) {
+                        val ev = acts[k]
+                        val ongoing = ev.end == 0L
+                        val evEnd = if (ongoing) maxOf(ev.lastAt, ev.start) else ev.end
+                        val load = when {
+                            ongoing && t - evEnd <= 35L * 60_000L -> when {
+                                ev.type == ActivityTracker.TYPE_WALK -> 0.65
+                                ev.avgHr >= 140 -> 1.2
+                                else -> 1.0
+                            }
+                            !ongoing && ev.end >= t -> when {
+                                ev.type == ActivityTracker.TYPE_WALK -> 0.65
+                                ev.avgHr >= 140 -> 1.2
+                                else -> 1.0
+                            }
+                            !ongoing && t - ev.end in 0L..(4L * 60 * 60_000L) -> {
+                                val afterMin = (t - ev.end) / 60_000.0
+                                val base = if (ev.type == ActivityTracker.TYPE_WALK) 0.35 else 0.55
+                                base * exp(-afterMin / 130.0)
+                            }
+                            else -> 0.0
+                        }
+                        if (load > act) act = load
+                    }
+                }
+                iobAt[p] = iob.toFloat()
+                actAt[p] = act.toFloat()
+                fill(
+                    feat, p * DIM, rate[i], values[i], prevRate[i], fitted[i],
+                    minuteOfDay(t, zone), dayWeight,
+                    iob = iob, carbs = carbs, activity = act, contextWeight = cw
+                )
+                val oo = i * HORIZONS
+                val po = p * HORIZONS
+                outc[po] = out[oo]
+                outc[po + 1] = out[oo + 1]
+                outc[po + 2] = out[oo + 2]
+                outc[po + 3] = out[oo + 3]
+                tsMin[p] = (t / 60_000L).toInt()
             }
-            return ForecastModel(feat, outc, tsMin, size, now, allFalls, dayWeight)
+            return ForecastModel(feat, outc, tsMin, iobAt, actAt, size, now, allFalls, dayWeight, cw, hasJournalContext)
         }
     }
 }
@@ -603,9 +1026,10 @@ class TrendEngine {
     }
 
     /** Modell aus dem gespeicherten Verlauf neu aufbauen (rechenintensiv -> nicht auf dem Main-Thread). */
-    fun rebuild(all: List<GlucoseReading>, now: Long) {
+    fun rebuild(all: List<GlucoseReading>, now: Long, journal: Journal? = null) {
         val (ts, v) = liveArrays(all, null)
-        model = ForecastModel.build(ts, v, now)
+        val built = ForecastModel.build(ts, v, now, journal = journal)
+        model = built
     }
 
     fun reset() {
@@ -636,7 +1060,13 @@ class TrendEngine {
      * @param recent gespeicherte Werte der letzten ~45 Minuten (Live-Werte tragen einen Trend != UNKNOWN)
      * @param reading der aktuelle Messwert (zaehlt immer als Live-Wert)
      */
-    fun evaluate(recent: List<GlucoseReading>, reading: GlucoseReading, s: Settings): TrendInfo? {
+    fun evaluate(
+        recent: List<GlucoseReading>,
+        reading: GlucoseReading,
+        s: Settings,
+        journal: Journal? = null,
+        liveWatch: LiveWatchSignal? = null
+    ): TrendInfo? {
         val (ts, v) = liveArrays(recent, reading)
         val end = ts.size - 1
         if (end < 0 || ts[end] != reading.timestampEpochMillis) return null
@@ -657,32 +1087,104 @@ class TrendEngine {
         prevTrend = trend
         prevTrendTs = reading.timestampEpochMillis
 
-        val forecast = if (!s.forecastEnabled) null else buildForecast(est, prevRate, trend, reading, s)
+        val forecast = if (!s.forecastEnabled) null else buildForecast(est, prevRate, trend, reading, s, journal, liveWatch)
         return TrendInfo(est.ratePerMin, est.weak, trend, reading.trend, forecast)
     }
 
-    private fun buildForecast(est: TrendEstimate, prevRate: Double?, trend: Trend, reading: GlucoseReading, s: Settings): Forecast {
+    private fun buildForecast(
+        est: TrendEstimate,
+        prevRate: Double?,
+        trend: Trend,
+        reading: GlucoseReading,
+        s: Settings,
+        journal: Journal?,
+        liveWatch: LiveWatchSignal?
+    ): Forecast {
+        val ctx = if (s.forecastContextEnabled && (journal != null || liveWatch != null)) {
+            ForecastContextBuilder.at(reading.timestampEpochMillis, journal, liveWatch)
+        } else null
         val m = model
         val learnedFan = if (m != null && m.learned) {
-            m.fan(est.ratePerMin, reading.valueMgDl, prevRate, est.fitted, s.forecastCoverage,
-                ForecastModel.minuteOfDay(reading.timestampEpochMillis))
+            m.fan(
+                est.ratePerMin,
+                reading.valueMgDl,
+                prevRate,
+                est.fitted,
+                s.forecastCoverage,
+                ForecastModel.minuteOfDay(reading.timestampEpochMillis),
+                context = ctx,
+                useContext = s.forecastContextEnabled,
+                extremePermille = s.extremeRarityPermille
+            )
         } else null
         val d = learnedFan ?: ForecastModel.fallback(est.ratePerMin, s.forecastCoverage)
+
+        // Physiologischer Schutz, falls aktive Belastung + Rest-Bolus noch kaum im bisherigen k-NN abgebildet sind.
+        val extraRate = if (s.forecastContextEnabled && ctx != null) {
+            val unseenAct = (ctx.activityLoad - (learnedFan?.meanActivity?.toDouble() ?: 0.0)).coerceAtLeast(0.0)
+            val unseenIob = (ctx.bolusIob - (learnedFan?.meanIob?.toDouble() ?: 0.0)).coerceAtLeast(0.0)
+            val carbBuffer = 1.0 - (ctx.activeCarbs / 60.0).coerceIn(0.0, 0.7)
+            if (unseenAct > 0.25 || (ctx.activityLoad >= 0.4 && unseenIob > 0.5)) {
+                (-(0.20 * unseenAct + 0.20 * ctx.activityLoad.coerceAtMost(1.2) * unseenIob.coerceAtMost(4.0)) * carbBuffer)
+                    .coerceIn(-1.5, 0.0)
+            } else 0.0
+        } else 0.0
+
         val base = reading.valueMgDl
-        fun at(delta: Float): Int = (base + delta).roundToInt().coerceIn(VALUE_MIN, VALUE_MAX)
-        val mid = List(3) { at(d.mid[it]) }
-        val lo = List(3) { minOf(at(d.lo[it]), mid[it]) }
-        val hi = List(3) { maxOf(at(d.hi[it]), mid[it]) }
+        fun at(delta: Double): Int = (base + delta).roundToInt().coerceIn(VALUE_MIN, VALUE_MAX)
+
+        val mins = TrendConfig.FORECAST_MINUTES
+        val mid = List(3) { h -> at(d.mid[h].toDouble() + 0.5 * extraRate * mins[h]) }
+        val lo = List(3) { h -> minOf(at(d.lo[h].toDouble() + extraRate * mins[h]), mid[h]) }
+        val hi = List(3) { h -> maxOf(at(d.hi[h].toDouble()), mid[h]) }
+
         val falling = trend == Trend.FALLING || trend == Trend.FALLING_QUICK
-        val extreme = if (s.extremeEnabled && falling) {
+        val sportRisk = ctx != null && ctx.activityLoad >= 0.4 && ctx.bolusIob >= 0.5 && est.ratePerMin <= 0.3
+        val extreme = if (s.extremeEnabled && (falling || sportRisk)) {
             var floorV = base
             List(3) { h ->
-                val e = minOf(at(extremeDelta(s, h).toFloat()), lo[h], floorV)
+                val min = mins[h]
+                val baseExtDelta = when {
+                    s.extremeMode == ExtremeMode.MANUAL -> extremeDelta(s, h)
+                    d.extreme != null && !d.extreme[h].isNaN() -> d.extreme[h].toDouble()
+                    else -> extremeDelta(s, h)
+                }
+                val shifted = baseExtDelta + if (s.extremeMode == ExtremeMode.LEARNED) 1.2 * extraRate * min else 0.0
+                val e = minOf(at(shifted), lo[h], floorV)
                 floorV = e
                 e
             }
         } else null
-        return Forecast(reading.timestampEpochMillis, base, mid, lo, hi, extreme, learnedFan != null, d.samples)
+
+        val widen = if (s.forecastCoverage >= 90) 1.3 else 1.0
+        val mid30Raw = when {
+            !d.mid30.isNaN() -> at(d.mid30.toDouble() + 0.5 * extraRate * 30.0)
+            ctx != null && ctx.activityLoad >= 0.4 && ctx.bolusIob >= 0.5 -> {
+                val slope30 = minOf(est.ratePerMin * 0.25, 0.0) + 0.5 * extraRate
+                at(slope30 * 30.0)
+            }
+            else -> null
+        }
+        val lo30Raw = when {
+            !d.lo30.isNaN() -> at(d.lo30.toDouble() + extraRate * 30.0)
+            mid30Raw != null -> at((mid30Raw - base).toDouble() - 2.4 * 30.0.pow(0.75) * widen + 0.5 * extraRate * 30.0)
+            else -> null
+        }
+        val lo30 = if (mid30Raw != null && lo30Raw != null) minOf(lo30Raw, mid30Raw) else lo30Raw
+
+        return Forecast(
+            anchorTs = reading.timestampEpochMillis,
+            anchorValue = base,
+            mid = mid,
+            lo = lo,
+            hi = hi,
+            extreme = extreme,
+            learned = learnedFan != null,
+            samples = d.samples,
+            mid30 = mid30Raw,
+            lo30 = lo30,
+            contextNote = ctx?.let { ForecastContextBuilder.formatNote(it) }
+        )
     }
 
     companion object {

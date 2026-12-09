@@ -544,6 +544,7 @@ private fun ValueView(
                 Text(rateText(info.ratePerMin, settings.unit), style = MaterialTheme.typography.bodyMedium, color = muted)
                 val fc = info.forecast
                 if (fc != null) {
+                    val limit = if (settings.alarmLowEnabled) settings.alarmLowMgDl else settings.target.lowMgDl
                     Text(
                         "in 15 min wahrscheinlich ${formatGlucose(fc.mid[2], settings.unit)} " +
                             "(${formatGlucose(fc.lo[2], settings.unit)}–${formatGlucose(fc.hi[2], settings.unit)})",
@@ -551,7 +552,6 @@ private fun ValueView(
                     )
                     val ex = fc.extreme
                     if (ex != null) {
-                        val limit = if (settings.alarmLowEnabled) settings.alarmLowMgDl else settings.target.lowMgDl
                         val minutes = fc.extremeMinutesTo(limit)
                         val tail = if (minutes != null && minutes > 0) {
                             " · frühestens in $minutes min unter ${formatGlucose(limit, settings.unit)}"
@@ -559,6 +559,25 @@ private fun ValueView(
                         Text(
                             "im Extremfall ${formatGlucose(ex[2], settings.unit)}$tail",
                             style = MaterialTheme.typography.bodyMedium, color = zoneColor(Zone.LOW)
+                        )
+                    }
+                    val m30 = fc.mid30
+                    val l30 = fc.lo30
+                    if (m30 != null && (fc.contextNote != null || (l30 != null && l30 <= limit))) {
+                        val warn30 = l30 != null && l30 <= limit
+                        val tail30 = if (l30 != null && l30 < m30) " (unten bis ${formatGlucose(l30, settings.unit)})" else ""
+                        Text(
+                            "in 30 min grob ${formatGlucose(m30, settings.unit)}$tail30",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (warn30) zoneColor(Zone.LOW) else muted
+                        )
+                    }
+                    fc.contextNote?.let { note ->
+                        Text(
+                            "Kontext: $note",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = muted,
+                            textAlign = TextAlign.Center
                         )
                     }
                 }

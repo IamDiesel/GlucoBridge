@@ -104,6 +104,8 @@ data class Settings(
     val trendFallStrong: Float = 1.6f,
     /** Vorschau (Faecher fuer 5/10/15 min) berechnen und auf dem Handy zeigen. */
     val forecastEnabled: Boolean = true,
+    /** Kontext (Bolus-IOB, KH, Sport/Puls von der Uhr) in die Vorschau einbeziehen. */
+    val forecastContextEnabled: Boolean = true,
     /** Vorschau auch an die Uhr uebertragen (Uhr-App und Kachel). */
     val forecastOnWatch: Boolean = true,
     /** Breite des Faechers: 80 = 8 von 10 Faellen, 90 = 9 von 10. */

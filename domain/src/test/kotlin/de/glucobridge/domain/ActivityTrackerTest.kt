@@ -133,4 +133,61 @@ class ActivityTrackerTest {
         assertEquals(listOf(ChartSpan(min(10), min(40), false), ChartSpan(min(100), min(200), true)), spans)
         assertTrue(JournalMarks.spans(j, min(41), min(90), now = min(200)).isEmpty())
     }
+
+    @Test fun walk_survives_25_min_wear_os_step_batching() {
+        val list = run(
+            packet(0, steps = 1000, stepsAt = 0),
+            packet(25, steps = 3100, stepsAt = 25, prevSteps = 1000, prevStepsAt = 0),     // 84 je min ueber 25 min -> Gehen
+            packet(50, steps = 3300, stepsAt = 50, prevSteps = 3100, prevStepsAt = 25)     // 8 je min -> Ende
+        )
+        val walk = list.single()
+        assertEquals(ActivityTracker.TYPE_WALK, walk.type)
+        assertEquals(min(0), walk.start)
+        assertEquals(min(25), walk.end)
+    }
+
+    @Test fun sustained_high_hr_without_workout_logs_effort_and_closes_on_cooldown() {
+        val list = run(
+            packet(10, "PASSIVE", 0, hr = 118, hrAt = 10),
+            packet(16, "PASSIVE", 0, hr = 128, hrAt = 16),
+            packet(22, "PASSIVE", 0, hr = 122, hrAt = 22),
+            packet(27, "PASSIVE", 0, hr = 88, hrAt = 27)
+        )
+        val effort = list.single()
+        assertEquals(ActivityTracker.TYPE_EFFORT, effort.type)
+        assertEquals(min(10), effort.start)
+        assertEquals(min(22), effort.end)
+        assertEquals(128, effort.maxHr)
+
+        // Kurzer Puls-Spike unter 10 Minuten wird verworfen.
+        assertTrue(run(packet(10, hr = 125, hrAt = 10), packet(15, hr = 80, hrAt = 15)).isEmpty())
+
+        // Start eines Trainings schliesst laufende Belastung nahtlos ab.
+        val replaced = run(
+            packet(0, "PASSIVE", 0, hr = 120, hrAt = 0),
+            packet(12, "PASSIVE", 0, hr = 124, hrAt = 12),
+            packet(15, "EXERCISE", 15, "ExerciseType(name=RUNNING)", hr = 135, hrAt = 15)
+        )
+        assertEquals(2, replaced.size)
+        assertEquals(ActivityTracker.TYPE_EFFORT, replaced[0].type)
+        assertEquals(min(12), replaced[0].end)
+        assertEquals("Laufen", replaced[1].type)
+    }
+
+    @Test fun merge_external_deduplicates_and_enriches_watch_activities_while_preserving_manual() {
+        val watchGeneric = ActivityEvent("${ActivityTracker.WATCH}t-10", min(10), min(45), ActivityTracker.TYPE_TRAINING)
+        val manual = ActivityEvent("man-1", min(200), min(240), "Yoga")
+        val hcMatch = ActivityEvent("${ActivityTracker.HEALTH_CONNECT}e-1", min(11), min(46), "Radfahren", avgHr = 138, maxHr = 162, samples = 25)
+        val hcDupManual = ActivityEvent("${ActivityTracker.HEALTH_CONNECT}e-2", min(202), min(238), "Yoga", avgHr = 98, maxHr = 110, samples = 10)
+        val hcNew = ActivityEvent("${ActivityTracker.HEALTH_CONNECT}e-3", min(400), min(450), "Schwimmen", avgHr = 132, maxHr = 150, samples = 15)
+
+        val (merged, count) = ActivityTracker.mergeExternal(listOf(watchGeneric, manual), listOf(hcMatch, hcDupManual, hcNew))
+        assertEquals(2, count)
+        assertEquals(3, merged.size)
+        assertEquals("Radfahren", merged[0].type)
+        assertEquals(138, merged[0].avgHr)
+        assertEquals("Yoga", merged[1].type)
+        assertEquals(0, merged[1].avgHr) // manuell unberuehrt
+        assertEquals("Schwimmen", merged[2].type)
+    }
 }

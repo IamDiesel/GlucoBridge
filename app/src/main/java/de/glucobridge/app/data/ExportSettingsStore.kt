@@ -12,6 +12,7 @@ data class ExportSettings(
     val customFromMs: Long = 0L,
     val customToMs: Long = 0L,
     val healthConnectEnabled: Boolean = false,
+    val healthConnectImportActivities: Boolean = false,
     val nightscoutEnabled: Boolean = false,
     val nightscoutUrl: String = ""
 ) {
@@ -50,6 +51,7 @@ class ExportSettingsStore(context: Context) {
             customFromMs = prefs.getLong(K_FROM, d.customFromMs),
             customToMs = prefs.getLong(K_TO, d.customToMs),
             healthConnectEnabled = prefs.getBoolean(K_HC, d.healthConnectEnabled),
+            healthConnectImportActivities = prefs.getBoolean(K_HC_IMPORT, d.healthConnectImportActivities),
             nightscoutEnabled = prefs.getBoolean(K_NS, d.nightscoutEnabled),
             nightscoutUrl = nsUrl
         )
@@ -62,6 +64,7 @@ class ExportSettingsStore(context: Context) {
             .putLong(K_FROM, s.customFromMs)
             .putLong(K_TO, s.customToMs)
             .putBoolean(K_HC, s.healthConnectEnabled)
+            .putBoolean(K_HC_IMPORT, s.healthConnectImportActivities)
             .putBoolean(K_NS, s.nightscoutEnabled)
             .remove(K_NS_URL)
             .apply()
@@ -80,6 +83,7 @@ class ExportSettingsStore(context: Context) {
         const val K_FROM = "custom_from_ms"
         const val K_TO = "custom_to_ms"
         const val K_HC = "hc_enabled"
+        const val K_HC_IMPORT = "hc_import_activities"
         const val K_NS = "ns_enabled"
         const val K_NS_URL = "ns_url"
         const val K_NS_SECRET = "ns_secret"
