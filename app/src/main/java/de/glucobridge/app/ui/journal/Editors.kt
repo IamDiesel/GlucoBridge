@@ -14,6 +14,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
@@ -59,6 +61,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import de.glucobridge.app.ui.SectionTitle
 import de.glucobridge.core.model.GlucoseUnit
+import de.glucobridge.domain.CatalogEntryKind
 import de.glucobridge.domain.Favorites
 import de.glucobridge.domain.Food
 import de.glucobridge.domain.FoodSearch
@@ -211,28 +214,61 @@ internal fun SlimTile(icon: Int, title: String, modifier: Modifier, selected: Bo
 }
 
 /**
- * Favoriten durchsuchen und etwas davon in die Liste legen: Gerichte und Lebensmittel mit Stern, nach Namen und
- * Marke gefiltert; ohne Suchtext darunter die zuletzt gegessenen Mahlzeiten.
+ * Vollbild-Auswahl ueber Favoriten, Gerichte, Lebensmittel und jemals gegessene Mahlzeiten.
+ * Konstant volle Bildschirmhoehe (kein Auf- und Zuspringen je nach Trefferzahl); Herunterwischen schliesst weiter.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun FavoritePicker(journal: Journal, onPick: (PickedEntry) -> Unit, onDismiss: () -> Unit) {
+internal fun FavoritePicker(
+    journal: Journal,
+    initialOnlyFavorites: Boolean = false,
+    onPick: (PickedEntry) -> Unit,
+    onDismiss: () -> Unit
+) {
     var query by remember { mutableStateOf("") }
     var tag by remember { mutableStateOf<MealTag?>(null) }
-    // 0 = alles, 1 = Lebensmittel, 2 = Gerichte
-    var kind by remember { mutableStateOf(0) }
+    // 0 = alle, 1 = nur Favoriten, 2 = Gerichte, 3 = Lebensmittel, 4 = Gegessen
+    var filterMode by remember { mutableIntStateOf(if (initialOnlyFavorites) 1 else 0) }
+    val onlyFavorites = filterMode == 1
+    val kindFilter = when (filterMode) {
+        2 -> CatalogEntryKind.DISH
+        3 -> CatalogEntryKind.FOOD
+        4 -> CatalogEntryKind.RECENT
+        else -> null
+    }
+    val hits = remember(journal, query, tag, filterMode) {
+        Favorites.searchAll(journal, query, tag = tag, onlyFavorites = onlyFavorites, kindFilter = kindFilter)
+    }
     val muted = MaterialTheme.colorScheme.onSurfaceVariant
     val small = MaterialTheme.typography.bodySmall
-    ModalBottomSheet(onDismissRequest = onDismiss) {
-        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp)) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+
+    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState) {
+        Column(Modifier.fillMaxSize().padding(horizontal = 16.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("Favoriten", style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
+                Text(
+                    if (onlyFavorites) "Favoriten" else "Alle Einträge",
+                    style = MaterialTheme.typography.titleLarge,
+                    modifier = Modifier.weight(1f)
+                )
                 TextButton(onClick = onDismiss) { Text("Schließen") }
             }
-            OutlinedTextField(value = query, onValueChange = { query = it }, singleLine = true, modifier = Modifier.fillMaxWidth(), label = { Text("In Favoriten suchen") })
+            OutlinedTextField(
+                value = query,
+                onValueChange = { query = it },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+                label = {
+                    Text(if (onlyFavorites) "In Favoriten suchen" else "Alles durchsuchen")
+                },
+                trailingIcon = if (query.isNotEmpty()) {
+                    { TextButton(onClick = { query = "" }) { Text("✕") } }
+                } else null
+            )
+            Spacer(Modifier.height(4.dp))
             Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                listOf("Alle", "Lebensmittel", "Gerichte").forEachIndexed { i, label ->
-                    FilterChip(selected = kind == i, onClick = { kind = i }, label = { Text(label) })
+                listOf("Alle", "Favoriten ★", "Gerichte", "Lebensmittel", "Gegessen").forEachIndexed { i, label ->
+                    FilterChip(selected = filterMode == i, onClick = { filterMode = i }, label = { Text(label) })
                 }
             }
             Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -240,40 +276,46 @@ internal fun FavoritePicker(journal: Journal, onPick: (PickedEntry) -> Unit, onD
                     FilterChip(selected = tag == t, onClick = { tag = if (tag == t) null else t }, label = { Text(t.label) })
                 }
             }
-            Text("Antippen legt den Eintrag in die Mahlzeit. Bearbeiten: Reiter „Lebensmittel“.", style = small, color = muted)
-            val hits = Favorites.search(journal, query.trim(), tag).filter { kind == 0 || (kind == 1) == (it.food != null) }
-            hits.forEach { f ->
-                val pot = f.dish?.takeIf { it.isPotRecipe }
-                val baseDetail = when {
-                    pot != null -> "Topf-Rezept · ${num(pot.carbsPer100gYield ?: 0.0)} g/100 g"
-                    f.dish != null -> "Gericht"
-                    else -> "Lebensmittel"
+            Text(
+                "Antippen legt den Eintrag in die Mahlzeit. Bearbeiten: Reiter „Lebensmittel“.",
+                style = small,
+                color = muted
+            )
+            Spacer(Modifier.height(6.dp))
+            LazyColumn(Modifier.weight(1f).fillMaxWidth()) {
+                items(hits, key = { it.key }) { entry ->
+                    val valueText = when {
+                        entry.potTemplate != null && entry.potTemplate!!.defaultPortionGrams != null ->
+                            "${num(entry.potTemplate!!.displayCarbs)} g KH"
+                        entry.potTemplate != null ->
+                            "${num(entry.potTemplate!!.carbsPer100gYield ?: 0.0)} /100 g"
+                        else -> "${num(entry.carbs)} g KH"
+                    }
+                    ListRow(entry.name, entry.detail, valueText) {
+                        onPick(
+                            PickedEntry(
+                                items = entry.items,
+                                name = if (entry.kind == CatalogEntryKind.FOOD) "" else entry.name,
+                                templateId = entry.templateId,
+                                potTemplate = entry.potTemplate
+                            )
+                        )
+                    }
+                    HorizontalDivider()
                 }
-                val valueText = when {
-                    pot != null && pot.defaultPortionGrams != null -> "${num(pot.displayCarbs)} g KH"
-                    pot != null -> "${num(pot.carbsPer100gYield ?: 0.0)} /100 g"
-                    else -> "${num(f.carbs)} g KH"
-                }
-                ListRow(f.name, baseDetail + tagText(f.tags).let { if (it.isEmpty()) "" else " · $it" }, valueText) {
-                    onPick(PickedEntry(f.items, f.dish?.name ?: "", f.dish?.id ?: "", potTemplate = pot))
-                }
-                HorizontalDivider()
-            }
-            if (hits.isEmpty()) Text("Kein Favorit passt. Favoriten entstehen über den Stern unter „Lebensmittel“ oder „Als Gericht merken“.", style = small, color = muted)
-            if (query.isBlank() && tag == null && kind != 1) {
-                val recent = Favorites.recent(journal)
-                if (recent.isNotEmpty()) {
-                    Spacer(Modifier.height(8.dp))
-                    Text("Zuletzt gegessen", style = MaterialTheme.typography.titleSmall)
-                    recent.forEach { r ->
-                        ListRow(r.name, "${dayLabel(r.meal.time)} ${clock(r.meal.time)}", "${num(r.meal.carbs)} g KH") {
-                            onPick(PickedEntry(r.meal.items, r.dish?.name ?: r.name, r.dish?.id ?: ""))
-                        }
-                        HorizontalDivider()
+                if (hits.isEmpty()) {
+                    item(key = "empty") {
+                        Spacer(Modifier.height(12.dp))
+                        Text(
+                            if (onlyFavorites) "Kein Favorit passt. Favoriten entstehen über den Stern unter „Lebensmittel“ oder „Als Gericht merken“."
+                            else "Kein Eintrag passt zu deiner Suche.",
+                            style = small,
+                            color = muted
+                        )
                     }
                 }
+                item(key = "pad") { Spacer(Modifier.height(24.dp)) }
             }
-            Spacer(Modifier.height(24.dp))
         }
     }
 }

@@ -1,6 +1,7 @@
 package de.glucobridge.app.ui
 
 import android.graphics.Paint
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -16,18 +17,24 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import android.content.res.Configuration
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
@@ -40,6 +47,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -48,6 +56,7 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -69,19 +78,24 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import de.glucobridge.app.ui.journal.EntryIcon
 import de.glucobridge.core.model.GlucoseReading
 import de.glucobridge.core.model.GlucoseUnit
 import de.glucobridge.core.model.TargetRange
 import de.glucobridge.core.model.Trend
 import de.glucobridge.core.model.Zone
+import de.glucobridge.domain.BasalChartMode
 import de.glucobridge.domain.ChartMark
 import de.glucobridge.domain.ChartSpan
 import de.glucobridge.domain.Forecast
 import de.glucobridge.domain.GapPolicy
 import de.glucobridge.domain.GlucoseState
+import de.glucobridge.domain.InsulinChartData
+import de.glucobridge.domain.InsulinKind
 import de.glucobridge.domain.Journal
 import de.glucobridge.domain.JournalMarks
 import de.glucobridge.domain.PollPolicy
+import de.glucobridge.domain.QuickLaunchAction
 import de.glucobridge.domain.bandAt
 import de.glucobridge.domain.extremeAt
 import de.glucobridge.domain.Settings
@@ -98,7 +112,12 @@ import kotlin.math.ceil
 import kotlin.math.roundToInt
 
 @Composable
-fun GlucoseScreen(vm: GlucoseViewModel, modifier: Modifier = Modifier, journal: Journal? = null) {
+fun GlucoseScreen(
+    vm: GlucoseViewModel,
+    modifier: Modifier = Modifier,
+    journal: Journal? = null,
+    onQuickAction: ((QuickLaunchAction) -> Unit)? = null
+) {
     val state by vm.state.collectAsStateWithLifecycle()
     val settings by vm.settings.collectAsStateWithLifecycle()
 
@@ -120,12 +139,12 @@ fun GlucoseScreen(vm: GlucoseViewModel, modifier: Modifier = Modifier, journal: 
             when {
                 // Nur ein fehlgeschlagener Login gehoert ins Login-Formular.
                 s.duringLogin -> CenteredForm(modifier) { LoginForm(vm, s.message) }
-                last != null -> ValueView(last, settings, vm, modifier, errorMessage = s.message, journal = journal)
+                last != null -> ValueView(last, settings, vm, modifier, errorMessage = s.message, journal = journal, onQuickAction = onQuickAction)
                 else -> CenteredForm(modifier) { FetchError(vm, s.message) }
             }
         }
         GlucoseState.Loading -> CenteredForm(modifier) { CircularProgressIndicator() }
-        is GlucoseState.Content -> ValueView(s, settings, vm, modifier, journal = journal)
+        is GlucoseState.Content -> ValueView(s, settings, vm, modifier, journal = journal, onQuickAction = onQuickAction)
     }
 }
 
@@ -295,7 +314,8 @@ private fun rateText(ratePerMin: Double, unit: GlucoseUnit): String {
 @Composable
 private fun ValueView(
     s: GlucoseState.Content, settings: Settings, vm: GlucoseViewModel, modifier: Modifier,
-    errorMessage: String? = null, journal: Journal? = null
+    errorMessage: String? = null, journal: Journal? = null,
+    onQuickAction: ((QuickLaunchAction) -> Unit)? = null
 ) {
     val zone = settings.target.zoneFor(s.reading.valueMgDl)
     // Die Uhrzeit laeuft mit: bleiben Werte aus, muessen Alter und Ueberbrueckung von selbst weiterzaehlen.
@@ -319,35 +339,87 @@ private fun ValueView(
         else -> zoneColor(zone)
     }
     var showLowEvents by remember { mutableStateOf(false) }
+    var quickMenuOpen by remember { mutableStateOf(false) }
 
     val scope = rememberCoroutineScope()
     var refreshing by remember { mutableStateOf(false) }
     var rangeHours by rememberSaveable { mutableStateOf(24) }
-    // Angezeigter Zeitraum fuer Diagramm und Kennzahlen.
-    // Mehr als 24 h: aus der Datenbank nachladen (der laufende Zustand haelt nur die letzten 24 h).
-    // Neu geladen wird beim Wechsel des Zeitraums und bei jedem neuen Messwert.
-    val longHistory by produceState<List<GlucoseReading>?>(null, rangeHours, s.reading.timestampEpochMillis) {
-        value = if (rangeHours > 24) {
-            runCatching { vm.historySince(System.currentTimeMillis() - rangeHours * 3_600_000L) }.getOrNull()
-        } else null
+    // null = Live-Ansicht bis jetzt; sonst manuell verschobenes Zeitfenster-Ende.
+    var windowEndMs by rememberSaveable { mutableStateOf<Long?>(null) }
+    val spanMs = rangeHours * 3_600_000L
+    val effectiveEnd = (windowEndMs ?: now).coerceAtMost(now)
+    val effectiveStart = effectiveEnd - spanMs
+
+    // Bis 24 h (live) reicht der laufende Zustand; fuer laengere Zeitraeume oder beim Zurueckscrollen
+    // laedt die Datenbank stufenweise nach.
+    var loadedFromMs by rememberSaveable { mutableStateOf<Long?>(null) }
+    var dbHistory by remember { mutableStateOf<List<GlucoseReading>>(emptyList()) }
+    val needDb = rangeHours > 24 || windowEndMs != null || effectiveStart < (s.history.firstOrNull()?.timestampEpochMillis ?: now)
+    LaunchedEffect(needDb, effectiveStart, s.reading.timestampEpochMillis) {
+        if (!needDb) return@LaunchedEffect
+        val curLoaded = loadedFromMs
+        if (curLoaded == null || effectiveStart - spanMs < curLoaded) {
+            val targetFrom = effectiveStart - maxOf(spanMs * 2L, 48L * 3_600_000L)
+            val fetched = runCatching { vm.historySince(targetFrom) }.getOrNull()
+            if (fetched != null) {
+                dbHistory = fetched
+                loadedFromMs = targetFrom
+            }
+        }
     }
-    val visible = remember(s.history, rangeHours, longHistory) {
-        val from = System.currentTimeMillis() - rangeHours * 3_600_000L
-        val loaded = longHistory
-        if (rangeHours > 24 && loaded != null) loaded
-        else s.history.filter { it.timestampEpochMillis >= from }
+    val allReadings = remember(s.history, dbHistory, needDb) {
+        if (!needDb || dbHistory.isEmpty()) s.history
+        else {
+            val lastDb = dbHistory.lastOrNull()?.timestampEpochMillis ?: 0L
+            val tail = s.history.filter { it.timestampEpochMillis > lastDb }
+            if (tail.isEmpty()) dbHistory else dbHistory + tail
+        }
+    }
+    val visible = remember(allReadings, effectiveStart, effectiveEnd) {
+        allReadings.filter { it.timestampEpochMillis in effectiveStart..effectiveEnd }
     }
     // Fuers Zeichnen beruhigt (geglaettete Verlaufspunkte statt roher Live-Werte, wo vorhanden) und
     // ausgeduennt; die Kennzahlen darunter rechnen mit allen Werten.
     val chartPoints = remember(visible) { downsample(calmSeries(visible), MAX_CHART_POINTS) }
-    // Tagebuch-Eintraege im gezeigten Zeitraum (null = Tagebuch leer oder Anzeige abgeschaltet).
-    val chartMarks = remember(journal?.meals, journal?.doses, chartPoints) {
-        val first = chartPoints.firstOrNull()?.timestampEpochMillis
-        if (journal == null || first == null) emptyList() else JournalMarks.between(journal, first, Long.MAX_VALUE)
+    // Tagebuch-Marken am unteren Rand: nur Mahlzeiten/Bewegung - Bolus & Basal erscheinen als eigene Abbaukurven.
+    val chartMarks = remember(
+        journal?.meals,
+        effectiveStart,
+        effectiveEnd,
+        settings.chartShowMeals
+    ) {
+        if (journal == null || !settings.chartShowMeals) emptyList()
+        else JournalMarks.between(
+            journal = journal,
+            from = effectiveStart,
+            to = effectiveEnd,
+            includeMeals = true,
+            includeBolus = false,
+            includeBasal = false
+        )
     }
-    val chartSpans = remember(journal?.activities, chartPoints, now) {
-        val first = chartPoints.firstOrNull()?.timestampEpochMillis
-        if (journal == null || first == null) emptyList() else JournalMarks.spans(journal, first, Long.MAX_VALUE, now)
+    val chartSpans = remember(journal?.activities, effectiveStart, effectiveEnd, now) {
+        if (journal == null) emptyList() else JournalMarks.spans(journal, effectiveStart, effectiveEnd, now)
+    }
+    val insulinData = remember(
+        journal?.doses,
+        journal?.therapy,
+        effectiveStart,
+        effectiveEnd,
+        settings.chartShowBolus,
+        settings.chartBasalMode
+    ) {
+        if (journal == null || (!settings.chartShowBolus && settings.chartBasalMode == BasalChartMode.OFF)) {
+            InsulinChartData(emptyList(), emptyList(), 0.0, 0.0, emptyList(), settings.chartBasalMode)
+        } else {
+            JournalMarks.insulinSeries(
+                journal = journal,
+                from = effectiveStart,
+                to = effectiveEnd,
+                includeBolus = settings.chartShowBolus,
+                basalMode = settings.chartBasalMode
+            )
+        }
     }
 
     PullToRefreshBox(
@@ -365,15 +437,59 @@ private fun ValueView(
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             Spacer(Modifier.height(16.dp))
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(formatGlucose(s.reading.valueMgDl, settings.unit), fontSize = 64.sp, fontWeight = FontWeight.Bold, color = color)
-                Spacer(Modifier.width(8.dp))
-                // Berechneter Pfeil aus wenigen Werten: blass.
-                val weakArrow = settings.trendSource == TrendSource.COMPUTED && s.trend?.weak == true
-                if (!stale) Text(
-                    trendGlyph(s.reading.trend), fontSize = 44.sp,
-                    color = if (weakArrow) color.copy(alpha = 0.45f) else color
-                )
+            Box(Modifier.fillMaxWidth()) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.align(Alignment.Center)
+                ) {
+                    Text(formatGlucose(s.reading.valueMgDl, settings.unit), fontSize = 64.sp, fontWeight = FontWeight.Bold, color = color)
+                    Spacer(Modifier.width(8.dp))
+                    // Berechneter Pfeil aus wenigen Werten: blass.
+                    val weakArrow = settings.trendSource == TrendSource.COMPUTED && s.trend?.weak == true
+                    if (!stale) Text(
+                        trendGlyph(s.reading.trend), fontSize = 44.sp,
+                        color = if (weakArrow) color.copy(alpha = 0.45f) else color
+                    )
+                }
+                if (onQuickAction != null) {
+                    Box(Modifier.align(Alignment.CenterEnd)) {
+                        val accentQuick = MaterialTheme.colorScheme.primary
+                        Surface(
+                            onClick = { quickMenuOpen = !quickMenuOpen },
+                            shape = CircleShape,
+                            color = if (quickMenuOpen) accentQuick else accentQuick.copy(alpha = 0.16f),
+                            contentColor = if (quickMenuOpen) MaterialTheme.colorScheme.onPrimary else accentQuick,
+                            border = if (quickMenuOpen) null else BorderStroke(1.2.dp, accentQuick.copy(alpha = 0.55f)),
+                            tonalElevation = 2.dp,
+                            shadowElevation = if (quickMenuOpen) 4.dp else 1.dp
+                        ) {
+                            Box(Modifier.size(44.dp), contentAlignment = Alignment.Center) {
+                                Text(if (quickMenuOpen) "✕" else "+", fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                        DropdownMenu(
+                            expanded = quickMenuOpen,
+                            onDismissRequest = { quickMenuOpen = false }
+                        ) {
+                            listOf(
+                                Triple("Foto", 0, QuickLaunchAction.PHOTO),
+                                Triple("Strichcode", 2, QuickLaunchAction.BARCODE),
+                                Triple("Suchen", 3, QuickLaunchAction.FAVORITE),
+                                Triple("Bolus", 4, QuickLaunchAction.BOLUS),
+                                Triple("Basal", 5, QuickLaunchAction.BASAL)
+                            ).forEach { (label, iconKind, action) ->
+                                DropdownMenuItem(
+                                    text = { Text(label) },
+                                    leadingIcon = { EntryIcon(iconKind, 20.dp) },
+                                    onClick = {
+                                        quickMenuOpen = false
+                                        onQuickAction(action)
+                                    }
+                                )
+                            }
+                        }
+                    }
+                }
             }
             Text("${unitLabel(settings.unit)} · ${ageLabel(s.reading.timestampEpochMillis, now)}", style = MaterialTheme.typography.titleMedium)
             val info = s.trend
@@ -492,23 +608,48 @@ private fun ValueView(
                 CHART_RANGES_H.forEach { h ->
                     FilterChip(
                         selected = rangeHours == h,
-                        onClick = { rangeHours = h },
+                        onClick = { rangeHours = h; windowEndMs = null },
                         label = { Text(chartRangeLabel(h)) }
                     )
                 }
             }
             Spacer(Modifier.height(8.dp))
-            // key: beim Wechsel des Zeitraums Zoom/Verschiebung/Cursor des Diagramms zuruecksetzen.
+            // key(rangeHours): beim Wechsel der Zeitskala Zoom/Verschiebung/Cursor zuruecksetzen, nicht beim Panning.
             key(rangeHours) {
+                val minEndAllowed = now - 365L * 86_400_000L
+                val refCutoff = now - 7L * 86_400_000L
+                val referenceBolusMax = remember(journal?.doses, refCutoff) {
+                    journal?.doses
+                        ?.filter { it.kind == InsulinKind.BOLUS && it.time >= refCutoff && it.units > 0.0 }
+                        ?.maxOfOrNull { it.units } ?: 6.0
+                }
+                val referenceBasalMax = remember(journal?.doses, refCutoff) {
+                    journal?.doses
+                        ?.filter { it.kind == InsulinKind.BASAL && it.time >= refCutoff && it.units > 0.0 }
+                        ?.maxOfOrNull { it.units } ?: 15.0
+                }
                 GlucoseChart(
                     history = chartPoints,
+                    windowStartMs = effectiveStart,
+                    windowEndMs = effectiveEnd,
                     target = settings.target,
                     unit = settings.unit,
                     alarmLowMgDl = if (settings.alarmLowEnabled) settings.alarmLowMgDl else null,
                     alarmHighMgDl = if (settings.alarmHighEnabled) settings.alarmHighMgDl else null,
-                    forecast = s.trend?.forecast?.takeIf { fcVisible },
+                    forecast = s.trend?.forecast?.takeIf { fcVisible && windowEndMs == null },
                     marks = chartMarks,
                     spans = chartSpans,
+                    insulin = insulinData,
+                    referenceBolusMax = referenceBolusMax,
+                    referenceBasalMax = referenceBasalMax,
+                    referenceBasalRate = (referenceBasalMax / 24.0).coerceAtLeast(0.25),
+                    isLive = windowEndMs == null,
+                    onShiftWindow = { deltaMs ->
+                        val baseEnd = windowEndMs ?: now
+                        val nextEnd = (baseEnd + deltaMs).coerceIn(minEndAllowed, now)
+                        windowEndMs = if (nextEnd >= now - 30_000L) null else nextEnd
+                    },
+                    onJumpToLive = { windowEndMs = null },
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp).height(256.dp)
                 )
             }
@@ -601,6 +742,8 @@ private fun Stat(label: String, value: String) {
 @Composable
 private fun GlucoseChart(
     history: List<GlucoseReading>,
+    windowStartMs: Long,
+    windowEndMs: Long,
     target: TargetRange,
     unit: GlucoseUnit,
     alarmLowMgDl: Int? = null,
@@ -608,25 +751,29 @@ private fun GlucoseChart(
     forecast: Forecast? = null,
     marks: List<ChartMark> = emptyList(),
     spans: List<ChartSpan> = emptyList(),
+    insulin: InsulinChartData = InsulinChartData(emptyList(), emptyList(), 0.0),
+    referenceBolusMax: Double = 6.0,
+    referenceBasalMax: Double = 15.0,
+    referenceBasalRate: Double = 0.6,
+    isLive: Boolean = true,
+    onShiftWindow: (Long) -> Unit = {},
+    onJumpToLive: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val pts = remember(history) { history.sortedBy { it.timestampEpochMillis } }
 
-    if (pts.size < 2) {
-        Box(modifier) {
-            Text(
-                "Noch kein Verlauf",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.align(Alignment.Center)
-            )
-        }
-        return
-    }
-
     var scale by remember { mutableFloatStateOf(1f) }
     var offsetX by remember { mutableFloatStateOf(0f) }
     var cursorIndex by remember { mutableStateOf<Int?>(null) }
+
+    // Fixierbare Y-Skala (fuer Glukose + IE-Abbaukurven) & automatisches Einfrieren waehrend des Ziehens.
+    var yLocked by rememberSaveable { mutableStateOf(false) }
+    var isPanning by remember { mutableStateOf(false) }
+    var frozenMinV by remember { mutableFloatStateOf(0f) }
+    var frozenMaxV by remember { mutableFloatStateOf(0f) }
+    var frozenMaxBolus by remember { mutableStateOf(0.0) }
+    var frozenMaxBasal by remember { mutableStateOf(0.0) }
+    var frozenMaxBasalRate by remember { mutableStateOf(0.0) }
 
     // Plot-Metriken aus dem letzten Draw (fuer Gesten/Buttons: Clamping + Tap->Index)
     var plotLeftPx by remember { mutableFloatStateOf(46f) }
@@ -648,57 +795,125 @@ private fun GlucoseChart(
         Zone.IN_RANGE -> inRangeZoneColor
     }
     val surfaceColor = MaterialTheme.colorScheme.surface
-    // Marken aus dem Tagebuch tragen dessen Farbton - so ist sichtbar, dass sie nicht vom Sensor stammen.
+    val darkSurface = surfaceColor.luminance() < 0.5f
+    // Mahlzeiten (Tertiaer), Bolus-Abbaukurve (Sekundaer/Violett), Basal-Abbaukurve (Teal).
     val journalColor = MaterialTheme.colorScheme.tertiary
+    val bolusColor = MaterialTheme.colorScheme.secondary
+    val basalColor = if (darkSurface) Color(0xFF4DB6AC) else Color(0xFF00796B)
     val axisArgb = MaterialTheme.colorScheme.onSurfaceVariant.toArgb()
+    val mutedTextColor = MaterialTheme.colorScheme.onSurfaceVariant
     val boxBg = MaterialTheme.colorScheme.inverseSurface
     val boxTextArgb = MaterialTheme.colorScheme.inverseOnSurface.toArgb()
 
-    val values = pts.map { it.valueMgDl }
-    val t0 = pts.first().timestampEpochMillis
-    val t1 = pts.last().timestampEpochMillis
+    val values = remember(pts) { pts.map { it.valueMgDl } }
+    val t0 = windowStartMs
+    val t1 = windowEndMs.coerceAtLeast(t0 + 60_000L)
+    val ptsLastT = pts.lastOrNull()?.timestampEpochMillis ?: 0L
     // Vorschau nur, wenn sie zum letzten gezeichneten Punkt gehoert. Dann reicht die Zeitachse
     // 17 Minuten in die Zukunft, und der Wertebereich schliesst Faecher und Extremlinie ein.
-    val fc = forecast?.takeIf { it.anchorTs == t1 }
+    val fc = forecast?.takeIf { isLive && pts.isNotEmpty() && it.anchorTs == ptsLastT }
     val tAxis1 = t1 + (if (fc != null) 17L * 60_000L else 0L)
     val fcLow = if (fc == null) Int.MAX_VALUE else minOf(fc.lo.min(), fc.extreme?.min() ?: Int.MAX_VALUE)
     val fcHigh = fc?.hi?.max() ?: Int.MIN_VALUE
-    val minV = (minOf(values.min(), target.lowMgDl, fcLow) - 15).toFloat()
-    val maxV = (maxOf(values.max(), target.highMgDl, fcHigh) + 15).toFloat()
-    val span = (maxV - minV).coerceAtLeast(1f)
+    val minValData = values.minOrNull() ?: target.lowMgDl
+    val maxValData = values.maxOrNull() ?: target.highMgDl
+    val autoMinV = (minOf(minValData, target.lowMgDl, fcLow) - 15).toFloat()
+    val autoMaxV = (maxOf(maxValData, target.highMgDl, fcHigh) + 15).toFloat()
     // Ueber mehrere Tage: Datum unter der Uhrzeit, Tageswechsel als Linie, Cursor mit Datum.
     val multiDay = t1 - t0 > 20L * 3_600_000L
 
+    val hasBolusCurve = insulin.points.size >= 2 && insulin.points.any { it.bolusIob > 0.01 }
+    val hasBasalRateCurve = insulin.basalMode == BasalChartMode.ACTIVITY_RATE && insulin.points.size >= 2 && insulin.maxBasalRate > 0.01
+    val hasBasalDepotCurve = insulin.basalMode == BasalChartMode.REMAINING_DEPOT && insulin.points.size >= 2 && insulin.points.any { it.basalIob > 0.01 }
+    val hasAnyCurve = hasBolusCurve || hasBasalRateCurve || hasBasalDepotCurve
+
+    val autoMaxBolus = remember(insulin.points, hasBolusCurve) {
+        if (hasBolusCurve) (insulin.points.maxOfOrNull { it.bolusIob } ?: 0.0) else 0.0
+    }
+    val autoMaxBasal = remember(insulin.points, hasBasalDepotCurve) {
+        if (hasBasalDepotCurve) (insulin.points.maxOfOrNull { it.basalIob } ?: 0.0) else 0.0
+    }
+    val autoMaxBasalRate = remember(insulin.maxBasalRate, hasBasalRateCurve) {
+        if (hasBasalRateCurve) insulin.maxBasalRate else 0.0
+    }
+    val holdScale = (yLocked || isPanning) && frozenMaxV > frozenMinV
+    val minV = if (holdScale) frozenMinV else autoMinV
+    val maxV = if (holdScale) frozenMaxV else autoMaxV
+    val span = (maxV - minV).coerceAtLeast(1f)
+    val maxBolusUnits = (if (holdScale && frozenMaxBolus > 0.1) frozenMaxBolus else autoMaxBolus).coerceAtLeast(0.5)
+    val maxBasalUnits = (if (holdScale && frozenMaxBasal > 0.1) frozenMaxBasal else autoMaxBasal).coerceAtLeast(0.5)
+    val maxBasalRate = (if (holdScale && frozenMaxBasalRate > 0.02) frozenMaxBasalRate else autoMaxBasalRate).coerceAtLeast(0.25)
+
+    fun snapshotYScale() {
+        frozenMinV = minV
+        frozenMaxV = maxV
+        val curB = if (holdScale) frozenMaxBolus else autoMaxBolus
+        frozenMaxBolus = if (curB > 0.1) curB else referenceBolusMax.coerceAtLeast(4.0)
+        val curL = if (holdScale) frozenMaxBasal else autoMaxBasal
+        frozenMaxBasal = if (curL > 0.1) curL else referenceBasalMax.coerceAtLeast(10.0)
+        val curR = if (holdScale) frozenMaxBasalRate else autoMaxBasalRate
+        frozenMaxBasalRate = if (curR > 0.02) curR else referenceBasalRate.coerceAtLeast(0.25)
+    }
+
+    val curPts by rememberUpdatedState(pts)
+    val curFc by rememberUpdatedState(fc)
+    val curT0 by rememberUpdatedState(t0)
+    val curTAxis1 by rememberUpdatedState(tAxis1)
+    val curShiftWindow by rememberUpdatedState(onShiftWindow)
+    val curSnapshotYScale by rememberUpdatedState(::snapshotYScale)
+
+    fun idxFromX(x: Float): Int? {
+        val pList = curPts
+        val totalSpan = curTAxis1 - curT0
+        if (pList.isEmpty() || contentWpx <= 0f || totalSpan <= 0L) return null
+        val frac = ((x - plotLeftPx - offPx) / contentWpx).coerceIn(0f, 1f)
+        val t = curT0 + (frac * totalSpan).toLong()
+        var best = 0
+        var bestDist = Long.MAX_VALUE
+        for (i in pList.indices) {
+            val d = abs(pList[i].timestampEpochMillis - t)
+            if (d < bestDist) { bestDist = d; best = i }
+        }
+        val f = curFc
+        if (f != null) {
+            val mins = TrendConfig.FORECAST_MINUTES
+            for (k in mins.indices) {
+                val d = abs(f.anchorTs + mins[k] * 60_000L - t)
+                if (d < bestDist) { bestDist = d; best = pList.size + k }
+            }
+        }
+        return best
+    }
+
+    fun currentCursorScreenX(): Float? {
+        val ci = cursorIndex ?: return null
+        val pList = curPts
+        val totalSpan = curTAxis1 - curT0
+        if (contentWpx <= 0f || totalSpan <= 0L) return null
+        val ts = when {
+            ci in pList.indices -> pList[ci].timestampEpochMillis
+            else -> {
+                val f = curFc ?: return null
+                val k = ci - pList.size
+                if (k !in TrendConfig.FORECAST_MINUTES.indices) return null
+                f.anchorTs + TrendConfig.FORECAST_MINUTES[k] * 60_000L
+            }
+        }
+        val frac = (ts - curT0).toFloat() / totalSpan.toFloat()
+        return plotLeftPx + offPx + frac * contentWpx
+    }
+
     Column(modifier) {
         Canvas(
-            modifier = Modifier.fillMaxWidth().weight(1f).pointerInput(pts, tAxis1) {
+            modifier = Modifier.fillMaxWidth().weight(1f).pointerInput(Unit) {
                 val slop = viewConfiguration.touchSlop
                 val longPressTimeout = viewConfiguration.longPressTimeoutMillis
-
-                fun idxFromX(x: Float): Int {
-                    if (contentWpx <= 0f || t1 <= t0) return 0
-                    val frac = ((x - plotLeftPx - offPx) / contentWpx).coerceIn(0f, 1f)
-                    // x ist eine Zeit (nicht ein Index): naechstgelegenen Messpunkt suchen.
-                    val t = t0 + (frac * (tAxis1 - t0)).toLong()
-                    var best = 0
-                    var bestDist = Long.MAX_VALUE
-                    for (i in pts.indices) {
-                        val d = abs(pts[i].timestampEpochMillis - t)
-                        if (d < bestDist) { bestDist = d; best = i }
-                    }
-                    // Vorschau-Punkte (5/10/15 min) sind ebenfalls anwaehlbar: Index hinter dem letzten Messpunkt.
-                    if (fc != null) {
-                        val mins = TrendConfig.FORECAST_MINUTES
-                        for (k in mins.indices) {
-                            val d = abs(fc.anchorTs + mins[k] * 60_000L - t)
-                            if (d < bestDist) { bestDist = d; best = pts.size + k }
-                        }
-                    }
-                    return best
-                }
+                val cursorDismissRadius = 20.dp.toPx()
+                val cursorGrabRadius = 30.dp.toPx()
 
                 awaitEachGesture {
                     val down1 = awaitFirstDown(requireUnconsumed = false)
+                    val startCursorX = currentCursorScreenX()
 
                     // Erste Beruehrung klassifizieren: SECOND (2 Finger) / UP (Tipp) / DRAG (Wisch) / null (Halten)
                     var horizontal = false
@@ -738,28 +953,58 @@ private fun GlucoseChart(
                             }
                         }
                         "UP" -> {
-                            // Tipp -> Cursor direkt an der getippten Stelle
-                            cursorIndex = idxFromX(down1.position.x)
+                            // Tipp auf aktiven Cursor blendet ihn aus; sonst Cursor an getippter Stelle setzen.
+                            if (startCursorX != null && abs(down1.position.x - startCursorX) <= cursorDismissRadius) {
+                                cursorIndex = null
+                            } else {
+                                cursorIndex = idxFromX(down1.position.x)
+                            }
                         }
                         "DRAG" -> if (horizontal) {
-                            // Horizontaler Wisch -> Graph verschieben
-                            var lastX = down1.position.x
-                            while (true) {
-                                val e = awaitPointerEvent()
-                                val pressed = e.changes.filter { it.pressed }
-                                if (pressed.isEmpty()) break
-                                if (pressed.size >= 2) {
-                                    val zoom = e.calculateZoom()
-                                    if (zoom != 1f) scale = (scale * zoom).coerceIn(1f, 10f)
-                                    offsetX = (offsetX + e.calculatePan().x).coerceIn(minOffsetPx, 0f)
-                                    e.changes.forEach { it.consume() }
-                                    lastX = pressed.first().position.x
-                                } else {
-                                    val c = pressed.first()
-                                    offsetX = (offsetX + (c.position.x - lastX)).coerceIn(minOffsetPx, 0f)
-                                    c.consume()
-                                    lastX = c.position.x
+                            // Clever: Ziehen auf dem Cursor verschiebt den Cursor; sonst verschiebt Wischen den Zeitraum.
+                            val scrubCursor = startCursorX != null && abs(down1.position.x - startCursorX) <= cursorGrabRadius
+                            if (!scrubCursor) {
+                                curSnapshotYScale()
+                                isPanning = true
+                            }
+                            try {
+                                var lastX = down1.position.x
+                                while (true) {
+                                    val e = awaitPointerEvent()
+                                    val pressed = e.changes.filter { it.pressed }
+                                    if (pressed.isEmpty()) break
+                                    if (pressed.size >= 2) {
+                                        val zoom = e.calculateZoom()
+                                        if (zoom != 1f) scale = (scale * zoom).coerceIn(1f, 10f)
+                                        offsetX = (offsetX + e.calculatePan().x).coerceIn(minOffsetPx, 0f)
+                                        e.changes.forEach { it.consume() }
+                                        lastX = pressed.first().position.x
+                                    } else {
+                                        val c = pressed.first()
+                                        if (scrubCursor) {
+                                            cursorIndex = idxFromX(c.position.x)
+                                        } else {
+                                            val dx = c.position.x - lastX
+                                            val oldOff = offsetX
+                                            val newOff = (oldOff + dx).coerceIn(minOffsetPx, 0f)
+                                            offsetX = newOff
+                                            val consumedByZoom = newOff - oldOff
+                                            val leftoverDx = dx - consumedByZoom
+                                            if (abs(leftoverDx) > 0.25f && contentWpx > 0f) {
+                                                val spanMs = (curTAxis1 - curT0).coerceAtLeast(1L)
+                                                val deltaMs = (-leftoverDx / contentWpx * spanMs).toLong()
+                                                if (deltaMs != 0L) {
+                                                    cursorIndex = null
+                                                    curShiftWindow(deltaMs)
+                                                }
+                                            }
+                                        }
+                                        c.consume()
+                                        lastX = c.position.x
+                                    }
                                 }
+                            } finally {
+                                isPanning = false
                             }
                         }
                         // vertikaler Wisch: nicht konsumieren -> Seiten-Scroll greift
@@ -787,7 +1032,7 @@ private fun GlucoseChart(
             val h = size.height
             val mLeft = 46f
             val mRight = 18f
-            val mTop = 10f
+            val mTop = 4f
             // Platz unter dem Diagramm nach der echten Schriftgroesse bemessen: die Achsenbeschriftung
             // sass vorher teils im Diagramm und kollidierte dort mit der Zahl am Tiefstwert.
             val axisText = 10.sp.toPx()
@@ -811,20 +1056,26 @@ private fun GlucoseChart(
             minOffsetPx = minOff
 
             fun sx(frac: Float): Float = plotLeft + off + frac * contentW
+            fun sxTime(t: Long): Float = sx((t - t0).toFloat() / (tAxis1 - t0).coerceAtLeast(1L).toFloat())
             // Oben und unten innen Platz lassen, damit die Zahlen an Hoechst- und Tiefstwert im
-            // Diagramm bleiben (ueber bzw. unter dem Punkt).
+            // Diagramm bleiben; bei aktiven Insulin-Abbaukurven bleibt unten ein eigener Streifen frei.
             val labelInset = 11.sp.toPx() + 16f
-            fun sy(v: Float): Float = plotTop + labelInset + (plotH - 2 * labelInset) * (1f - (v - minV) / span)
+            val glucoseBottomInset = if (hasAnyCurve) maxOf(labelInset, plotH * 0.24f) else labelInset
+            fun sy(v: Float): Float =
+                plotTop + labelInset + (plotH - labelInset - glucoseBottomInset).coerceAtLeast(1f) * (1f - (v - minV) / span)
+            fun syBolus(u: Double): Float = plotBottom - (plotH * 0.25f) * (u / maxBolusUnits).toFloat().coerceAtLeast(0f)
+            fun syBasal(u: Double): Float = plotBottom - (plotH * 0.18f) * (u / maxBasalUnits).toFloat().coerceAtLeast(0f)
+            fun syBasalRate(r: Double): Float = plotBottom - (plotH * 0.16f) * (r / maxBasalRate).toFloat().coerceAtLeast(0f)
             // Position nach ZEIT, nicht nach Index: die Messpunkte liegen ungleich dicht, und die
             // Zeit-Beschriftung der x-Achse rechnet ebenfalls linear in der Zeit.
             fun fracOf(i: Int): Float =
-                if (t1 <= t0) 0f else (pts[i].timestampEpochMillis - t0).toFloat() / (tAxis1 - t0).toFloat()
+                if (tAxis1 <= t0) 0f else (pts[i].timestampEpochMillis - t0).toFloat() / (tAxis1 - t0).toFloat()
             fun timeAtScreenX(px: Float): Long {
                 val fracData = ((px - plotLeft - off) / contentW).coerceIn(0f, 1f)
                 return t0 + (fracData * (tAxis1 - t0)).toLong()
             }
 
-            // Y-Grid + Labels
+            // Y-Grid + Labels (links Glukose)
             val yLabelPaint = Paint().apply {
                 isAntiAlias = true; color = axisArgb; textSize = 10.sp.toPx()
                 textAlign = Paint.Align.RIGHT
@@ -877,14 +1128,14 @@ private fun GlucoseChart(
                 }
             }
             // Tageswechsel (Mitternacht) als etwas kraeftigere senkrechte Linie.
-            if (multiDay && t1 > t0) {
+            if (multiDay && tAxis1 > t0) {
                 val zone = ZoneId.systemDefault()
                 var day = Instant.ofEpochMilli(t0).atZone(zone).toLocalDate().plusDays(1)
                 var guard = 0
                 while (guard++ < 62) {
                     val midnight = day.atStartOfDay(zone).toInstant().toEpochMilli()
                     if (midnight > t1) break
-                    val mx = sx((midnight - t0).toFloat() / (tAxis1 - t0).toFloat())
+                    val mx = sxTime(midnight)
                     if (mx in plotLeft..plotRight) {
                         drawLine(gridColor.copy(alpha = 0.35f), Offset(mx, plotTop), Offset(mx, plotBottom), 2f)
                     }
@@ -892,125 +1143,246 @@ private fun GlucoseChart(
                 }
             }
 
-            // Verlauf im Stil der Gesundheits-Diagramme: weiche Linie mit Farbverlauf darunter,
-            // Zonenfarbe nur ausserhalb des Zielbereichs, Extremwerte und aktueller Wert markiert.
-            clipRect(plotLeft, plotTop, plotRight, plotBottom) {
-                val lastIdx = pts.size - 1
-                val curve = Path().apply {
-                    moveTo(sx(fracOf(0)), sy(values[0].toFloat()))
-                    for (i in 1..lastIdx) {
-                        val x0 = sx(fracOf(i - 1)); val y0 = sy(values[i - 1].toFloat())
-                        val x1 = sx(fracOf(i)); val y1 = sy(values[i].toFloat())
-                        val mx = (x0 + x1) / 2f
-                        cubicTo(mx, y0, mx, y1, x1, y1)      // waagerechte Tangenten: glatt, ohne Ueberschwingen
-                    }
-                }
-                val area = Path().apply {
-                    addPath(curve)
-                    lineTo(sx(fracOf(lastIdx)), plotBottom)
-                    lineTo(sx(fracOf(0)), plotBottom)
-                    close()
-                }
-                drawPath(
-                    area,
-                    brush = Brush.verticalGradient(
-                        colors = listOf(accent.copy(alpha = 0.22f), accent.copy(alpha = 0f)),
-                        startY = plotTop,
-                        endY = plotBottom
-                    )
-                )
-                // Linie dreimal mit Beschnitt: ueber dem Ziel, im Ziel, darunter.
-                val stroke = Stroke(width = 4f, cap = StrokeCap.Round, join = StrokeJoin.Round)
-                val topEdge = bandTop.coerceIn(plotTop, plotBottom)
-                val bottomEdge = bandBottom.coerceIn(plotTop, plotBottom)
-                clipRect(plotLeft, plotTop, plotRight, topEdge) { drawPath(curve, highZoneColor, style = stroke) }
-                clipRect(plotLeft, topEdge, plotRight, bottomEdge) { drawPath(curve, accent, style = stroke) }
-                clipRect(plotLeft, bottomEdge, plotRight, plotBottom) { drawPath(curve, lowZoneColor, style = stroke) }
-
-                fun colorOf(v: Int): Color = when (target.zoneFor(v)) {
-                    Zone.HIGH -> highZoneColor
-                    Zone.LOW -> lowZoneColor
-                    Zone.IN_RANGE -> accent
-                }
-                val markPaint = Paint().apply {
-                    isAntiAlias = true; color = lineColor.toArgb(); textSize = 11.sp.toPx()
-                    textAlign = Paint.Align.CENTER
-                }
-                fun mark(i: Int, above: Boolean) {
-                    val c = Offset(sx(fracOf(i)), sy(values[i].toFloat()))
-                    drawCircle(surfaceColor, 8f, c)                       // heller/dunkler Rand hebt den Punkt ab
-                    drawCircle(colorOf(values[i]), 5.5f, c)
-                    val text = formatGlucose(values[i], unit)
-                    val half = markPaint.measureText(text) / 2f
-                    val tx = c.x.coerceIn(plotLeft + half + 2f, plotRight - half - 2f)
-                    val ty = if (above) c.y - 12f else c.y + 12f + markPaint.textSize * 0.8f
-                    drawContext.canvas.nativeCanvas.drawText(text, tx, ty, markPaint)
-                }
-                // Hoechst- und Tiefstwert des SICHTBAREN Ausschnitts (beim Zoomen wandern sie mit).
-                var iMax = -1
-                var iMin = -1
-                for (i in pts.indices) {
-                    val px = sx(fracOf(i))
-                    if (px < plotLeft || px > plotRight) continue
-                    if (iMax < 0 || values[i] > values[iMax]) iMax = i
-                    if (iMin < 0 || values[i] < values[iMin]) iMin = i
-                }
-                if (iMax >= 0 && iMin >= 0 && values[iMax] != values[iMin]) {
-                    // Der aktuelle Wert steht gross ueber dem Diagramm -> dort keine zweite Zahl.
-                    if (iMax != lastIdx) mark(iMax, above = true)
-                    if (iMin != lastIdx) mark(iMin, above = false)
-                }
-                // Vorschau: ueblicher Bereich als Flaeche, wahrscheinlicher Verlauf gestrichelt mit Punkten
-                // bei 5/10/15 min, Extremlinie (nur bei fallendem Pfeil) gepunktet in der Tief-Farbe.
-                if (fc != null && tAxis1 > t0) {
-                    fun fx(minutes: Int): Float =
-                        sx((fc.anchorTs + minutes * 60_000L - t0).toFloat() / (tAxis1 - t0).toFloat())
-                    val ax = fx(0)
-                    val ay = sy(fc.anchorValue.toFloat())
-                    val mins = TrendConfig.FORECAST_MINUTES
-                    val fan = Path().apply {
-                        moveTo(ax, ay)
-                        for (k in mins.indices) lineTo(fx(mins[k]), sy(fc.hi[k].toFloat()))
-                        for (k in mins.indices.reversed()) lineTo(fx(mins[k]), sy(fc.lo[k].toFloat()))
-                        close()
-                    }
-                    drawPath(fan, accent.copy(alpha = 0.16f))
-                    val midPath = Path().apply {
-                        moveTo(ax, ay)
-                        for (k in mins.indices) lineTo(fx(mins[k]), sy(fc.mid[k].toFloat()))
-                    }
-                    drawPath(
-                        midPath, accent,
-                        style = Stroke(
-                            width = 3f, cap = StrokeCap.Round,
-                            pathEffect = PathEffect.dashPathEffect(floatArrayOf(10f, 8f), 0f)
-                        )
-                    )
-                    for (k in mins.indices) {
-                        val c = Offset(fx(mins[k]), sy(fc.mid[k].toFloat()))
-                        drawCircle(surfaceColor, 5.5f, c)
-                        drawCircle(accent, 3.8f, c)
-                    }
-                    val ex = fc.extreme
-                    if (ex != null) {
-                        val exPath = Path().apply {
-                            moveTo(ax, ay)
-                            for (k in mins.indices) lineTo(fx(mins[k]), sy(ex[k].toFloat()))
+            // Bolus- und Basal-Verlaeufe kompakt im unteren Bereich unter dem CGM-Verlauf.
+            if (hasAnyCurve) {
+                clipRect(plotLeft, plotTop, plotRight, plotBottom) {
+                    val ptsIns = insulin.points
+                    if (hasBasalRateCurve) {
+                        val area = Path().apply {
+                            moveTo(sxTime(ptsIns.first().time), plotBottom)
+                            for (p in ptsIns) lineTo(sxTime(p.time), syBasalRate(p.basalRatePerHour))
+                            lineTo(sxTime(ptsIns.last().time), plotBottom)
+                            close()
+                        }
+                        drawPath(area, basalColor.copy(alpha = 0.14f))
+                        val line = Path().apply {
+                            ptsIns.forEachIndexed { idx, p ->
+                                val px = sxTime(p.time); val py = syBasalRate(p.basalRatePerHour)
+                                if (idx == 0) moveTo(px, py) else lineTo(px, py)
+                            }
                         }
                         drawPath(
-                            exPath, lowZoneColor,
-                            style = Stroke(
-                                width = 2.5f, cap = StrokeCap.Round,
-                                pathEffect = PathEffect.dashPathEffect(floatArrayOf(2f, 7f), 0f)
-                            )
+                            line,
+                            basalColor.copy(alpha = 0.85f),
+                            style = Stroke(width = 2.4f, cap = StrokeCap.Round, pathEffect = PathEffect.dashPathEffect(floatArrayOf(10f, 6f), 0f))
+                        )
+                    } else if (hasBasalDepotCurve) {
+                        val area = Path().apply {
+                            moveTo(sxTime(ptsIns.first().time), plotBottom)
+                            for (p in ptsIns) lineTo(sxTime(p.time), syBasal(p.basalIob))
+                            lineTo(sxTime(ptsIns.last().time), plotBottom)
+                            close()
+                        }
+                        drawPath(area, basalColor.copy(alpha = 0.14f))
+                        val line = Path().apply {
+                            ptsIns.forEachIndexed { idx, p ->
+                                val px = sxTime(p.time); val py = syBasal(p.basalIob)
+                                if (idx == 0) moveTo(px, py) else lineTo(px, py)
+                            }
+                        }
+                        drawPath(
+                            line,
+                            basalColor.copy(alpha = 0.85f),
+                            style = Stroke(width = 2.4f, cap = StrokeCap.Round, pathEffect = PathEffect.dashPathEffect(floatArrayOf(10f, 6f), 0f))
                         )
                     }
+                    if (hasBolusCurve) {
+                        val area = Path().apply {
+                            moveTo(sxTime(ptsIns.first().time), plotBottom)
+                            for (p in ptsIns) lineTo(sxTime(p.time), syBolus(p.bolusIob))
+                            lineTo(sxTime(ptsIns.last().time), plotBottom)
+                            close()
+                        }
+                        drawPath(area, bolusColor.copy(alpha = 0.20f))
+                        val line = Path().apply {
+                            ptsIns.forEachIndexed { idx, p ->
+                                val px = sxTime(p.time); val py = syBolus(p.bolusIob)
+                                if (idx == 0) moveTo(px, py) else lineTo(px, py)
+                            }
+                        }
+                        drawPath(line, bolusColor.copy(alpha = 0.9f), style = Stroke(width = 2.6f, cap = StrokeCap.Round))
+                    }
                 }
-                // Aktueller Wert: Punkt mit Hof.
-                val lc = Offset(sx(fracOf(lastIdx)), sy(values[lastIdx].toFloat()))
-                drawCircle(colorOf(values[lastIdx]).copy(alpha = 0.25f), 16f, lc)
-                drawCircle(surfaceColor, 9f, lc)
-                drawCircle(colorOf(values[lastIdx]), 6.5f, lc)
+            }
+
+            // CGM-Verlauf + Vorschau (oder Leerhinweis bei Datenluecke, Diagramm bleibt schiebbar).
+            if (pts.size < 2) {
+                val emptyPaint = Paint().apply {
+                    isAntiAlias = true
+                    color = mutedTextColor.toArgb()
+                    textSize = 13.sp.toPx()
+                    textAlign = Paint.Align.CENTER
+                }
+                drawContext.canvas.nativeCanvas.drawText(
+                    "Keine Glukosewerte in diesem Zeitraum",
+                    (plotLeft + plotRight) / 2f,
+                    (plotTop + plotBottom) / 2f,
+                    emptyPaint
+                )
+            } else {
+                clipRect(plotLeft, plotTop, plotRight, plotBottom) {
+                    val lastIdx = pts.size - 1
+                    val curve = Path().apply {
+                        moveTo(sx(fracOf(0)), sy(values[0].toFloat()))
+                        for (i in 1..lastIdx) {
+                            val x0 = sx(fracOf(i - 1)); val y0 = sy(values[i - 1].toFloat())
+                            val x1 = sx(fracOf(i)); val y1 = sy(values[i].toFloat())
+                            val mx = (x0 + x1) / 2f
+                            cubicTo(mx, y0, mx, y1, x1, y1)      // waagerechte Tangenten: glatt, ohne Ueberschwingen
+                        }
+                    }
+                    val area = Path().apply {
+                        addPath(curve)
+                        lineTo(sx(fracOf(lastIdx)), plotBottom)
+                        lineTo(sx(fracOf(0)), plotBottom)
+                        close()
+                    }
+                    drawPath(
+                        area,
+                        brush = Brush.verticalGradient(
+                            colors = listOf(accent.copy(alpha = 0.22f), accent.copy(alpha = 0f)),
+                            startY = plotTop,
+                            endY = plotBottom
+                        )
+                    )
+                    // Linie dreimal mit Beschnitt: ueber dem Ziel, im Ziel, darunter.
+                    val stroke = Stroke(width = 4f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+                    val topEdge = bandTop.coerceIn(plotTop, plotBottom)
+                    val bottomEdge = bandBottom.coerceIn(plotTop, plotBottom)
+                    clipRect(plotLeft, plotTop, plotRight, topEdge) { drawPath(curve, highZoneColor, style = stroke) }
+                    clipRect(plotLeft, topEdge, plotRight, bottomEdge) { drawPath(curve, accent, style = stroke) }
+                    clipRect(plotLeft, bottomEdge, plotRight, plotBottom) { drawPath(curve, lowZoneColor, style = stroke) }
+
+                    fun colorOf(v: Int): Color = when (target.zoneFor(v)) {
+                        Zone.HIGH -> highZoneColor
+                        Zone.LOW -> lowZoneColor
+                        Zone.IN_RANGE -> accent
+                    }
+                    val markPaint = Paint().apply {
+                        isAntiAlias = true; color = lineColor.toArgb(); textSize = 11.sp.toPx()
+                        textAlign = Paint.Align.CENTER
+                    }
+                    fun mark(i: Int, above: Boolean) {
+                        val c = Offset(sx(fracOf(i)), sy(values[i].toFloat()))
+                        drawCircle(surfaceColor, 8f, c)                       // heller/dunkler Rand hebt den Punkt ab
+                        drawCircle(colorOf(values[i]), 5.5f, c)
+                        val text = formatGlucose(values[i], unit)
+                        val half = markPaint.measureText(text) / 2f
+                        val tx = c.x.coerceIn(plotLeft + half + 2f, plotRight - half - 2f)
+                        val ty = if (above) c.y - 12f else c.y + 12f + markPaint.textSize * 0.8f
+                        drawContext.canvas.nativeCanvas.drawText(text, tx, ty, markPaint)
+                    }
+                    // Hoechst- und Tiefstwert des SICHTBAREN Ausschnitts (beim Zoomen wandern sie mit).
+                    var iMax = -1
+                    var iMin = -1
+                    for (i in pts.indices) {
+                        val px = sx(fracOf(i))
+                        if (px < plotLeft || px > plotRight) continue
+                        if (iMax < 0 || values[i] > values[iMax]) iMax = i
+                        if (iMin < 0 || values[i] < values[iMin]) iMin = i
+                    }
+                    if (iMax >= 0 && iMin >= 0 && values[iMax] != values[iMin]) {
+                        // Der aktuelle Wert steht gross ueber dem Diagramm -> dort keine zweite Zahl.
+                        if (iMax != lastIdx) mark(iMax, above = true)
+                        if (iMin != lastIdx) mark(iMin, above = false)
+                    }
+                    // Vorschau: ueblicher Bereich als Flaeche, wahrscheinlicher Verlauf gestrichelt mit Punkten
+                    // bei 5/10/15 min, Extremlinie (nur bei fallendem Pfeil) gepunktet in der Tief-Farbe.
+                    if (fc != null && tAxis1 > t0) {
+                        fun fx(minutes: Int): Float =
+                            sx((fc.anchorTs + minutes * 60_000L - t0).toFloat() / (tAxis1 - t0).toFloat())
+                        val ax = fx(0)
+                        val ay = sy(fc.anchorValue.toFloat())
+                        val mins = TrendConfig.FORECAST_MINUTES
+                        val fan = Path().apply {
+                            moveTo(ax, ay)
+                            for (k in mins.indices) lineTo(fx(mins[k]), sy(fc.hi[k].toFloat()))
+                            for (k in mins.indices.reversed()) lineTo(fx(mins[k]), sy(fc.lo[k].toFloat()))
+                            close()
+                        }
+                        drawPath(fan, accent.copy(alpha = 0.16f))
+                        val midPath = Path().apply {
+                            moveTo(ax, ay)
+                            for (k in mins.indices) lineTo(fx(mins[k]), sy(fc.mid[k].toFloat()))
+                        }
+                        drawPath(
+                            midPath, accent,
+                            style = Stroke(
+                                width = 3f, cap = StrokeCap.Round,
+                                pathEffect = PathEffect.dashPathEffect(floatArrayOf(10f, 8f), 0f)
+                            )
+                        )
+                        for (k in mins.indices) {
+                            val c = Offset(fx(mins[k]), sy(fc.mid[k].toFloat()))
+                            drawCircle(surfaceColor, 5.5f, c)
+                            drawCircle(accent, 3.8f, c)
+                        }
+                        val ex = fc.extreme
+                        if (ex != null) {
+                            val exPath = Path().apply {
+                                moveTo(ax, ay)
+                                for (k in mins.indices) lineTo(fx(mins[k]), sy(ex[k].toFloat()))
+                            }
+                            drawPath(
+                                exPath, lowZoneColor,
+                                style = Stroke(
+                                    width = 2.5f, cap = StrokeCap.Round,
+                                    pathEffect = PathEffect.dashPathEffect(floatArrayOf(2f, 7f), 0f)
+                                )
+                            )
+                        }
+                    }
+                    // Aktueller Wert: Punkt mit Hof (nur in Live-Ansicht).
+                    if (isLive) {
+                        val lc = Offset(sx(fracOf(lastIdx)), sy(values[lastIdx].toFloat()))
+                        drawCircle(colorOf(values[lastIdx]).copy(alpha = 0.25f), 16f, lc)
+                        drawCircle(surfaceColor, 9f, lc)
+                        drawCircle(colorOf(values[lastIdx]), 6.5f, lc)
+                    }
+                }
+            }
+
+            // Peak-Maxima direkt auf den Insulin-Kurven zeichnen (IE bzw. IE/h).
+            if (hasAnyCurve && insulin.peaks.isNotEmpty()) {
+                val peakPaint = Paint().apply {
+                    isAntiAlias = true
+                    textSize = 10.sp.toPx()
+                    textAlign = Paint.Align.CENTER
+                    isFakeBoldText = true
+                }
+                val placed = ArrayList<Rect>()
+                clipRect(plotLeft, plotTop, plotRight, plotBottom) {
+                    for (pk in insulin.peaks) {
+                        val px = sxTime(pk.time)
+                        if (px < plotLeft || px > plotRight) continue
+                        val py = when {
+                            pk.kind == InsulinKind.BASAL && pk.isRatePerHour -> syBasalRate(pk.value)
+                            pk.kind == InsulinKind.BASAL -> syBasal(pk.value)
+                            else -> syBolus(pk.value)
+                        }
+                        if (py < plotTop || py > plotBottom) continue
+                        val c = if (pk.kind == InsulinKind.BASAL) basalColor else bolusColor
+                        drawCircle(surfaceColor, 5.5f, Offset(px, py))
+                        drawCircle(c, 3.8f, Offset(px, py))
+                        val label = if (pk.isRatePerHour) fmtRateShort(pk.value) + " IE/h" else fmtUnitsShort(pk.value) + " IE"
+                        val tw = peakPaint.measureText(label)
+                        val th = peakPaint.textSize
+                        val tx = px.coerceIn(plotLeft + tw / 2f + 4f, maxOf(plotLeft + tw / 2f + 4f, plotRight - tw / 2f - 4f))
+                        val ty = (py - 8f).coerceIn(plotTop + th + 4f, plotBottom - 6f)
+                        val rect = Rect(tx - tw / 2f - 4f, ty - th, tx + tw / 2f + 4f, ty + 3f)
+                        if (placed.none { it.overlaps(rect) }) {
+                            placed.add(rect)
+                            drawRoundRect(
+                                color = surfaceColor.copy(alpha = 0.82f),
+                                topLeft = Offset(rect.left, rect.top),
+                                size = Size(rect.width, rect.height),
+                                cornerRadius = CornerRadius(5f, 5f)
+                            )
+                            peakPaint.color = c.toArgb()
+                            drawContext.canvas.nativeCanvas.drawText(label, tx, ty, peakPaint)
+                        }
+                    }
+                }
             }
 
             // Bewegung aus dem Tagebuch (Training, Gehen; Schlaf blasser): Balken direkt ueber der Zeitachse.
@@ -1020,8 +1392,8 @@ private fun GlucoseChart(
                         val a = maxOf(sp.start, t0)
                         val b = minOf(sp.end, tAxis1)
                         if (b <= a) continue
-                        val xa = sx((a - t0).toFloat() / (tAxis1 - t0).toFloat())
-                        val xb = sx((b - t0).toFloat() / (tAxis1 - t0).toFloat())
+                        val xa = sxTime(a)
+                        val xb = sxTime(b)
                         drawLine(
                             journalColor.copy(alpha = if (sp.sleep) 0.28f else 0.8f),
                             Offset(xa, plotBottom - 3f), Offset(maxOf(xb, xa + 3f), plotBottom - 3f), 6f
@@ -1030,13 +1402,24 @@ private fun GlucoseChart(
                 }
             }
 
-            // Tagebuch (Mahlzeiten, Insulin): Marke am unteren Rand, Punkt auf der Kurve zur Zeit des Eintrags.
+            // Basal-Spritzmarker als dezente Ticks am unteren Rand (fuer alle aktiven Basal-Modi ausser Aus).
+            if (insulin.basalMarkers.isNotEmpty() && tAxis1 > t0) {
+                clipRect(plotLeft, plotTop, plotRight, plotBottom) {
+                    for (bm in insulin.basalMarkers) {
+                        if (bm.time < t0 || bm.time > tAxis1) continue
+                        val x = sxTime(bm.time)
+                        if (x < plotLeft - 4f || x > plotRight + 4f) continue
+                        drawRect(basalColor, Offset(x - 3f, plotBottom - 8f), Size(6f, 8f))
+                    }
+                }
+            }
+
+            // Mahlzeiten aus dem Tagebuch: dezente Marke unten + Punkt auf der Kurve (Grammzahl steht im Cursor-Tooltip).
             if (marks.isNotEmpty() && tAxis1 > t0) {
-                // Kurvenwert zu einer Zeit; null in einer Luecke des Verlaufs (dann gibt es keinen Punkt).
                 val maxGapMs = maxOf(45L * 60_000L, (t1 - t0) / 40L)
                 fun valueAt(t: Long): Float? {
-                    if (t < t0) return null
-                    if (t >= t1) return values.last().toFloat()
+                    if (pts.isEmpty() || t < pts.first().timestampEpochMillis) return null
+                    if (t >= pts.last().timestampEpochMillis) return values.last().toFloat()
                     var lo = 0
                     var hi = pts.size - 1
                     while (hi - lo > 1) {
@@ -1049,47 +1432,29 @@ private fun GlucoseChart(
                     if (gap > maxGapMs) return null
                     return values[lo] + (values[hi] - values[lo]) * ((t - ta).toFloat() / gap.toFloat())
                 }
-                val jPaint = Paint().apply {
-                    isAntiAlias = true; color = journalColor.toArgb(); textSize = 10.sp.toPx()
-                    textAlign = Paint.Align.CENTER; isFakeBoldText = true
-                }
-                val textBase = plotBottom - 9f
-                val textTop = textBase - jPaint.textSize
                 val dotted = PathEffect.dashPathEffect(floatArrayOf(3f, 6f), 0f)
-                var lastRight = Float.NEGATIVE_INFINITY
                 clipRect(plotLeft, plotTop, plotRight, plotBottom) {
                     for (m in marks) {
-                        // Ein Eintrag kurz nach dem letzten Messwert steht am rechten Rand.
+                        if (m.carbs <= 0.0) continue
                         val tm = if (m.time > tAxis1 && m.time - t1 <= 20L * 60_000L) tAxis1 else m.time
                         if (tm < t0 || tm > tAxis1) continue
-                        val x = sx((tm - t0).toFloat() / (tAxis1 - t0).toFloat())
+                        val x = sxTime(tm)
                         if (x < plotLeft - 4f || x > plotRight + 4f) continue
-                        val label = markLabel(m)
-                        val w = jPaint.measureText(label)
-                        val tx = x.coerceIn(plotLeft + w / 2f + 2f, maxOf(plotLeft + w / 2f + 2f, plotRight - w / 2f - 2f))
-                        // Beschriftung nur, wo Platz ist - beim Hineinzoomen erscheinen die uebrigen.
-                        val showLabel = tx - w / 2f > lastRight + 8f
                         drawLine(journalColor, Offset(x, plotBottom), Offset(x, plotBottom - 7f), 3f)
                         val yCurve = valueAt(tm)?.let { sy(it) }
                         if (yCurve != null) {
-                            val lineEnd = if (showLabel) textTop - 3f else plotBottom - 9f
+                            val lineEnd = plotBottom - 9f
                             if (yCurve + 8f < lineEnd) {
                                 drawLine(journalColor.copy(alpha = 0.45f), Offset(x, yCurve + 8f), Offset(x, lineEnd), 1.5f, pathEffect = dotted)
                             }
                             drawCircle(surfaceColor, 6.5f, Offset(x, yCurve))
-                            // Gefuellt = mit Mahlzeit, hohl = nur Insulin.
-                            if (m.hasMeal) drawCircle(journalColor, 4.5f, Offset(x, yCurve))
-                            else drawCircle(journalColor, 4f, Offset(x, yCurve), style = Stroke(width = 2f))
-                        }
-                        if (showLabel) {
-                            drawContext.canvas.nativeCanvas.drawText(label, tx, textBase, jPaint)
-                            lastRight = tx + w / 2f
+                            drawCircle(journalColor, 4.5f, Offset(x, yCurve))
                         }
                     }
                 }
             }
 
-            // Achsenrahmen
+            // Achsenrahmen (links & unten)
             drawLine(gridColor, Offset(plotLeft, plotTop), Offset(plotLeft, plotBottom), 1.5f)
             drawLine(gridColor, Offset(plotLeft, plotBottom), Offset(plotRight, plotBottom), 1.5f)
 
@@ -1100,7 +1465,7 @@ private fun GlucoseChart(
             var cursorColor = lineColor
             var line1 = ""
             var line2 = ""
-            var line3 = ""          // Tagebuch-Eintrag an dieser Stelle (falls einer in der Naehe liegt)
+            var line3 = ""
             if (ci != null && ci in pts.indices) {
                 val p = pts[ci]
                 cursorX = sx(fracOf(ci))
@@ -1109,18 +1474,38 @@ private fun GlucoseChart(
                 line1 = "${formatGlucose(p.valueMgDl, unit)} ${unitLabel(unit)}"
                 line2 = if (multiDay) "${fmtDate(p.timestampEpochMillis)} ${fmtTime(p.timestampEpochMillis)}"
                 else fmtTime(p.timestampEpochMillis)
-                if (marks.isNotEmpty()) {
-                    // So nah muss ein Eintrag am gewaehlten Messpunkt liegen (bei langen Zeitraeumen liegen die Punkte weiter auseinander).
-                    val near = maxOf(10L * 60_000L, (t1 - t0) / pts.size.coerceAtLeast(1))
-                    marks.minByOrNull { abs(it.time - p.timestampEpochMillis) }
-                        ?.takeIf { abs(it.time - p.timestampEpochMillis) <= near }
-                        ?.let { line3 = "${fmtTime(it.time)}: ${markLabel(it)}" }
+                val extras = ArrayList<String>(3)
+                if (insulin.points.isNotEmpty()) {
+                    val (bIob, lIob) = JournalMarks.insulinAt(insulin.points, p.timestampEpochMillis)
+                    if (bIob >= 0.1) extras.add("Bolus ${fmtUnitsShort(bIob)} IE")
+                    when (insulin.basalMode) {
+                        BasalChartMode.ACTIVITY_RATE, BasalChartMode.MARKER_ONLY -> {
+                            val r = JournalMarks.basalRateAt(insulin.points, p.timestampEpochMillis)
+                            if (r >= 0.02) extras.add("Basal ${fmtRateShort(r)} IE/h")
+                        }
+                        BasalChartMode.REMAINING_DEPOT -> {
+                            if (lIob >= 0.1) extras.add("Basal ${fmtUnitsShort(lIob)} IE")
+                        }
+                        BasalChartMode.OFF -> Unit
+                    }
                 }
+                val near = maxOf(10L * 60_000L, (t1 - t0) / pts.size.coerceAtLeast(1))
+                if (insulin.basalMarkers.isNotEmpty()) {
+                    val bm = insulin.basalMarkers.minByOrNull { abs(it.time - p.timestampEpochMillis) }
+                        ?.takeIf { abs(it.time - p.timestampEpochMillis) <= near }
+                    if (bm != null) extras.add("Basal-Gabe ${fmtUnitsShort(bm.units)} IE")
+                }
+                if (marks.isNotEmpty()) {
+                    val hit = marks.filter { it.carbs > 0.0 && abs(it.time - p.timestampEpochMillis) <= near }
+                        .minByOrNull { abs(it.time - p.timestampEpochMillis) }
+                    if (hit != null) extras.add("${fmtTime(hit.time)}: ${hit.carbs.roundToInt()} g KH")
+                }
+                if (extras.isNotEmpty()) line3 = extras.joinToString(" · ")
             } else if (ci != null && fc != null && tAxis1 > t0 && ci - pts.size in TrendConfig.FORECAST_MINUTES.indices) {
                 val k = ci - pts.size
                 val minutes = TrendConfig.FORECAST_MINUTES[k]
                 val tk = fc.anchorTs + minutes * 60_000L
-                cursorX = sx((tk - t0).toFloat() / (tAxis1 - t0).toFloat())
+                cursorX = sxTime(tk)
                 cursorY = sy(fc.mid[k].toFloat())
                 cursorColor = zoneCol(target.zoneFor(fc.mid[k]))
                 line1 = "${formatGlucose(fc.mid[k], unit)} (${formatGlucose(fc.lo[k], unit)}–${formatGlucose(fc.hi[k], unit)})"
@@ -1163,7 +1548,7 @@ private fun GlucoseChart(
         // Bedienleiste
         Row(
             modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             OutlinedButton(onClick = {
@@ -1172,35 +1557,87 @@ private fun GlucoseChart(
                 val mid = plotWpx / 2f
                 offsetX = (mid - (mid - offsetX) * (nw / old)).coerceIn(plotWpx - plotWpx * nw, 0f)
                 scale = nw
-            }) { Text("−") }
+            }, contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 12.dp, vertical = 6.dp)) { Text("−") }
             OutlinedButton(onClick = {
                 val old = scale
                 val nw = (old * 1.5f).coerceIn(1f, 10f)
                 val mid = plotWpx / 2f
                 offsetX = (mid - (mid - offsetX) * (nw / old)).coerceIn(plotWpx - plotWpx * nw, 0f)
                 scale = nw
-            }) { Text("+") }
+            }, contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 12.dp, vertical = 6.dp)) { Text("+") }
             OutlinedButton(onClick = {
                 scale = 1f; offsetX = 0f; cursorIndex = null
-            }) { Text("Reset") }
+                if (isLive) yLocked = false
+                onJumpToLive()
+            }, contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 12.dp, vertical = 6.dp)) {
+                Text(if (isLive) "Reset" else "Jetzt")
+            }
             Text(
-                "${"%.1f".format(scale)}× · Tippen/Halten = Cursor · Wischen = verschieben · 2 Finger = Zoom",
+                "${"%.1f".format(scale)}× · Wischen = Zeit · Tipp = Cursor",
                 style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 2,
+                modifier = Modifier.weight(1f)
             )
+            // Kompakter Y-Skala-Fixier-Button rechts unter dem Graphen
+            Surface(
+                onClick = {
+                    if (!yLocked) snapshotYScale()
+                    yLocked = !yLocked
+                },
+                shape = RoundedCornerShape(10.dp),
+                color = if (yLocked) accent.copy(alpha = 0.18f) else Color.Transparent,
+                contentColor = if (yLocked) accent else MaterialTheme.colorScheme.onSurfaceVariant,
+                border = BorderStroke(1.dp, if (yLocked) accent else MaterialTheme.colorScheme.outline)
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(3.dp)
+                ) {
+                    PadlockIcon(locked = yLocked, modifier = Modifier.size(13.dp))
+                    Text("Y", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
+                }
+            }
         }
     }
 }
 
-/** Beschriftung einer Tagebuch-Marke: "52 g · 6 IE", Basal als "B 12". */
-private fun markLabel(m: ChartMark): String {
-    fun units(v: Double): String = if (v == Math.rint(v)) v.toLong().toString() else String.format(java.util.Locale.GERMANY, "%.1f", v)
-    val parts = ArrayList<String>(3)
-    if (m.carbs > 0.0) parts.add("${m.carbs.roundToInt()} g")
-    if (m.bolus > 0.0) parts.add("${units(m.bolus)} IE")
-    if (m.basal > 0.0) parts.add("B ${units(m.basal)}")
-    return if (parts.isEmpty()) "•" else parts.joinToString(" · ")
+@Composable
+private fun PadlockIcon(locked: Boolean, modifier: Modifier = Modifier) {
+    val color = androidx.compose.material3.LocalContentColor.current
+    Canvas(modifier) {
+        val w = size.width
+        val h = size.height
+        val sw = (w * 0.13f).coerceAtLeast(1.4f)
+        val stroke = Stroke(width = sw, cap = StrokeCap.Round)
+        drawRoundRect(
+            color = color,
+            topLeft = Offset(w * 0.16f, h * 0.46f),
+            size = Size(w * 0.68f, h * 0.46f),
+            cornerRadius = CornerRadius(w * 0.12f, w * 0.12f)
+        )
+        drawArc(
+            color = color,
+            startAngle = 180f,
+            sweepAngle = if (locked) 180f else 150f,
+            useCenter = false,
+            topLeft = Offset(w * 0.27f, h * 0.08f),
+            size = Size(w * 0.46f, h * 0.56f),
+            style = stroke
+        )
+        drawLine(color, Offset(w * 0.27f, h * 0.36f), Offset(w * 0.27f, h * 0.48f), strokeWidth = sw)
+        if (locked) {
+            drawLine(color, Offset(w * 0.73f, h * 0.36f), Offset(w * 0.73f, h * 0.48f), strokeWidth = sw)
+        }
+    }
 }
+
+private fun fmtUnitsShort(v: Double): String =
+    if (abs(v - Math.rint(v)) < 0.05) v.roundToInt().toString() else String.format(java.util.Locale.GERMANY, "%.1f", v)
+
+private fun fmtRateShort(v: Double): String =
+    String.format(java.util.Locale.GERMANY, "%.2f", v)
 
 @Composable
 internal fun zoneColor(zone: Zone): Color {

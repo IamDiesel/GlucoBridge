@@ -90,13 +90,12 @@ internal fun DataSection(vm: JournalViewModel, j: Journal) {
         }
     }
 
-    SectionTitle("Anzeige")
-    SwitchRow(
-        title = "Einträge im Glukose-Diagramm zeigen",
-        description = "Mahlzeiten und Insulin erscheinen als Marken am unteren Rand des Verlaufs, in der Farbe des Tagebuchs.",
-        checked = j.therapy.showInChart,
-        onChange = { on -> vm.updateTherapy { it.copy(showInChart = on) } }
+    SectionTitle("Anzeige im Glukose-Diagramm")
+    Text(
+        "Mahlzeiten, Bolus und Basal lassen sich einzeln unter Glukose → Einstellungen (Zahnrad) → Allgemein ein- und ausschalten.",
+        style = small, color = muted
     )
+    Spacer(Modifier.height(12.dp))
 
     SectionTitle("Aus anderen Apps übernehmen")
     Text(

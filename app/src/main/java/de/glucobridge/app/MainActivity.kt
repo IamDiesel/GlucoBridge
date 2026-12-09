@@ -1,5 +1,6 @@
 package de.glucobridge.app
 
+import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -9,15 +10,22 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
+import de.glucobridge.app.quick.parseQuickAction
 import de.glucobridge.app.ui.AppScreen
 import de.glucobridge.app.ui.GlucoseViewModel
 import de.glucobridge.app.ui.journal.JournalViewModel
 import de.glucobridge.app.ui.theme.GlucoBridgeTheme
+import de.glucobridge.domain.QuickLaunchAction
+import kotlinx.coroutines.flow.MutableStateFlow
 
 class MainActivity : ComponentActivity() {
+    private val quickEvents = MutableStateFlow<Pair<Int, QuickLaunchAction>?>(null)
+    private var quickSeq = 0
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        if (savedInstanceState == null) dispatchQuickIntent(intent)
         val container = (application as GlucoBridgeApp).container
         setContent {
             val vm: GlucoseViewModel = viewModel(
@@ -26,6 +34,7 @@ class MainActivity : ComponentActivity() {
                 }
             )
             val glucoseSettings by vm.settings.collectAsStateWithLifecycle()
+            val pendingQuick by quickEvents.collectAsStateWithLifecycle()
             GlucoBridgeTheme(dynamicColor = glucoseSettings.dynamicColor) {
                 val journalVm: JournalViewModel = viewModel(
                     factory = viewModelFactory {
@@ -38,8 +47,26 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 )
-                AppScreen(vm, journalVm)
+                AppScreen(
+                    vm = vm,
+                    journalVm = journalVm,
+                    quickEvent = pendingQuick,
+                    onConsumeQuickEvent = { consumedSeq ->
+                        if (quickEvents.value?.first == consumedSeq) quickEvents.value = null
+                    }
+                )
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        dispatchQuickIntent(intent)
+    }
+
+    private fun dispatchQuickIntent(intent: Intent?) {
+        val action = parseQuickAction(intent) ?: return
+        quickEvents.value = ++quickSeq to action
     }
 }

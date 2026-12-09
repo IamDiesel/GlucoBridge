@@ -422,6 +422,14 @@ data class NightCase(
 
 data class BasalDoseGroup(val units: Double, val nights: Int, val medianDriftPerHour: Double)
 
+data class BasalPhaseBucket(
+    val label: String,
+    val fromHours: Int,
+    val toHours: Int,
+    val samples: Int,
+    val medianDriftPerHour: Double
+)
+
 data class BasalReport(
     val nights: List<NightCase>,
     val quietNights: List<NightCase>,
@@ -438,7 +446,8 @@ data class BasalReport(
     val basalShareOfTddPct: Int? = null,
     val avgDailyBasal: Double? = null,
     val avgTdd: Double? = null,
-    val lowFpeLateDriftPerHour: Double? = null
+    val lowFpeLateDriftPerHour: Double? = null,
+    val phaseBuckets: List<BasalPhaseBucket> = emptyList()
 )
 
 object BasalAnalytics {
@@ -591,6 +600,54 @@ object BasalAnalytics {
                 (d6 - d4) / 2.0
             }
 
+        // Empirischer Glukose-Drift nach Stunden seit letzter Basal-Gabe in ruhigen 2h-Nuechternphasen.
+        val basalDosesAll = journal.doses.filter { it.kind == InsulinKind.BASAL && it.units > 0.0 }.sortedBy { it.time }
+        val phaseBuckets = if (basalDosesAll.isNotEmpty() && times.isNotEmpty()) {
+            val defs = listOf(
+                Triple("0–6 h (Anlauf)", 0, 6),
+                Triple("6–18 h (Plateau)", 6, 18),
+                Triple("18–26 h (Spätphase)", 18, 26),
+                Triple("> 26 h (Überlauf)", 26, 48)
+            )
+            val samplesByBucket = Array(defs.size) { ArrayList<Double>() }
+            val stepMs = 2 * HOUR_MS
+            val windowFrom = maxOf(since, times.first())
+            val windowTo = minOf(now - stepMs, times.last() - stepMs)
+            var t = windowFrom
+            while (t <= windowTo) {
+                val tEnd = t + stepMs
+                val tMid = t + HOUR_MS
+                val lastBasal = basalDosesAll.lastOrNull { it.time <= tMid && tMid - it.time <= 48 * HOUR_MS }
+                if (lastBasal != null) {
+                    val hasMealOrBolus = journal.meals.any { it.carbs >= 5.0 && it.time in (t - 4 * HOUR_MS)..tEnd } ||
+                        journal.doses.any { it.kind == InsulinKind.BOLUS && it.units > 0.0 && it.time in (t - 4 * HOUR_MS)..tEnd }
+                    val hasSport = journal.activities.any { a ->
+                        if (ActivityTracker.isSleep(a)) return@any false
+                        val aEnd = ActivityTracker.endOf(a, now)
+                        val dur = (aEnd - a.start) / 60_000L
+                        (dur >= 20L || a.avgHr >= 115) && aEnd in (t - 6 * HOUR_MS)..tEnd
+                    }
+                    val hasContext = ContextDetector.activeContextsAt(t, journal).isNotEmpty() ||
+                        ContextDetector.activeContextsAt(tEnd, journal).isNotEmpty()
+                    if (!hasMealOrBolus && !hasSport && !hasContext) {
+                        val vs = Episodes.valueAt(times, values, t)
+                        val ve = Episodes.valueAt(times, values, tEnd)
+                        if (vs > 0 && ve > 0) {
+                            val hSince = (tMid - lastBasal.time) / 3_600_000.0
+                            val drift = (ve - vs) / 2.0
+                            val bIdx = defs.indexOfFirst { (_, a, b) -> hSince >= a && hSince < b }
+                            if (bIdx >= 0) samplesByBucket[bIdx].add(drift)
+                        }
+                    }
+                }
+                t += stepMs
+            }
+            defs.mapIndexedNotNull { idx, (label, a, b) ->
+                val list = samplesByBucket[idx]
+                if (list.size >= 2) BasalPhaseBucket(label, a, b, list.size, doubleMedian(list)) else null
+            }
+        } else emptyList()
+
         return BasalReport(
             nights = sorted,
             quietNights = quietNights,
@@ -607,7 +664,8 @@ object BasalAnalytics {
             basalShareOfTddPct = basalSharePct,
             avgDailyBasal = avgDailyBasal,
             avgTdd = avgTdd,
-            lowFpeLateDriftPerHour = if (lowFpeDrifts.size >= minN) doubleMedian(lowFpeDrifts) else null
+            lowFpeLateDriftPerHour = if (lowFpeDrifts.size >= minN) doubleMedian(lowFpeDrifts) else null,
+            phaseBuckets = phaseBuckets
         )
     }
 }
@@ -1046,7 +1104,7 @@ enum class AbsorptionSpeed(val label: String) {
     PENDING("Noch im Verlauf")
 }
 
-enum class TimelineMarkerKind { BOLUS, MEAL, EXTRA_MEAL, EXTRA_BOLUS, SPORT, NOTE }
+enum class TimelineMarkerKind { BOLUS, MEAL, EXTRA_MEAL, EXTRA_BOLUS, BASAL, SPORT, NOTE }
 
 data class MealTimelineMarker(
     val minuteOffset: Int,
@@ -1101,7 +1159,9 @@ data class MealDetailReport(
     val quiet: Boolean,
     val hasSport: Boolean,
     val stacked: Boolean,
-    val contexts: Set<ContextTag>
+    val contexts: Set<ContextTag>,
+    val recentBasal24h: Double? = null,
+    val recentBasalTime: Long? = null
 )
 
 object MealDetailAnalytics {
@@ -1311,8 +1371,17 @@ object MealDetailAnalytics {
             if (d.kind == InsulinKind.BOLUS && d.id !in linkedIds && d.units > 0.0 && d.time in windowStart..postWindowEnd) {
                 val m = ((d.time - meal.time) / 60_000.0).roundToInt().coerceIn(-45, 360)
                 markers.add(MealTimelineMarker(m, TimelineMarkerKind.EXTRA_BOLUS, "Weiterer Bolus", "${String.format(java.util.Locale.GERMANY, "%.1f", d.units)} IE"))
+            } else if (d.kind == InsulinKind.BASAL && d.units > 0.0 && d.time in windowStart..postWindowEnd) {
+                val m = ((d.time - meal.time) / 60_000.0).roundToInt().coerceIn(-45, 360)
+                val bName = journal.therapy.basalName.trim().ifEmpty { "Basal" }
+                markers.add(MealTimelineMarker(m, TimelineMarkerKind.BASAL, bName, "${String.format(java.util.Locale.GERMANY, "%.1f", d.units)} IE"))
             }
         }
+        val basalWindow24 = journal.doses.filter {
+            it.kind == InsulinKind.BASAL && it.units > 0.0 && it.time in (meal.time - DAY_MS)..meal.time
+        }
+        val recentBasal24h = basalWindow24.sumOf { it.units }.takeIf { it > 0.0 }
+        val recentBasalTime = basalWindow24.maxOfOrNull { it.time }
         for (a in journal.activities) {
             if (ActivityTracker.isSleep(a)) continue
             val aEnd = ActivityTracker.endOf(a, now)
@@ -1387,7 +1456,9 @@ object MealDetailAnalytics {
             quiet = quiet,
             hasSport = hasSport,
             stacked = stacked,
-            contexts = contexts
+            contexts = contexts,
+            recentBasal24h = recentBasal24h,
+            recentBasalTime = recentBasalTime
         )
     }
 }

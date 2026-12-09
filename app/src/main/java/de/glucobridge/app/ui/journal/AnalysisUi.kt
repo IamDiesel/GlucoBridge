@@ -361,6 +361,25 @@ private fun OverviewSection(
                 KpiCol("Streuung (CV)", "${ov.cvPct.roundToInt()} %")
             }
         }
+        val bolusRep = analytics.bolus
+        val basalRep = analytics.basal
+        val tdd = bolusRep?.avgTdd
+        if (tdd != null && tdd > 0.0) {
+            Spacer(Modifier.height(8.dp))
+            Surface(color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f), shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth()) {
+                Column(Modifier.fillMaxWidth().padding(12.dp)) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        KpiCol("Ø Bolus / Tag", "${num(bolusRep.avgDailyBolus ?: 0.0)} IE")
+                        KpiCol("Ø Basal / Tag", "${num(bolusRep.avgDailyBasal ?: 0.0)} IE")
+                        KpiCol("Ø Gesamt (TDD)", "${num(tdd)} IE")
+                    }
+                    basalRep?.basalShareOfTddPct?.let { share ->
+                        Spacer(Modifier.height(4.dp))
+                        Text("Basal-Anteil: $share %", style = small, color = muted)
+                    }
+                }
+            }
+        }
         if (ov.agp.size >= 6) {
             SectionTitle("24h-Tagesprofil (AGP)")
             AgpChart(ov.agp, lowTarget, highTarget, unit)
@@ -913,6 +932,20 @@ private fun BasalSection(j: Journal, report: BasalReport?, unit: GlucoseUnit) {
         SectionTitle("Vergleich nach Basaldosis (24 h)")
         report.doseGroups.forEach { g ->
             ListRow("${num(g.units)} IE", "${g.nights} ruhige Nächte", formatRatePerHour(g.medianDriftPerHour, unit)) {}
+            HorizontalDivider()
+        }
+    }
+
+    if (report.phaseBuckets.isNotEmpty()) {
+        SectionTitle("Wirkverlauf nach Stunden seit ${j.therapy.basalName}-Gabe")
+        Text(
+            "Empirischer Glukose-Drift in ruhigen 2h-Abschnitten (mind. 4 h nach Mahlzeit/Bolus, ohne Sport/Ausnahmen) – zeigt, wie stabil dein Basal über die Wirkdauer trägt.",
+            style = small,
+            color = muted
+        )
+        Spacer(Modifier.height(4.dp))
+        report.phaseBuckets.forEach { b ->
+            ListRow(b.label, "${b.samples} ruhige 2h-Abschnitte", formatRatePerHour(b.medianDriftPerHour, unit)) {}
             HorizontalDivider()
         }
     }

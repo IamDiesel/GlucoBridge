@@ -24,6 +24,8 @@ healthConnect = "1.1.0"
 healthServices = "1.1.0"
 codeScanner = "16.1.0"
 mlkitGenaiPrompt = "1.0.0-beta4"
+carApp = "1.7.0"
+media = "1.7.0"
 
 [libraries]
 androidx-core-ktx = { group = "androidx.core", name = "core-ktx", version.ref = "coreKtx" }
@@ -62,6 +64,8 @@ androidx-wear-complications-datasource-ktx = { group = "androidx.wear.watchface"
 androidx-concurrent-futures = { group = "androidx.concurrent", name = "concurrent-futures", version.ref = "concurrentFutures" }
 androidx-health-connect = { group = "androidx.health.connect", name = "connect-client", version.ref = "healthConnect" }
 androidx-health-services-client = { group = "androidx.health", name = "health-services-client", version.ref = "healthServices" }
+androidx-car-app = { group = "androidx.car.app", name = "app", version.ref = "carApp" }
+androidx-media = { group = "androidx.media", name = "media", version.ref = "media" }
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }

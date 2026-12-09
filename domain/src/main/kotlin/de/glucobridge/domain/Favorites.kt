@@ -32,6 +32,25 @@ data class FavoriteEntry(val food: Food?, val dish: MealTemplate?, val count: In
 /** Eine fruehere Mahlzeit als Vorschlag; [times] = wie oft diese Zusammenstellung im Tagebuch steht, [dish] = schon als Gericht gemerkt. */
 data class RecentMeal(val meal: Meal, val name: String, val times: Int, val tag: MealTag, val dish: MealTemplate?)
 
+/** Art eines Eintrags in der Gesamtsuche ("Alle"). */
+enum class CatalogEntryKind { DISH, FOOD, RECENT }
+
+/** Ein Eintrag fuer die Gesamtsuche ueber Favoriten, Gerichte, Lebensmittel und jemals Gegessenes. */
+data class CatalogEntry(
+    val key: String,
+    val kind: CatalogEntryKind,
+    val name: String,
+    val detail: String,
+    val carbs: Double,
+    val items: List<MealItem>,
+    val tags: Set<MealTag>,
+    val favorite: Boolean,
+    val uses: Int,
+    val lastUsed: Long,
+    val templateId: String = "",
+    val potTemplate: MealTemplate? = null
+)
+
 /** Ein gespeichertes Gericht, das dem aehnelt, was in der Liste steht: [common] von [of] Positionen gleich, [missing] fehlt in der Liste. */
 data class SimilarDish(val dish: MealTemplate, val common: Int, val of: Int, val missing: List<MealItem>)
 
@@ -81,6 +100,136 @@ object Favorites {
                 (query.isBlank() || FoodSearch.matches(entry.name, query) ||
                     entry.dish?.items?.any { FoodSearch.matches(it.name, query) } == true)
         }.sortedWith(compareByDescending<FavoriteEntry> { it.dish?.uses ?: it.food?.uses ?: 0 }.thenBy { it.name.lowercase() })
+
+    /**
+     * Gesamtsuche fuer „Alle“: durchsucht ALLE Favoriten, Gerichte, Lebensmittel (auch ohne Stern)
+     * sowie ALLE jemals gegessenen Mahlzeiten (dedupliziert nach Zutaten-Signatur, ohne 6er-Limit).
+     */
+    fun searchAll(
+        journal: Journal,
+        query: String,
+        tag: MealTag? = null,
+        onlyFavorites: Boolean = false,
+        kindFilter: CatalogEntryKind? = null,
+        zone: ZoneId = ZoneId.systemDefault()
+    ): List<CatalogEntry> {
+        val q = query.trim()
+        val out = ArrayList<CatalogEntry>()
+        val templateIds = HashSet<String>(journal.templates.size)
+        val templateSigs = HashSet<String>(journal.templates.size)
+
+        if (kindFilter == null || kindFilter == CatalogEntryKind.DISH) {
+            for (t in journal.templates) {
+                templateIds.add(t.id)
+                templateSigs.add(signature(t.items))
+                if (onlyFavorites && !t.favorite) continue
+                if (tag != null && tag !in t.tags) continue
+                val matches = q.isEmpty() || FoodSearch.matches(t.name, q) || t.items.any { FoodSearch.matches(it.name, q) }
+                if (!matches) continue
+                val pot = t.takeIf { it.isPotRecipe }
+                val baseDetail = if (pot != null) {
+                    "Topf-Rezept · ${pot.carbsPer100gYield?.let { "%.1f".format(java.util.Locale.GERMANY, it).removeSuffix(",0") } ?: "0"} g/100 g"
+                } else {
+                    "Gericht"
+                }
+                val prefix = if (t.favorite) "★ " else ""
+                out.add(
+                    CatalogEntry(
+                        key = "d:${t.id}",
+                        kind = CatalogEntryKind.DISH,
+                        name = t.name,
+                        detail = prefix + baseDetail + tagDetail(t.tags),
+                        carbs = if (pot != null) t.displayCarbs else t.carbs,
+                        items = t.items,
+                        tags = t.tags,
+                        favorite = t.favorite,
+                        uses = t.uses,
+                        lastUsed = t.lastUsed,
+                        templateId = t.id,
+                        potTemplate = pot
+                    )
+                )
+            }
+        }
+
+        if (kindFilter == null || kindFilter == CatalogEntryKind.FOOD) {
+            for (f in journal.foods) {
+                if (onlyFavorites && !f.favorite) continue
+                if (tag != null && tag !in f.tags) continue
+                val matches = q.isEmpty() || FoodSearch.matches(f.name, q)
+                if (!matches) continue
+                val useCooked = f.hasCookConversion() && f.defaultCooked
+                val grams = if (f.portionGrams > 0.0) f.portionGrams else 100.0
+                val carbsPer100 = f.effectiveCarbsPer100g(useCooked)
+                val item = MealItem(f.name, grams, carbsPer100, f.id, cooked = useCooked)
+                val prefix = if (f.favorite) "★ " else ""
+                out.add(
+                    CatalogEntry(
+                        key = "f:${f.id}",
+                        kind = CatalogEntryKind.FOOD,
+                        name = f.name,
+                        detail = "${prefix}Lebensmittel${tagDetail(f.tags)}",
+                        carbs = item.carbs,
+                        items = listOf(item),
+                        tags = f.tags,
+                        favorite = f.favorite,
+                        uses = f.uses,
+                        lastUsed = f.lastUsed
+                    )
+                )
+            }
+        }
+
+        if (kindFilter == null || kindFilter == CatalogEntryKind.RECENT) {
+            val bySignature = journal.meals.filter { it.items.isNotEmpty() }.groupBy { signature(it.items) }
+            for ((sig, group) in bySignature) {
+                if (sig in templateSigs) continue
+                val last = group.maxByOrNull { it.time } ?: continue
+                if (last.templateId.isNotEmpty() && last.templateId in templateIds) continue
+                val name = last.name.ifBlank { autoName(last.items) }
+                val rTag = tagAt(last.time, journal.therapy, zone)
+                if (onlyFavorites) continue
+                if (tag != null && tag != rTag) continue
+                val matches = q.isEmpty() || FoodSearch.matches(name, q) || last.items.any { FoodSearch.matches(it.name, q) }
+                if (!matches) continue
+                val timesTxt = if (group.size > 1) " · ${group.size}×" else ""
+                out.add(
+                    CatalogEntry(
+                        key = "r:$sig",
+                        kind = CatalogEntryKind.RECENT,
+                        name = name,
+                        detail = "Gegessen · ${rTag.label}$timesTxt",
+                        carbs = last.carbs,
+                        items = last.items,
+                        tags = setOf(rTag),
+                        favorite = false,
+                        uses = group.size,
+                        lastUsed = last.time,
+                        templateId = last.templateId
+                    )
+                )
+            }
+        }
+
+        val foldQuery = FoodSearch.fold(q)
+        return out.sortedWith(
+            compareByDescending<CatalogEntry> {
+                if (foldQuery.isEmpty()) 0
+                else if (FoodSearch.fold(it.name).startsWith(foldQuery)) 2
+                else if (FoodSearch.fold(it.name).contains(foldQuery)) 1
+                else 0
+            }
+                .thenByDescending { it.favorite }
+                .thenByDescending { it.uses }
+                .thenByDescending { it.lastUsed }
+                .thenBy { it.name.lowercase() }
+        )
+    }
+
+    private fun tagDetail(tags: Set<MealTag>): String {
+        if (tags.isEmpty()) return ""
+        return " · " + MealTag.entries.filter { it in tags }.joinToString(", ") { it.label }
+    }
 
     private fun keys(name: String): Set<String> =
         FoodMatcher.baseOf(name).split(SPLIT).filter { it.length >= 4 && it !in FILLER }.toSet()

@@ -233,6 +233,8 @@ data class TherapySettings(
     val basalName: String = "Toujeo",
     val basalMorning: Double? = null,
     val basalEvening: Double? = null,
+    /** Optionale Wirkdauer des Basalinsulins in Stunden (null = Standard aus dem Insulinnamen). */
+    val basalDurationHours: Int? = null,
     /** Mahlzeiten und Insulin als Marken im Glukose-Diagramm zeigen. */
     val showInChart: Boolean = true,
     /** USDA FoodData Central bei der Online-Suche mit abfragen. */
@@ -251,6 +253,82 @@ data class TherapySettings(
     fun correctionFactorAt(minuteOfDay: Int): Double? = correctionFactor.getOrNull(dayPart(minuteOfDay).ordinal)
     fun targetAt(minuteOfDay: Int): Int? = targetMgDl.getOrNull(dayPart(minuteOfDay).ordinal)
     fun bolusCurve(): InsulinCurve = InsulinCurve(bolusPeakMin.toDouble(), bolusDurationMin.toDouble())
+    fun effectiveBasalDurationHours(): Int = (basalDurationHours ?: defaultBasalDurationHours(basalName)).coerceIn(8, 72)
+    fun basalCurve(): BasalCurve = BasalCurve(effectiveBasalDurationHours().toDouble())
+}
+
+/** Typische Wirkdauer (h) anhand des Basal-Namens (z. B. Toujeo 36 h, Tresiba 42 h, Levemir 18 h, sonst 24 h). */
+fun defaultBasalDurationHours(name: String): Int {
+    val n = name.lowercase()
+    return when {
+        "tresiba" in n || "degludec" in n -> 42
+        "toujeo" in n || "u300" in n -> 36
+        "levemir" in n || "detemir" in n -> 18
+        "nph" in n || "protaphane" in n || "huminsulin" in n -> 14
+        else -> 24
+    }
+}
+
+/**
+ * Pharmakokinetisches Trapez-Modell fuer Basalinsulin ueber [durationHours] (z. B. Toujeo 36 h, Tresiba 42 h):
+ * sanfter Anlauf [0, t1] (ca. 16 % / bis max. 6 h), breites Plateau [t1, t2] (bis 60 % der Wirkdauer),
+ * langsamer Auslauf [t2, D].
+ *  - [ratePerHour]: momentane Freisetzungsrate in Bruchteil der Dosis pro Stunde (Integral = 1,0).
+ *  - [remaining]: exakt dazu passender noch im Depot verbleibender Anteil (1,0 bei t <= 0, 0,0 bei t >= D).
+ */
+class BasalCurve(durationHours: Double) {
+    private val d = (durationHours * 60.0).coerceAtLeast(240.0)
+    private val t1 = (d * 0.16).coerceIn(90.0, 360.0)
+    private val t2 = (d * 0.60).coerceAtLeast(t1 + 60.0).coerceAtMost(d - 60.0)
+    private val totalArea = 0.5 * t1 + (t2 - t1) + 0.5 * (d - t2)
+
+    /** Anteil der Dosis, der zum Zeitpunkt [tMin] pro Stunde freigesetzt wird (Einheit: 1/h). */
+    fun ratePerHour(tMin: Double): Double = when {
+        tMin <= 0.0 || tMin >= d -> 0.0
+        tMin < t1 -> (tMin / t1) * (60.0 / totalArea)
+        tMin <= t2 -> 60.0 / totalArea
+        else -> ((d - tMin) / (d - t2)) * (60.0 / totalArea)
+    }
+
+    fun remaining(tMin: Double): Double = when {
+        tMin <= 0.0 -> 1.0
+        tMin >= d -> 0.0
+        tMin <= t1 -> (1.0 - (0.5 * tMin * tMin / t1) / totalArea).coerceIn(0.0, 1.0)
+        tMin <= t2 -> (1.0 - (0.5 * t1 + (tMin - t1)) / totalArea).coerceIn(0.0, 1.0)
+        else -> {
+            val rem = d - tMin
+            val rampLen = d - t2
+            (0.5 * rem * rem / rampLen / totalArea).coerceIn(0.0, 1.0)
+        }
+    }
+
+    /** Aktuelle geschaetzte Basal-Wirkrate in IE/Stunde zum Zeitpunkt [now] ueber alle sich ueberlagernden Gaben. */
+    fun activityPerHour(doses: List<InsulinDose>, now: Long): Double {
+        val windowMs = (d * 60_000.0).toLong()
+        var sum = 0.0
+        for (dose in doses) {
+            if (dose.kind != InsulinKind.BASAL || dose.units <= 0.0 || dose.time > now) continue
+            val elapsedMs = now - dose.time
+            if (elapsedMs < windowMs) {
+                sum += dose.units * ratePerHour(elapsedMs / 60_000.0)
+            }
+        }
+        return sum
+    }
+
+    /** Noch aktives/verbleibendes Basalinsulin (IE) zum Zeitpunkt [now] aus den eingetragenen Gaben. */
+    fun active(doses: List<InsulinDose>, now: Long): Double {
+        val windowMs = (d * 60_000.0).toLong()
+        var sum = 0.0
+        for (dose in doses) {
+            if (dose.kind != InsulinKind.BASAL || dose.units <= 0.0 || dose.time > now) continue
+            val elapsedMs = now - dose.time
+            if (elapsedMs < windowMs) {
+                sum += dose.units * remaining(elapsedMs / 60_000.0)
+            }
+        }
+        return sum
+    }
 }
 
 /**
@@ -542,6 +620,7 @@ object JournalCodec {
         "penStep=${t.penStep}", "maxDose=${num(t.maxDose)}",
         "bolusName=${esc(t.bolusName)}", "bolusPeakMin=${t.bolusPeakMin}", "bolusDurationMin=${t.bolusDurationMin}",
         "basalName=${esc(t.basalName)}", "basalMorning=${num(t.basalMorning)}", "basalEvening=${num(t.basalEvening)}",
+        "basalDurationHours=${t.basalDurationHours ?: ""}",
         "showInChart=${t.showInChart}", "usdaEnabled=${t.usdaEnabled}",
         "minQuietCases=${t.minQuietCases}"
     )
@@ -570,6 +649,7 @@ object JournalCodec {
             basalName = m["basalName"]?.let { unesc(it) } ?: d.basalName,
             basalMorning = m["basalMorning"]?.toDoubleOrNull(),
             basalEvening = m["basalEvening"]?.toDoubleOrNull(),
+            basalDurationHours = m["basalDurationHours"]?.toIntOrNull()?.takeIf { it in 8..72 },
             showInChart = m["showInChart"] != "false",
             usdaEnabled = m["usdaEnabled"] != "false",
             minQuietCases = m["minQuietCases"]?.toIntOrNull()?.coerceIn(1, 20) ?: d.minQuietCases

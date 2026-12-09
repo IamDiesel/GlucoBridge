@@ -94,4 +94,49 @@ class FavoritesTest {
         assertEquals(300.0, Favorites.totalWeight(scaled), 1e-9)
         assertEquals(items, Favorites.scaleTo(items, 0.0))
     }
+
+    @Test fun search_all_covers_non_favorites_foods_dishes_and_all_eaten_meals() {
+        val all = Favorites.searchAll(journal, query = "", zone = zone)
+        // Nicht-favorisiertes Lebensmittel ("Brokkoli (Kaufland)"), nicht-favorisiertes Gericht ("Altes Gericht")
+        // und jemals gegessene Mahlzeit ("Hackfleisch, Reis") sind enthalten:
+        assertTrue(all.any { it.name == "Brokkoli (Kaufland)" && it.kind == CatalogEntryKind.FOOD && !it.favorite })
+        assertTrue(all.any { it.name == "Altes Gericht" && it.kind == CatalogEntryKind.DISH && !it.favorite })
+        assertTrue(all.any { it.name == "Hackfleisch, Reis" && it.kind == CatalogEntryKind.RECENT })
+
+        // Suche findet sowohl Nicht-Favoriten-Lebensmittel als auch gegessene Gerichte & Zutaten:
+        assertEquals(listOf("Brokkoli (Kaufland)"), Favorites.searchAll(journal, "Brokkoli", zone = zone).map { it.name })
+        assertEquals(listOf("Altes Gericht"), Favorites.searchAll(journal, "Altes", zone = zone).map { it.name })
+        val reisHits = Favorites.searchAll(journal, "Reis", zone = zone).map { it.name }
+        assertTrue("Altes Gericht" in reisHits && "Hackfleisch, Reis" in reisHits)
+
+        // Favoriten-Filter blendet Nicht-Favoriten aus:
+        val favOnly = Favorites.searchAll(journal, "", onlyFavorites = true, zone = zone)
+        assertTrue(favOnly.all { it.favorite })
+        assertTrue(favOnly.none { it.name == "Brokkoli (Kaufland)" || it.name == "Altes Gericht" })
+    }
+
+    @Test fun chart_marks_filter_meals_bolus_and_basal_separately() {
+        val t0 = at(27, 8)
+        val j = Journal(
+            meals = listOf(Meal("m1", t0, listOf(MealItem.plainCarbs(45.0)))),
+            doses = listOf(
+                InsulinDose("d1", t0, 5.0, InsulinKind.BOLUS, "m1"),
+                InsulinDose("d2", t0 + 10 * 60_000L, 18.0, InsulinKind.BASAL)
+            )
+        )
+        val all = JournalMarks.between(j, t0 - 1000L, t0 + 3_600_000L)
+        assertEquals(1, all.size)
+        assertEquals(45.0, all[0].carbs, 1e-9)
+        assertEquals(5.0, all[0].bolus, 1e-9)
+        assertEquals(18.0, all[0].basal, 1e-9)
+
+        val basalOnly = JournalMarks.between(j, t0 - 1000L, t0 + 3_600_000L, includeMeals = false, includeBolus = false, includeBasal = true)
+        assertEquals(1, basalOnly.size)
+        assertEquals(18.0, basalOnly.single().basal, 1e-9)
+
+        val bolusOnly = JournalMarks.between(j, t0 - 1000L, t0 + 3_600_000L, includeMeals = false, includeBolus = true, includeBasal = false)
+        assertEquals(1, bolusOnly.size)
+        assertEquals(5.0, bolusOnly.single().bolus, 1e-9)
+        assertEquals(0.0, bolusOnly.single().carbs, 1e-9)
+    }
 }

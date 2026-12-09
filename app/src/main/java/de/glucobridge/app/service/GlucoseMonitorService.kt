@@ -11,10 +11,13 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import androidx.car.app.connection.CarConnection
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import androidx.core.graphics.drawable.IconCompat
+import androidx.lifecycle.LiveData
+import androidx.lifecycle.Observer
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
@@ -23,6 +26,7 @@ import android.graphics.Typeface
 import de.glucobridge.app.GlucoBridgeApp
 import de.glucobridge.app.MainActivity
 import de.glucobridge.app.R
+import de.glucobridge.app.auto.AndroidAutoNotifier
 import de.glucobridge.app.ui.formatGlucose
 import de.glucobridge.app.ui.unitLabel
 import de.glucobridge.core.model.GlucoseReading
@@ -53,6 +57,15 @@ class GlucoseMonitorService : Service() {
     /** Letzter gueltiger Messwert: bleibt bei einem einzelnen Abruffehler sichtbar (bis er veraltet). */
     private var lastReading: GlucoseReading? = null
     private var sessionAlertShown = false
+    private var carConnected = false
+    private var carConnectionType: LiveData<Int>? = null
+    private val carObserver = Observer<Int> { type ->
+        val connected = type != CarConnection.CONNECTION_TYPE_NOT_CONNECTED
+        if (carConnected != connected) {
+            carConnected = connected
+            render()
+        }
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -61,6 +74,12 @@ class GlucoseMonitorService : Service() {
         createChannels()
         startInForeground(buildNotification(null, null, false))
         instance = this
+        runCatching {
+            CarConnection(this).type.also {
+                carConnectionType = it
+                it.observeForever(carObserver)
+            }
+        }
         scope.launch {
             combine(repo.state, repo.settings, repo.sessionLost) { _, _, _ -> }.collect { render() }
         }
@@ -76,6 +95,9 @@ class GlucoseMonitorService : Service() {
 
     override fun onDestroy() {
         if (instance === this) instance = null
+        runCatching { carConnectionType?.removeObserver(carObserver) }
+        carConnectionType = null
+        AndroidAutoNotifier.cancelSilentStatus(this)
         PollScheduler.cancel(this)
         scope.cancel()
         super.onDestroy()
@@ -93,6 +115,11 @@ class GlucoseMonitorService : Service() {
         }
         val nm = NotificationManagerCompat.from(this)
         runCatching { nm.notify(NOTIF_ID, buildNotification(lastReading, se, lost)) }
+        if (carConnected && se.androidAutoStatusNotification && !lost && st !is GlucoseState.LoggedOut) {
+            AndroidAutoNotifier.updateSilentStatus(this, st, se)
+        } else {
+            AndroidAutoNotifier.cancelSilentStatus(this)
+        }
         if (lost && !sessionAlertShown) {
             sessionAlertShown = true
             runCatching { nm.notify(ALERT_ID, buildSessionAlert()) }

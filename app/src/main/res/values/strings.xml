@@ -1,3 +1,12 @@
 <resources>
     <string name="app_name">GlucoBridge</string>
+    <string name="quick_entry_name">GlucoBridge Schnellstart</string>
+    <string name="shortcut_photo">Foto</string>
+    <string name="shortcut_photo_long">Mahlzeit fotografieren</string>
+    <string name="shortcut_barcode">Strichcode</string>
+    <string name="shortcut_barcode_long">Produkt scannen</string>
+    <string name="shortcut_bolus">Bolus</string>
+    <string name="shortcut_bolus_long">Bolus eintragen</string>
+    <string name="shortcut_meal">Mahlzeit</string>
+    <string name="shortcut_meal_long">Neue Mahlzeit eintragen</string>
 </resources>

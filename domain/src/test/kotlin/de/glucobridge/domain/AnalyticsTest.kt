@@ -424,4 +424,60 @@ class AnalyticsTest {
         assertEquals(150, sportMarkers[0].minuteOffset)
         assertEquals(190, sportMarkers[0].endMinuteOffset)
     }
+
+    @Test fun meal_detail_includes_basal_markers_and_recent_24h_basal() {
+        val t0 = at(8, 12)
+        val times = LongArray(90) { i -> t0 - 30L * 60_000L + i * 5L * 60_000L }
+        val values = IntArray(90) { 115 }
+        val meal = Meal("m1", t0, listOf(MealItem.plainCarbs(50.0)), name = "Mittag")
+        val bolus = InsulinDose("b1", t0, 5.0, InsulinKind.BOLUS, "m1")
+        val basalEarlier = InsulinDose("ba1", t0 - 5L * 3_600_000L, 18.0, InsulinKind.BASAL)
+        val basalInWindow = InsulinDose("ba2", t0 + 180L * 60_000L, 10.0, InsulinKind.BASAL)
+
+        val report = MealDetailAnalytics.analyze(
+            meal = meal,
+            journal = Journal(
+                meals = listOf(meal),
+                doses = listOf(bolus, basalEarlier, basalInWindow)
+            ),
+            times = times,
+            values = values,
+            lowTarget = 70,
+            highTarget = 180,
+            now = t0 + 360L * 60_000L,
+            zone = zone
+        )
+
+        assertEquals(18.0, report.recentBasal24h!!, 1e-9)
+        assertEquals(basalEarlier.time, report.recentBasalTime)
+        val basalMarkers = report.markers.filter { it.kind == TimelineMarkerKind.BASAL }
+        assertEquals(1, basalMarkers.size)
+        assertEquals(180, basalMarkers[0].minuteOffset)
+        assertEquals("10,0 IE", basalMarkers[0].detail)
+    }
+
+    @Test fun basal_phase_buckets_track_hours_since_basal_dose() {
+        val base = at(1, 0)
+        // Basal every day at 22:00 on day 1; then silent 30h tail without meals/boli so 0-6, 6-18, 18-26 and >26h all get >=2 clean 2h windows.
+        val basalTime = base + 22L * 3_600_000L
+        val end = basalTime + 32L * 3_600_000L
+        val (times, values) = flatSeries(basalTime, end) { t ->
+            val h = (t - basalTime) / 3_600_000.0
+            when {
+                h < 6.0 -> 110 + (h * 4.0).toInt()          // +4 mg/dL/h in 0-6h
+                h < 18.0 -> 134                             // 0 mg/dL/h plateau
+                h < 26.0 -> 134 + ((h - 18.0) * 3.0).toInt() // +3 mg/dL/h late
+                else -> 158 + ((h - 26.0) * 6.0).toInt()     // +6 mg/dL/h tail
+            }
+        }
+        val j = Journal(
+            doses = listOf(InsulinDose("ba", basalTime, 14.0, InsulinKind.BASAL)),
+            therapy = TherapySettings(basalName = "Toujeo")
+        )
+        val report = BasalAnalytics.compute(j, times, values, days = 5, now = end, zone = zone)
+        assertTrue(report.phaseBuckets.any { it.fromHours == 0 && it.medianDriftPerHour > 2.0 })
+        assertTrue(report.phaseBuckets.any { it.fromHours == 6 && kotlin.math.abs(it.medianDriftPerHour) < 1.0 })
+        assertTrue(report.phaseBuckets.any { it.fromHours == 18 && it.medianDriftPerHour > 1.5 })
+        assertTrue(report.phaseBuckets.any { it.fromHours == 26 && it.medianDriftPerHour > 4.0 })
+    }
 }

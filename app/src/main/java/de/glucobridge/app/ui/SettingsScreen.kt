@@ -11,7 +11,10 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.health.connect.client.PermissionController
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -54,12 +57,19 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import de.glucobridge.app.alarm.GlucoseAlerter
 import de.glucobridge.app.GlucoBridgeApp
+import de.glucobridge.app.auto.GlucoAutoRenderer
 import de.glucobridge.app.data.ExportSettings
 import de.glucobridge.app.export.ExportManager
+import de.glucobridge.app.quick.applyQuickTapAliasEnabled
+import de.glucobridge.app.quick.isAssistantRoleAvailable
+import de.glucobridge.app.quick.isAssistantRoleHeld
+import de.glucobridge.app.quick.requestAssistantRoleIntent
 import de.glucobridge.core.model.GlucoseUnit
 import de.glucobridge.core.model.TargetRange
+import de.glucobridge.domain.BasalChartMode
 import de.glucobridge.domain.DataSourceMode
 import de.glucobridge.domain.PollInterval
+import de.glucobridge.domain.QuickLaunchAction
 import de.glucobridge.domain.WearHistoryMode
 import de.glucobridge.domain.WearMode
 import de.glucobridge.domain.WearUrgency
@@ -91,7 +101,7 @@ fun SettingsScreen(vm: GlucoseViewModel, modifier: Modifier = Modifier) {
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 private fun GeneralTab(vm: GlucoseViewModel, modifier: Modifier = Modifier) {
     val settings by vm.settings.collectAsStateWithLifecycle()
@@ -201,9 +211,64 @@ private fun GeneralTab(vm: GlucoseViewModel, modifier: Modifier = Modifier) {
             ) { Text("Akku-Optimierung ausschalten") }
         }
 
+        var assistantHeld by remember { mutableStateOf(isAssistantRoleHeld(ctx)) }
+        val assistantAvailable = remember { isAssistantRoleAvailable(ctx) }
+        val assistantLauncher = rememberLauncherForActivityResult(
+            ActivityResultContracts.StartActivityForResult()
+        ) { assistantHeld = isAssistantRoleHeld(ctx) }
+        LaunchedEffect(settings.quickTapLauncherEnabled, settings.androidAutoMediaWidget) {
+            applyQuickTapAliasEnabled(ctx, settings.quickTapLauncherEnabled)
+            GlucoAutoRenderer.applyMediaWidgetEnabled(ctx, settings.androidAutoMediaWidget)
+        }
+
+        Spacer(Modifier.height(24.dp))
+        SectionTitle("Darstellung & Diagramm")
+        SwitchRow(
+            title = "Schnelleingabe-Button (Glukose-Ansicht)",
+            description = "Zeigt rechts neben dem Glukosewert einen +-Button mit Menü für Foto, Strichcode, Suchen, Bolus und Basal.",
+            checked = settings.glucoseQuickFab,
+            onChange = { on -> vm.updateSettings { it.copy(glucoseQuickFab = on) } }
+        )
+        SwitchRow(
+            title = "Mahlzeiten im Glukose-Diagramm",
+            description = "Zeigt gegessene Kohlenhydrate als Punkte am unteren Rand des Verlaufs.",
+            checked = settings.chartShowMeals,
+            onChange = { on -> vm.updateSettings { it.copy(chartShowMeals = on) } }
+        )
+        SwitchRow(
+            title = "Bolus-Abbaukurve im Diagramm",
+            description = "Zeigt wirksames Bolusinsulin (IOB) kompakt unterhalb der Kurve mit Maximalwerten an.",
+            checked = settings.chartShowBolus,
+            onChange = { on -> vm.updateSettings { it.copy(chartShowBolus = on) } }
+        )
+        Spacer(Modifier.height(8.dp))
+        Text("Basal im Glukose-Diagramm", style = MaterialTheme.typography.bodyLarge)
+        Spacer(Modifier.height(4.dp))
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            BasalChartMode.entries.forEach { mode ->
+                FilterChip(
+                    selected = settings.chartBasalMode == mode,
+                    onClick = {
+                        vm.updateSettings {
+                            it.copy(chartBasalMode = mode, chartShowBasal = mode != BasalChartMode.OFF)
+                        }
+                    },
+                    label = { Text(mode.label) }
+                )
+            }
+        }
+        Text(
+            when (settings.chartBasalMode) {
+                BasalChartMode.OFF -> "Basal wird im Glukose-Diagramm ausgeblendet."
+                BasalChartMode.ACTIVITY_RATE -> "Empfohlen: zeigt die geschätzte Basal-Wirkrate (IE/h) im Steady State samt Spritzmarkern."
+                BasalChartMode.MARKER_ONLY -> "Minimalistisch: zeigt nur den Spritzzeitpunkt am unteren Rand; Wirkrate in IE/h erscheint im Cursor."
+                BasalChartMode.REMAINING_DEPOT -> "Zeigt die rechnerisch noch im Depot verbleibende Menge (IE) als Abbaukurve."
+            },
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Spacer(Modifier.height(8.dp))
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            Spacer(Modifier.height(24.dp))
-            SectionTitle("Darstellung")
             SwitchRow(
                 title = "Systemfarben (Material You)",
                 description = "Standardmäßig nutzt die App ruhiges Petrol, damit Warnfarben klar getrennt bleiben.",
@@ -211,6 +276,83 @@ private fun GeneralTab(vm: GlucoseViewModel, modifier: Modifier = Modifier) {
                 onChange = { on -> vm.updateSettings { it.copy(dynamicColor = on) } }
             )
         }
+
+        Spacer(Modifier.height(24.dp))
+        SectionTitle("Schnellzugriff & Gesten")
+        Text(
+            "Zielaktion für Power-Taste (Assistent), Pixel Quick Tap und Schnelleinstellungs-Kachel:",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Spacer(Modifier.height(6.dp))
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            QuickLaunchAction.entries.forEach { action ->
+                FilterChip(
+                    selected = settings.quickTriggerAction == action,
+                    onClick = { vm.updateSettings { it.copy(quickTriggerAction = action) } },
+                    label = { Text(action.label) }
+                )
+            }
+        }
+        Spacer(Modifier.height(12.dp))
+        SwitchRow(
+            title = "Schnellstart-Symbol (z. B. Pixel Quick Tap)",
+            description = "Aktiviert ein eigenes Startsymbol „GlucoBridge Schnellstart“ – ideal für System → Gesten → Quick Tap (Doppeltippen auf Rückseite → App öffnen), ohne Gemini auf der Power-Taste zu ersetzen.",
+            checked = settings.quickTapLauncherEnabled,
+            onChange = { on ->
+                applyQuickTapAliasEnabled(ctx, on)
+                vm.updateSettings { it.copy(quickTapLauncherEnabled = on) }
+            }
+        )
+        if (assistantAvailable) {
+            OutlinedButton(
+                onClick = {
+                    requestAssistantRoleIntent(ctx)?.let { runCatching { assistantLauncher.launch(it) } }
+                },
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    if (assistantHeld) "✓ GlucoBridge ist Standard-Assistent (Power-Taste)"
+                    else "Power-Taste gedrückt halten einrichten (Assistent)"
+                )
+            }
+            Spacer(Modifier.height(6.dp))
+            Text(
+                "Hinweis: Wird GlucoBridge als digitaler Assistent gewählt, startet langes Drücken der Power-Taste diese Aktion anstelle von Gemini/Google Assistant. Alternativ stehen App-Shortcuts (App-Icon gedrückt halten) und die Schnelleinstellungs-Kachel „GlucoBridge +“ immer bereit.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+
+        Spacer(Modifier.height(24.dp))
+        SectionTitle("Android Auto")
+        Text(
+            "GlucoBridge stellt für Android Auto eine eigene Übersicht bereit (CarAppService). Hinweis: Die Auto-Statusleiste neben Uhr/Akku ist durch Google für Dritt-Apps gesperrt. Bei manueller APK-Installation in den Android-Auto-Einstellungen Entwicklermodus → „Unbekannte Quellen“ aktivieren.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Spacer(Modifier.height(12.dp))
+        SwitchRow(
+            title = "Stille Status-Karte im Auto-Benachrichtigungscenter",
+            description = "Hält den aktuellen Wert lautlos und ohne Popup-Overlay unter der Auto-Glocke bereit (nur während Android Auto verbunden ist; funktioniert parallel zu Maps & Spotify).",
+            checked = settings.androidAutoStatusNotification,
+            onChange = { on -> vm.updateSettings { it.copy(androidAutoStatusNotification = on) } }
+        )
+        SwitchRow(
+            title = "Alarm-Banner in Android Auto",
+            description = "Zeigt bei Unter-/Überzucker ein kurzes Hinweis-Banner im Auto-Display – funktioniert gleichzeitig neben Google Maps und Spotify.",
+            checked = settings.androidAutoAlerts,
+            onChange = { on -> vm.updateSettings { it.copy(androidAutoAlerts = on) } }
+        )
+        SwitchRow(
+            title = "Optionale Media-Kachel (Coolwalk Split-Screen)",
+            description = "Zeigt den aktuellen Wert samt 3h-Kurve in der Auto-Media-Kachel neben Google Maps. Hinweis: Belegt den Media-Slot (nicht gleichzeitig mit Spotify nutzbar).",
+            checked = settings.androidAutoMediaWidget,
+            onChange = { on ->
+                GlucoAutoRenderer.applyMediaWidgetEnabled(ctx, on)
+                vm.updateSettings { it.copy(androidAutoMediaWidget = on) }
+            }
+        )
 
         Spacer(Modifier.height(32.dp))
 

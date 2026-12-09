@@ -16,6 +16,7 @@ import com.google.android.gms.wearable.Wearable
 import de.glucobridge.app.GlucoBridgeApp
 import de.glucobridge.app.MainActivity
 import de.glucobridge.app.R
+import de.glucobridge.app.auto.AndroidAutoNotifier
 import de.glucobridge.app.ui.formatGlucose
 import de.glucobridge.app.ui.unitLabel
 import de.glucobridge.core.model.Trend
@@ -90,6 +91,12 @@ class GlucoseAlerter(
             lastFiredAt = now
             snoozedUntil = 0L
             if (se.alarmOnPhone) post(kind, c, se, now, alert = true) else cancelPhone()
+            if (se.androidAutoAlerts) {
+                val (title, text) = texts(kind, c, se, now)
+                AndroidAutoNotifier.post(app, title, text)
+            } else {
+                AndroidAutoNotifier.cancel(app)
+            }
             if (se.alarmOnWatch) {
                 val (title, text) = texts(kind, c, se, now)
                 // "Keine Werte" geht als LOW an die Uhr: starke Vibration, rote Anzeige - und auch eine
@@ -152,6 +159,7 @@ class GlucoseAlerter(
     fun snooze() {
         snoozedUntil = System.currentTimeMillis() + SNOOZE_MS
         runCatching { NotificationManagerCompat.from(app).cancel(NOTIF_ID) }
+        AndroidAutoNotifier.cancel(app)
     }
 
     private fun clear() {
@@ -159,6 +167,7 @@ class GlucoseAlerter(
         activeKind = null
         snoozedUntil = 0L
         cancelPhone()
+        AndroidAutoNotifier.cancel(app)
         if (watchNotified) { watchNotified = false; sendToWatch("CLEAR") }
     }
 

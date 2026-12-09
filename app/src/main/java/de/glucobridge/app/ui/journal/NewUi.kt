@@ -38,8 +38,13 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import de.glucobridge.app.ui.SectionTitle
@@ -200,6 +205,10 @@ internal fun NewTab(
     journal: Journal,
     draft: MealDraft,
     isExternal: Boolean = false,
+    triggerPhotoSeq: Int = 0,
+    triggerScanSeq: Int = 0,
+    onPhotoTriggered: () -> Unit = {},
+    onScanTriggered: () -> Unit = {},
     onSaved: () -> Unit,
     onClose: () -> Unit,
     onRepeat: (Meal) -> Unit = {}
@@ -210,7 +219,8 @@ internal fun NewTab(
     val scanUi by vm.scanUi.collectAsStateWithLifecycle()
     var showTime by remember { mutableStateOf(false) }
     var searching by remember { mutableStateOf(false) }
-    var picking by remember { mutableStateOf(false) }
+    /** null = geschlossen, true = Favoriten-Vorfilter, false = "Alle" (gesamte Suche). */
+    var pickerMode by remember { mutableStateOf<Boolean?>(null) }
     var more by remember { mutableStateOf(false) }
     // Zutat, deren Menge gerade abgefragt wird, bevor sie in die Mahlzeit kommt.
     var pending by remember { mutableStateOf<MealItem?>(null) }
@@ -260,6 +270,13 @@ internal fun NewTab(
         }
     }
 
+    LaunchedEffect(triggerScanSeq) {
+        if (triggerScanSeq > 0) {
+            onScanTriggered()
+            scanFood(context, vm, "new")
+        }
+    }
+
     fun commitPending(saved: MealItem, openSheet: Boolean, nextStep: Int) {
         val ext = pendingFood?.takeIf { it.id.isEmpty() }
         pending = null
@@ -298,10 +315,22 @@ internal fun NewTab(
                     modifier = Modifier.weight(1f)
                 )
                 OutlinedButton(onClick = { showTime = !showTime }) {
-                    Text(if (draft.timeIsNow) "Jetzt, ${clock(time)}" else "${dayLabel(time)}, ${clock(time)}")
+                    Text(
+                        if (showTime) "Fertig ▴"
+                        else "${if (draft.timeIsNow) "Jetzt" else dayLabel(time)}, ${clock(time)} ▾"
+                    )
                 }
             }
-            if (showTime) TimeRow(time) { draft.pickedTime = it; draft.timeIsNow = false }
+            if (showTime) {
+                Spacer(Modifier.height(6.dp))
+                TimeRow(
+                    time = time,
+                    isNow = draft.timeIsNow,
+                    onSelectNow = { draft.pickedTime = System.currentTimeMillis(); draft.timeIsNow = true },
+                    onChange = { draft.pickedTime = it; draft.timeIsNow = false }
+                )
+                Spacer(Modifier.height(6.dp))
+            }
 
             // --- Mahlzeit ---
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -312,7 +341,7 @@ internal fun NewTab(
             }
             // Erkanntes landet direkt in der Mahlzeit - jede Zutat mit ihrem besten Treffer, Schaetzungen rot - und
             // das Blatt klappt auf, damit die Schaetzungen gleich geprueft werden.
-            PhotoBar(vm, draft.edit.meal.id, onFound = { found, fileName ->
+            PhotoBar(vm, draft.edit.meal.id, triggerCameraSeq = triggerPhotoSeq, onCameraTriggered = onPhotoTriggered, onFound = { found, fileName ->
                 if (found.dish.isNotEmpty() && draft.dishName.isBlank()) draft.dishName = found.dish
                 scope.launch {
                     draft.applyPhoto(vm.itemsFor(found.foods), found.foods, fileName)
@@ -322,7 +351,7 @@ internal fun NewTab(
             }) { photoLabel, busy, takePhoto ->
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     EntryTile(0, photoLabel, "Teller oder Zutat", true, Modifier.weight(1f), enabled = !busy, onClick = takePhoto)
-                    EntryTile(1, "Favoriten", "Gerichte, Gegessenes", false, Modifier.weight(1f)) { picking = true }
+                    EntryTile(1, "Favoriten", "Gerichte, Gegessenes", false, Modifier.weight(1f)) { pickerMode = true }
                 }
                 Spacer(Modifier.height(10.dp))
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -429,7 +458,7 @@ internal fun NewTab(
             // --- Favoriten zur Uhrzeit und zuletzt Gegessenes ---
             if (!searching) {
                 Spacer(Modifier.height(12.dp))
-                StartFavorites(vm, journal, time, add = { picked -> handlePicked(picked) }, onBrowse = { picking = true })
+                StartFavorites(vm, journal, time, add = { picked -> handlePicked(picked) }, onBrowse = { pickerMode = false })
             }
             if (editing || isExternal) {
                 TextButton(onClick = onClose) { Text(if (editing) "Bearbeiten abbrechen" else "Nachtragen abbrechen") }
@@ -441,11 +470,11 @@ internal fun NewTab(
         if (!draft.isEmpty) MealBar(draft) { draft.sheet = true }
     }
 
-    if (picking) {
-        FavoritePicker(journal, onPick = { picked ->
-            picking = false
+    pickerMode?.let { favOnly ->
+        FavoritePicker(journal, initialOnlyFavorites = favOnly, onPick = { picked ->
+            pickerMode = null
             handlePicked(picked)
-        }, onDismiss = { picking = false })
+        }, onDismiss = { pickerMode = null })
     }
 
     potPickTemplate?.let { tpl ->
@@ -552,9 +581,20 @@ private fun MealBar(draft: MealDraft, onOpen: () -> Unit) {
     }
 }
 
+@Composable
+internal fun rememberSheetScrollBlocker(): NestedScrollConnection = remember {
+    object : NestedScrollConnection {
+        override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset =
+            Offset(0f, available.y)
+
+        override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity =
+            Velocity(0f, available.y)
+    }
+}
+
 /**
- * Das Mahlzeit-Blatt: Schritt 0 die Zutaten, Schritt 1 der Abschluss mit Bolus. Herunterwischen oder "Minimieren"
- * klappt es zu - der Entwurf bleibt, die Leiste holt es zurueck.
+ * Das Mahlzeit-Blatt: Schritt 0 die Zutaten, Schritt 1 der Abschluss mit Bolus. Ziehen am Griff/Kopf oder "Minimieren"
+ * klappt es zu - der Inhalt scrollt ruckelfrei ohne mit dem Schliessen zu kollidieren.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -579,6 +619,7 @@ private fun MealList(vm: JournalViewModel, journal: Journal, draft: MealDraft, o
     var confirmDelete by remember { mutableStateOf(false) }
     var showName by remember { mutableStateOf(draft.mealName.isNotBlank()) }
     var showNote by remember { mutableStateOf(draft.note.isNotBlank()) }
+    var showTime by remember { mutableStateOf(false) }
     var staleUpdates by remember(draft.edit.meal.id) { mutableStateOf<List<JournalViewModel.FreshnessResult.Updated>>(emptyList()) }
     var staleOffline by remember(draft.edit.meal.id) { mutableStateOf(false) }
     var checkedFoodIds by remember(draft.edit.meal.id) { mutableStateOf<Set<String>>(emptySet()) }
@@ -589,6 +630,7 @@ private fun MealList(vm: JournalViewModel, journal: Journal, draft: MealDraft, o
     val carbs = scaled.sumOf { it.carbs }
     val estimated = scaled.filter { it.isEstimated }.sumOf { it.carbs }
     val itemFoodIds = remember(items) { items.map { it.foodId }.filter { it.isNotEmpty() }.distinct().sorted() }
+    val scrollBlocker = rememberSheetScrollBlocker()
 
     if (edit.isNew) {
         LaunchedEffect(edit.meal.id, itemFoodIds) {
@@ -614,13 +656,41 @@ private fun MealList(vm: JournalViewModel, journal: Journal, draft: MealDraft, o
 
     Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Column(Modifier.weight(1f).clickable { showName = !showName }) {
-                Text(draft.title, style = MaterialTheme.typography.titleLarge, maxLines = 1)
-                Text("${if (draft.timeIsNow) "jetzt" else dayLabel(draft.time)}, ${clock(draft.time)}", style = small, color = muted)
+            Column(Modifier.weight(1f)) {
+                Text(
+                    draft.title,
+                    style = MaterialTheme.typography.titleLarge,
+                    maxLines = 1,
+                    modifier = Modifier.clickable { showName = !showName }
+                )
+                Spacer(Modifier.height(2.dp))
+                Surface(
+                    onClick = { showTime = !showTime },
+                    shape = RoundedCornerShape(8.dp),
+                    color = if (showTime) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f)
+                ) {
+                    Text(
+                        if (showTime) "Zeit fertig ▴"
+                        else "${if (draft.timeIsNow) "Jetzt" else dayLabel(draft.time)}, ${clock(draft.time)} ▾",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (showTime) MaterialTheme.colorScheme.onSecondaryContainer else muted,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                    )
+                }
             }
             TextButton(onClick = { draft.sheet = false }) { Text("Minimieren") }
         }
-        Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())) {
+        if (showTime) {
+            Spacer(Modifier.height(6.dp))
+            TimeRow(
+                time = draft.time,
+                isNow = draft.timeIsNow,
+                onSelectNow = { draft.pickedTime = System.currentTimeMillis(); draft.timeIsNow = true },
+                onChange = { draft.pickedTime = it; draft.timeIsNow = false }
+            )
+            Spacer(Modifier.height(6.dp))
+        }
+        Column(Modifier.weight(1f, fill = false).nestedScroll(scrollBlocker).verticalScroll(rememberScrollState())) {
             MealPhotoPreview(vm, edit.meal.id)
             if (showName) {
                 Spacer(Modifier.height(4.dp))
@@ -758,22 +828,27 @@ private fun MealList(vm: JournalViewModel, journal: Journal, draft: MealDraft, o
                 if (!showNote) TextButton(onClick = { showNote = true }) { Text("+ Notiz") }
                 if (!edit.isNew) {
                     TextButton(onClick = { draft.sheet = false; onRepeat(edit.meal) }) { Text("Nochmal (jetzt)") }
-                }
-                if (edit.isNew) {
-                    TextButton(onClick = { vm.deletePhoto(edit.meal.id); draft.sheet = false; onDiscard() }) { Text("Verwerfen") }
-                } else {
                     TextButton(onClick = { confirmDelete = true }) { Text("Mahlzeit löschen", color = MaterialTheme.colorScheme.error) }
                 }
             }
         }
 
         HorizontalDivider()
-        Row(Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(
+            Modifier.fillMaxWidth().padding(vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
             Column(Modifier.weight(1f)) {
                 Text("Summe", style = small, color = muted)
                 Text("${num(carbs)} g KH", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
                 if (estimated > 0.0) Text("davon ${num(estimated)} g geschätzt", style = small, color = MaterialTheme.colorScheme.error)
             }
+            OutlinedButton(onClick = {
+                if (edit.isNew) vm.deletePhoto(edit.meal.id)
+                draft.sheet = false
+                onDiscard()
+            }) { Text("Verwerfen") }
             Button(enabled = scaled.isNotEmpty(), onClick = { draft.step = 1 }) { Text("Weiter") }
         }
         Spacer(Modifier.height(16.dp))
@@ -968,6 +1043,9 @@ private fun MealFinish(vm: JournalViewModel, journal: Journal, draft: MealDraft,
         draft.resolveNutrition(scaled, foodsById, templatesById, edit.meal)
     }
 
+    var showTime by remember { mutableStateOf(false) }
+    val scrollBlocker = rememberSheetScrollBlocker()
+
     fun save(withDose: Boolean) {
         val at = draft.time
         val same = scaled == edit.meal.items
@@ -993,12 +1071,35 @@ private fun MealFinish(vm: JournalViewModel, journal: Journal, draft: MealDraft,
             Column(Modifier.weight(1f).padding(start = 4.dp)) {
                 Text(draft.title, style = MaterialTheme.typography.titleMedium, maxLines = 1)
                 Text(
-                    "${scaled.size} ${if (scaled.size == 1) "Zutat" else "Zutaten"} · ${if (draft.timeIsNow) "jetzt" else dayLabel(time)}, ${clock(time)}",
+                    "${scaled.size} ${if (scaled.size == 1) "Zutat" else "Zutaten"}",
                     style = small, color = muted
                 )
             }
+            Surface(
+                onClick = { showTime = !showTime },
+                shape = RoundedCornerShape(8.dp),
+                color = if (showTime) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f)
+            ) {
+                Text(
+                    if (showTime) "Fertig ▴"
+                    else "${if (draft.timeIsNow) "Jetzt" else dayLabel(time)}, ${clock(time)} ▾",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = if (showTime) MaterialTheme.colorScheme.onSecondaryContainer else muted,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                )
+            }
         }
-        Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())) {
+        if (showTime) {
+            Spacer(Modifier.height(6.dp))
+            TimeRow(
+                time = time,
+                isNow = draft.timeIsNow,
+                onSelectNow = { draft.pickedTime = System.currentTimeMillis(); draft.timeIsNow = true },
+                onChange = { draft.pickedTime = it; draft.timeIsNow = false }
+            )
+            Spacer(Modifier.height(6.dp))
+        }
+        Column(Modifier.weight(1f, fill = false).nestedScroll(scrollBlocker).verticalScroll(rememberScrollState())) {
             Row(verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(num(carbs), style = MaterialTheme.typography.displaySmall, fontWeight = FontWeight.Bold)
                 Text("g Kohlenhydrate", style = MaterialTheme.typography.titleMedium, color = muted, modifier = Modifier.padding(bottom = 6.dp))

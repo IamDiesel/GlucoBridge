@@ -228,4 +228,95 @@ class JournalImportTest {
         assertTrue(lines[2].contains("2026-05-12 09:40,MEAL,Frühstück,45,"))
         assertTrue(lines[2].contains("\"Brot, hell 50 g (48/100 g) | Banane 21 g KH\""))
     }
+
+    @Test fun basal_curve_boundaries_and_stacking() {
+        assertEquals(36, defaultBasalDurationHours("Toujeo"))
+        assertEquals(42, defaultBasalDurationHours("Tresiba"))
+        assertEquals(18, defaultBasalDurationHours("Levemir"))
+        assertEquals(24, defaultBasalDurationHours("Lantus"))
+
+        val curve = BasalCurve(24.0)
+        assertEquals(1.0, curve.remaining(0.0), 1e-6)
+        assertEquals(0.0, curve.remaining(24.0 * 60.0), 1e-6)
+        val r6 = curve.remaining(6.0 * 60.0)
+        val r12 = curve.remaining(12.0 * 60.0)
+        val r18 = curve.remaining(18.0 * 60.0)
+        assertTrue(r6 in 0.65..0.85)
+        assertTrue(r12 in 0.35..0.60)
+        assertTrue(r18 in 0.05..0.30)
+        assertTrue(r6 > r12 && r12 > r18)
+
+        // Numerical integral of ratePerHour over 24h must equal ~1.0 (total dose)
+        val dtH = 0.05
+        var integral = 0.0
+        var h = 0.0
+        while (h < 24.0) {
+            integral += curve.ratePerHour((h + dtH / 2.0) * 60.0) * dtH
+            h += dtH
+        }
+        assertEquals(1.0, integral, 0.01)
+
+        // Toujeo 36 h stacking: after 24 h, a second dose stacks on the remaining from yesterday.
+        val t0 = at(2026, 6, 1, 22, 0)
+        val t1 = t0 + 24 * 3_600_000L
+        val tSteady = t0 + 4 * 24 * 3_600_000L + 12 * 3_600_000L
+        val doses = listOf(
+            InsulinDose("b0", t0 - 2 * 24 * 3_600_000L, 12.0, InsulinKind.BASAL),
+            InsulinDose("b0b", t0 - 24 * 3_600_000L, 12.0, InsulinKind.BASAL),
+            InsulinDose("b1", t0, 12.0, InsulinKind.BASAL),
+            InsulinDose("b2", t1, 12.0, InsulinKind.BASAL),
+            InsulinDose("b3", t0 + 2 * 24 * 3_600_000L, 12.0, InsulinKind.BASAL),
+            InsulinDose("b4", t0 + 3 * 24 * 3_600_000L, 12.0, InsulinKind.BASAL),
+            InsulinDose("b5", t0 + 4 * 24 * 3_600_000L, 12.0, InsulinKind.BASAL)
+        )
+        val toujeo = TherapySettings(basalName = "Toujeo").basalCurve()
+        val activeAtSecond = toujeo.active(listOf(InsulinDose("b1", t0, 12.0, InsulinKind.BASAL), InsulinDose("b2", t1, 12.0, InsulinKind.BASAL)), t1)
+        assertTrue(activeAtSecond > 12.0 && activeAtSecond < 18.0)
+        val steadyRate = toujeo.activityPerHour(doses, tSteady)
+        // Steady-state hourly delivery for 12 IE/day is centered around ~0.5 IE/h (within 0.35..0.65 IE/h).
+        assertTrue(steadyRate in 0.35..0.65)
+        // After skipping doses past 36h, rate decays smoothly toward 0.
+        assertTrue(toujeo.activityPerHour(doses, tSteady + 20 * 3_600_000L) < steadyRate)
+
+        // Codec round-trip for optional basalDurationHours
+        val saved = JournalCodec.parseTherapy(JournalCodec.therapyLines(TherapySettings(basalDurationHours = 30)))
+        assertEquals(30, saved.basalDurationHours)
+        assertEquals(null, JournalCodec.parseTherapy(emptyList()).basalDurationHours)
+    }
+
+    @Test fun insulin_series_peaks_and_toggles() {
+        val t0 = at(2026, 6, 2, 8, 0)
+        val j = Journal(
+            doses = listOf(
+                InsulinDose("b1", t0 + 60 * 60_000L, 6.0, InsulinKind.BOLUS),
+                InsulinDose("l1", t0 - 2 * 3_600_000L, 14.0, InsulinKind.BASAL),
+                InsulinDose("l2", t0 + 4 * 3_600_000L, 10.0, InsulinKind.BASAL)
+            ),
+            therapy = TherapySettings(basalName = "Toujeo", bolusPeakMin = 55, bolusDurationMin = 360)
+        )
+        val both = JournalMarks.insulinSeries(j, t0, t0 + 6 * 3_600_000L, includeBolus = true, basalMode = BasalChartMode.REMAINING_DEPOT)
+        assertTrue(both.points.isNotEmpty())
+        assertTrue(both.peaks.any { it.kind == InsulinKind.BOLUS && it.time == t0 + 60 * 60_000L && it.value == 6.0 })
+        assertTrue(both.peaks.any { it.kind == InsulinKind.BASAL && it.time == t0 + 4 * 3_600_000L && it.value > 10.0 && !it.isRatePerHour })
+        assertTrue(both.maxUnits > 10.0)
+        assertEquals(1, both.basalMarkers.size)
+
+        val rateMode = JournalMarks.insulinSeries(j, t0, t0 + 6 * 3_600_000L, includeBolus = true, basalMode = BasalChartMode.ACTIVITY_RATE)
+        assertTrue(rateMode.maxBasalRate > 0.1)
+        assertTrue(rateMode.peaks.any { it.kind == InsulinKind.BASAL && it.isRatePerHour })
+        assertTrue(JournalMarks.basalRateAt(rateMode.points, t0 + 2 * 3_600_000L) > 0.05)
+
+        val markerOnly = JournalMarks.insulinSeries(j, t0, t0 + 6 * 3_600_000L, includeBolus = false, basalMode = BasalChartMode.MARKER_ONLY)
+        assertEquals(1, markerOnly.basalMarkers.size)
+        assertTrue(markerOnly.peaks.none { it.kind == InsulinKind.BASAL })
+
+        val onlyBolus = JournalMarks.insulinSeries(j, t0, t0 + 6 * 3_600_000L, includeBolus = true, basalMode = BasalChartMode.OFF)
+        assertTrue(onlyBolus.points.all { it.basalIob == 0.0 && it.basalRatePerHour == 0.0 })
+        assertTrue(onlyBolus.basalMarkers.isEmpty())
+        assertEquals(6.0, onlyBolus.maxUnits, 1e-6)
+
+        val interp = JournalMarks.insulinAt(both.points, t0 + 60 * 60_000L)
+        assertEquals(6.0, interp.first, 0.2)
+        assertTrue(interp.second > 0.0)
+    }
 }

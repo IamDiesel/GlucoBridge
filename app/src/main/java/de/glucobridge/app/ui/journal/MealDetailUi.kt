@@ -58,8 +58,10 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
@@ -143,10 +145,12 @@ internal fun MealDetailSheet(
             Spacer(Modifier.height(4.dp))
             HorizontalDivider()
 
+            val scrollBlocker = rememberSheetScrollBlocker()
             Column(
                 Modifier
                     .weight(1f, fill = false)
                     .fillMaxWidth()
+                    .nestedScroll(scrollBlocker)
                     .verticalScroll(rememberScrollState())
             ) {
                 Row(
@@ -408,6 +412,7 @@ internal data class MealTimelinePalette(
     val curve: Color,
     val rise: Color,
     val bolus: Color,
+    val basal: Color,
     val extraMeal: Color,
     val extraBolus: Color,
     val sport: Color,
@@ -419,19 +424,23 @@ internal data class MealTimelinePalette(
 )
 
 @Composable
-private fun mealTimelinePalette(): MealTimelinePalette = MealTimelinePalette(
-    curve = MaterialTheme.colorScheme.onSurface,
-    rise = MaterialTheme.colorScheme.primary,
-    bolus = MaterialTheme.colorScheme.tertiary,
-    extraMeal = zoneColor(Zone.HIGH),
-    extraBolus = MaterialTheme.colorScheme.secondary,
-    sport = zoneColor(Zone.IN_RANGE),
-    note = MaterialTheme.colorScheme.onSurfaceVariant,
-    surface = MaterialTheme.colorScheme.surface,
-    primary = MaterialTheme.colorScheme.primary,
-    badgeBg = MaterialTheme.colorScheme.onSurfaceVariant,
-    badgeText = MaterialTheme.colorScheme.surface
-)
+private fun mealTimelinePalette(): MealTimelinePalette {
+    val dark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
+    return MealTimelinePalette(
+        curve = MaterialTheme.colorScheme.onSurface,
+        rise = MaterialTheme.colorScheme.primary,
+        bolus = MaterialTheme.colorScheme.tertiary,
+        basal = if (dark) Color(0xFF4DB6AC) else Color(0xFF00796B),
+        extraMeal = zoneColor(Zone.HIGH),
+        extraBolus = MaterialTheme.colorScheme.secondary,
+        sport = zoneColor(Zone.IN_RANGE),
+        note = MaterialTheme.colorScheme.onSurfaceVariant,
+        surface = MaterialTheme.colorScheme.surface,
+        primary = MaterialTheme.colorScheme.primary,
+        badgeBg = MaterialTheme.colorScheme.onSurfaceVariant,
+        badgeText = MaterialTheme.colorScheme.surface
+    )
+}
 
 internal fun formatMinuteOffset(min: Int): String = when {
     min == 0 -> "zur Mahlzeit"
@@ -640,6 +649,21 @@ private fun DrawScope.drawMealTimelineSymbol(
             drawPath(tri, palette.surface)
             drawPath(tri, palette.extraBolus, style = outline)
         }
+        TimelineMarkerKind.BASAL -> {
+            val half = radius * 0.92f
+            if (halo) {
+                drawRect(
+                    palette.surface,
+                    topLeft = Offset(center.x - half - 1.8f, center.y - half - 1.8f),
+                    size = Size((half + 1.8f) * 2f, (half + 1.8f) * 2f)
+                )
+            }
+            drawRect(
+                palette.basal,
+                topLeft = Offset(center.x - half, center.y - half),
+                size = Size(half * 2f, half * 2f)
+            )
+        }
         TimelineMarkerKind.NOTE -> {
             val d = radius * 1.05f
             val diamond = Path().apply {
@@ -811,6 +835,7 @@ private fun MealDetailChart(
                     markers = report.markers.filter {
                         it.kind == TimelineMarkerKind.BOLUS ||
                             it.kind == TimelineMarkerKind.EXTRA_BOLUS ||
+                            it.kind == TimelineMarkerKind.BASAL ||
                             it.kind == TimelineMarkerKind.NOTE
                     },
                     xOf = { x(it).coerceIn(left, right) },
@@ -1376,6 +1401,7 @@ private fun MealDetailChart(
             if (report.markers.any { it.kind == TimelineMarkerKind.BOLUS }) MealLegendItem(TimelineMarkerKind.BOLUS, "Bolus", palette)
             if (report.markers.any { it.kind == TimelineMarkerKind.EXTRA_MEAL }) MealLegendItem(TimelineMarkerKind.EXTRA_MEAL, "Folge-Mahlzeit", palette)
             if (report.markers.any { it.kind == TimelineMarkerKind.EXTRA_BOLUS }) MealLegendItem(TimelineMarkerKind.EXTRA_BOLUS, "Weiterer Bolus", palette)
+            if (report.markers.any { it.kind == TimelineMarkerKind.BASAL }) MealLegendItem(TimelineMarkerKind.BASAL, "Basal", palette)
             if (report.markers.any { it.kind == TimelineMarkerKind.SPORT }) MealLegendItem(TimelineMarkerKind.SPORT, "Sport", palette)
             if (report.markers.any { it.kind == TimelineMarkerKind.NOTE }) MealLegendItem(TimelineMarkerKind.NOTE, "Notiz", palette)
             if (showIob && report.iobCurve.any { it.second > 0.1 }) MealLegendItem(null, "IOB", palette, customColor = secondary)
@@ -1621,6 +1647,11 @@ private fun KeyMetricsGrid(report: MealDetailReport, unit: GlucoseUnit) {
         "${num(report.totalBolus)} IE" + (calc?.let { " (Vorschlag ${num(it)})" } ?: "")
     } else "ohne Bolus"
 
+    val basalTxt = report.recentBasal24h?.let { b ->
+        val agoTxt = report.recentBasalTime?.let { " (zuletzt ${clock(it)})" }.orEmpty()
+        "${num(b)} IE$agoTxt"
+    } ?: "—"
+
     val seaTxt = when {
         lead == null -> "—"
         lead == 0 -> "0 min (zum Essen)"
@@ -1637,6 +1668,7 @@ private fun KeyMetricsGrid(report: MealDetailReport, unit: GlucoseUnit) {
         "Fläche über Start (iAUC)" to iAucTxt,
         "Zeit über Zielbereich" to "${report.timeAboveTargetMin} min",
         "Bolus" to bolusTxt,
+        "Basal (24 h)" to basalTxt,
         "Spritz-Ess-Abstand (SEA)" to seaTxt,
         "Aktives Insulin zu Beginn" to "${num(report.startIob)} IE",
         "Effektiver Faktor" to (effRatio?.let { "${num(it)} g KH / IE" } ?: "—")

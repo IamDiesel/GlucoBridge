@@ -480,6 +480,35 @@ data class ChartMark(val time: Long, val carbs: Double, val bolus: Double, val b
     val hasMeal: Boolean get() = carbs > 0.0
 }
 
+/** Ein Punkt der Bolus- und Basal-Kurven im Glukose-Diagramm. */
+data class InsulinCurvePoint(
+    val time: Long,
+    val bolusIob: Double,
+    val basalIob: Double,
+    val basalRatePerHour: Double = 0.0
+)
+
+/** Ein Maximum auf einer Kurve (zur direkten Anzeige im Graphen). */
+data class InsulinPeak(
+    val time: Long,
+    val value: Double,
+    val kind: InsulinKind,
+    val isRatePerHour: Boolean = false
+)
+
+/** Spritzzeitpunkt einer Basaldosis zur Markierung unten am Diagramm. */
+data class BasalMarker(val time: Long, val units: Double)
+
+/** Zeitreihe, Maxima und Marker fuer Bolus- und Basalkurven im Glukose-Diagramm. */
+data class InsulinChartData(
+    val points: List<InsulinCurvePoint>,
+    val peaks: List<InsulinPeak>,
+    val maxUnits: Double,
+    val maxBasalRate: Double = 0.0,
+    val basalMarkers: List<BasalMarker> = emptyList(),
+    val basalMode: BasalChartMode = BasalChartMode.OFF
+)
+
 object JournalMarks {
     /** Eintraege, die so dicht beieinander liegen, bilden eine Marke (Mahlzeit und ihr Bolus). */
     const val JOIN_MS = 20L * 60_000L
@@ -491,12 +520,22 @@ object JournalMarks {
             if (end < from || a.start > to || end <= a.start) null else ChartSpan(a.start, end, ActivityTracker.isSleep(a))
         }
 
-    fun between(journal: Journal, from: Long, to: Long): List<ChartMark> {
+    fun between(
+        journal: Journal,
+        from: Long,
+        to: Long,
+        includeMeals: Boolean = true,
+        includeBolus: Boolean = true,
+        includeBasal: Boolean = true
+    ): List<ChartMark> {
         class Ev(val time: Long, val carbs: Double, val bolus: Double, val basal: Double, val meal: Boolean)
         val evs = ArrayList<Ev>()
-        for (m in journal.meals) if (m.time in from..to) evs.add(Ev(m.time, m.carbs, 0.0, 0.0, true))
+        if (includeMeals) {
+            for (m in journal.meals) if (m.time in from..to) evs.add(Ev(m.time, m.carbs, 0.0, 0.0, true))
+        }
         for (d in journal.doses) if (d.time in from..to) {
-            evs.add(if (d.kind == InsulinKind.BOLUS) Ev(d.time, 0.0, d.units, 0.0, false) else Ev(d.time, 0.0, 0.0, d.units, false))
+            if (d.kind == InsulinKind.BOLUS && includeBolus) evs.add(Ev(d.time, 0.0, d.units, 0.0, false))
+            else if (d.kind == InsulinKind.BASAL && includeBasal) evs.add(Ev(d.time, 0.0, 0.0, d.units, false))
         }
         evs.sortBy { it.time }
         val out = ArrayList<ChartMark>()
@@ -515,6 +554,166 @@ object JournalMarks {
             out.add(ChartMark(time, carbs, bolus, basal))
         }
         return out
+    }
+
+    /**
+     * Berechnet aktive Bolus- und Basal-Verlaeufe ueber [[from], [to]] abhaengig vom gewaehlten [basalMode]
+     * inklusive Stuetzstellen kurz vor/an jeder Gabe sowie Peak-Positionen und Spritzmarkern.
+     */
+    fun insulinSeries(
+        journal: Journal,
+        from: Long,
+        to: Long,
+        includeBolus: Boolean = true,
+        includeBasal: Boolean,
+        stepCount: Int = 180
+    ): InsulinChartData = insulinSeries(
+        journal = journal,
+        from = from,
+        to = to,
+        includeBolus = includeBolus,
+        basalMode = if (includeBasal) BasalChartMode.REMAINING_DEPOT else BasalChartMode.OFF,
+        stepCount = stepCount
+    )
+
+    fun insulinSeries(
+        journal: Journal,
+        from: Long,
+        to: Long,
+        includeBolus: Boolean = true,
+        basalMode: BasalChartMode = BasalChartMode.ACTIVITY_RATE,
+        stepCount: Int = 180
+    ): InsulinChartData {
+        val wantBasal = basalMode != BasalChartMode.OFF
+        if ((!includeBolus && !wantBasal) || to <= from || stepCount <= 0) {
+            return InsulinChartData(emptyList(), emptyList(), 0.0, 0.0, emptyList(), basalMode)
+        }
+        val bolusCurve = journal.therapy.bolusCurve()
+        val basalCurve = journal.therapy.basalCurve()
+        val span = to - from
+
+        val sampleTimes = sortedSetOf<Long>()
+        for (s in 0..stepCount) {
+            sampleTimes.add(from + (span * s) / stepCount)
+        }
+        val inWindowBolus = ArrayList<InsulinDose>()
+        val inWindowBasal = ArrayList<InsulinDose>()
+        for (d in journal.doses) {
+            if (d.units <= 0.0 || d.time !in from..to) continue
+            when (d.kind) {
+                InsulinKind.BOLUS -> if (includeBolus) {
+                    inWindowBolus.add(d)
+                    sampleTimes.add((d.time - 1_000L).coerceAtLeast(from))
+                    sampleTimes.add(d.time)
+                }
+                InsulinKind.BASAL -> if (wantBasal) {
+                    inWindowBasal.add(d)
+                    sampleTimes.add((d.time - 1_000L).coerceAtLeast(from))
+                    sampleTimes.add(d.time)
+                }
+            }
+        }
+
+        val bolusDoses = if (includeBolus) journal.doses.filter { it.kind == InsulinKind.BOLUS && it.units > 0.0 } else emptyList()
+        val basalDoses = if (wantBasal) journal.doses.filter { it.kind == InsulinKind.BASAL && it.units > 0.0 } else emptyList()
+        val computeRate = basalMode == BasalChartMode.ACTIVITY_RATE || basalMode == BasalChartMode.MARKER_ONLY
+        val computeDepot = basalMode == BasalChartMode.REMAINING_DEPOT
+
+        val points = ArrayList<InsulinCurvePoint>(sampleTimes.size)
+        var maxUnits = 0.0
+        var maxBasalRate = 0.0
+        var maxBolusPt: InsulinCurvePoint? = null
+        var maxBasalPt: InsulinCurvePoint? = null
+        var maxBasalRatePt: InsulinCurvePoint? = null
+
+        for (t in sampleTimes) {
+            val b = if (includeBolus) bolusCurve.active(bolusDoses, t) else 0.0
+            val l = if (computeDepot) basalCurve.active(basalDoses, t) else 0.0
+            val rate = if (computeRate) basalCurve.activityPerHour(basalDoses, t) else 0.0
+            val pt = InsulinCurvePoint(t, b, l, rate)
+            points.add(pt)
+            if (b > maxUnits) maxUnits = b
+            if (l > maxUnits) maxUnits = l
+            if (rate > maxBasalRate) maxBasalRate = rate
+            if (includeBolus && (maxBolusPt == null || b > maxBolusPt!!.bolusIob)) maxBolusPt = pt
+            if (computeDepot && (maxBasalPt == null || l > maxBasalPt!!.basalIob)) maxBasalPt = pt
+            if (basalMode == BasalChartMode.ACTIVITY_RATE && (maxBasalRatePt == null || rate > maxBasalRatePt!!.basalRatePerHour)) {
+                maxBasalRatePt = pt
+            }
+        }
+
+        val peaks = ArrayList<InsulinPeak>()
+        if (includeBolus) {
+            if (inWindowBolus.isNotEmpty()) {
+                for (d in inWindowBolus) {
+                    peaks.add(InsulinPeak(d.time, bolusCurve.active(bolusDoses, d.time), InsulinKind.BOLUS, isRatePerHour = false))
+                }
+            } else if (maxBolusPt != null && maxBolusPt!!.bolusIob > 0.1) {
+                peaks.add(InsulinPeak(maxBolusPt!!.time, maxBolusPt!!.bolusIob, InsulinKind.BOLUS, isRatePerHour = false))
+            }
+        }
+        when (basalMode) {
+            BasalChartMode.REMAINING_DEPOT -> {
+                if (inWindowBasal.isNotEmpty()) {
+                    for (d in inWindowBasal) {
+                        peaks.add(InsulinPeak(d.time, basalCurve.active(basalDoses, d.time), InsulinKind.BASAL, isRatePerHour = false))
+                    }
+                } else if (maxBasalPt != null && maxBasalPt!!.basalIob > 0.1) {
+                    peaks.add(InsulinPeak(maxBasalPt!!.time, maxBasalPt!!.basalIob, InsulinKind.BASAL, isRatePerHour = false))
+                }
+            }
+            BasalChartMode.ACTIVITY_RATE -> {
+                val rPt = maxBasalRatePt
+                if (rPt != null && rPt.basalRatePerHour > 0.02) {
+                    peaks.add(InsulinPeak(rPt.time, rPt.basalRatePerHour, InsulinKind.BASAL, isRatePerHour = true))
+                }
+            }
+            BasalChartMode.MARKER_ONLY, BasalChartMode.OFF -> Unit
+        }
+        peaks.sortBy { it.time }
+        val markers = if (wantBasal) {
+            inWindowBasal.sortedBy { it.time }.map { BasalMarker(it.time, it.units) }
+        } else emptyList()
+
+        return InsulinChartData(points, peaks, maxUnits, maxBasalRate, markers, basalMode)
+    }
+
+    /** Linear interpoliertes (Bolus-IOB, Basal-IOB) zu einem Zeitpunkt [time] aus [points]. */
+    fun insulinAt(points: List<InsulinCurvePoint>, time: Long): Pair<Double, Double> {
+        if (points.isEmpty()) return 0.0 to 0.0
+        if (time <= points.first().time) return points.first().let { it.bolusIob to it.basalIob }
+        if (time >= points.last().time) return points.last().let { it.bolusIob to it.basalIob }
+        var lo = 0
+        var hi = points.size - 1
+        while (hi - lo > 1) {
+            val mid = (lo + hi) ushr 1
+            if (points[mid].time <= time) lo = mid else hi = mid
+        }
+        val a = points[lo]
+        val b = points[hi]
+        val span = b.time - a.time
+        if (span <= 0L) return a.bolusIob to a.basalIob
+        val frac = (time - a.time).toDouble() / span.toDouble()
+        return (a.bolusIob + (b.bolusIob - a.bolusIob) * frac) to (a.basalIob + (b.basalIob - a.basalIob) * frac)
+    }
+
+    /** Linear interpolierte Basal-Wirkrate (IE/h) zum Zeitpunkt [time] aus [points]. */
+    fun basalRateAt(points: List<InsulinCurvePoint>, time: Long): Double {
+        if (points.isEmpty()) return 0.0
+        if (time <= points.first().time) return points.first().basalRatePerHour
+        if (time >= points.last().time) return points.last().basalRatePerHour
+        var lo = 0
+        var hi = points.size - 1
+        while (hi - lo > 1) {
+            val mid = (lo + hi) ushr 1
+            if (points[mid].time <= time) lo = mid else hi = mid
+        }
+        val a = points[lo]
+        val b = points[hi]
+        val span = b.time - a.time
+        if (span <= 0L) return a.basalRatePerHour
+        val frac = (time - a.time).toDouble() / span.toDouble()
+        return a.basalRatePerHour + (b.basalRatePerHour - a.basalRatePerHour) * frac
     }
 }
 

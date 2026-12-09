@@ -3,7 +3,9 @@ package de.glucobridge.app.data
 import android.content.Context
 import de.glucobridge.core.model.GlucoseUnit
 import de.glucobridge.core.model.TargetRange
+import de.glucobridge.domain.BasalChartMode
 import de.glucobridge.domain.DataSourceMode
+import de.glucobridge.domain.QuickLaunchAction
 import de.glucobridge.domain.Settings
 import de.glucobridge.domain.WearHistoryMode
 import de.glucobridge.domain.WearMode
@@ -74,7 +76,26 @@ class SharedPrefsSettingsStore(context: Context) : SettingsStore {
             fastPollOnFall = prefs.getBoolean(K_FAST_FALL, d.fastPollOnFall),
             sensorCleanup = prefs.getBoolean(K_SENSOR_CLEANUP, d.sensorCleanup),
             gapAlarmEnabled = prefs.getBoolean(K_GAP_ALARM, d.gapAlarmEnabled),
-            dynamicColor = prefs.getBoolean(K_DYNAMIC_COLOR, d.dynamicColor)
+            dynamicColor = prefs.getBoolean(K_DYNAMIC_COLOR, d.dynamicColor),
+            chartShowMeals = prefs.getBoolean(K_CHART_MEALS, d.chartShowMeals),
+            chartShowBolus = prefs.getBoolean(K_CHART_BOLUS, d.chartShowBolus),
+            chartBasalMode = run {
+                val raw = prefs.getString(K_CHART_BASAL_MODE, null)
+                if (raw != null) {
+                    runCatching { BasalChartMode.valueOf(raw) }.getOrDefault(d.chartBasalMode)
+                } else {
+                    if (prefs.getBoolean(K_CHART_BASAL, true)) d.chartBasalMode else BasalChartMode.OFF
+                }
+            },
+            chartShowBasal = (prefs.getString(K_CHART_BASAL_MODE, null)?.let {
+                runCatching { BasalChartMode.valueOf(it) }.getOrDefault(d.chartBasalMode) != BasalChartMode.OFF
+            } ?: prefs.getBoolean(K_CHART_BASAL, d.chartShowBasal)),
+            glucoseQuickFab = prefs.getBoolean(K_GLUCOSE_FAB, d.glucoseQuickFab),
+            quickTriggerAction = runCatching { QuickLaunchAction.valueOf(prefs.getString(K_QUICK_ACTION, d.quickTriggerAction.name)!!) }.getOrDefault(d.quickTriggerAction),
+            quickTapLauncherEnabled = prefs.getBoolean(K_QUICK_TAP_ALIAS, d.quickTapLauncherEnabled),
+            androidAutoAlerts = prefs.getBoolean(K_AUTO_ALERTS, d.androidAutoAlerts),
+            androidAutoMediaWidget = prefs.getBoolean(K_AUTO_MEDIA, d.androidAutoMediaWidget),
+            androidAutoStatusNotification = prefs.getBoolean(K_AUTO_STATUS, d.androidAutoStatusNotification)
         )
     }
 
@@ -130,6 +151,16 @@ class SharedPrefsSettingsStore(context: Context) : SettingsStore {
             .putBoolean(K_SENSOR_CLEANUP, settings.sensorCleanup)
             .putBoolean(K_GAP_ALARM, settings.gapAlarmEnabled)
             .putBoolean(K_DYNAMIC_COLOR, settings.dynamicColor)
+            .putBoolean(K_CHART_MEALS, settings.chartShowMeals)
+            .putBoolean(K_CHART_BOLUS, settings.chartShowBolus)
+            .putBoolean(K_CHART_BASAL, settings.chartBasalMode != de.glucobridge.domain.BasalChartMode.OFF)
+            .putString(K_CHART_BASAL_MODE, settings.chartBasalMode.name)
+            .putBoolean(K_GLUCOSE_FAB, settings.glucoseQuickFab)
+            .putString(K_QUICK_ACTION, settings.quickTriggerAction.name)
+            .putBoolean(K_QUICK_TAP_ALIAS, settings.quickTapLauncherEnabled)
+            .putBoolean(K_AUTO_ALERTS, settings.androidAutoAlerts)
+            .putBoolean(K_AUTO_MEDIA, settings.androidAutoMediaWidget)
+            .putBoolean(K_AUTO_STATUS, settings.androidAutoStatusNotification)
             .apply()
     }
 
@@ -184,5 +215,15 @@ class SharedPrefsSettingsStore(context: Context) : SettingsStore {
         const val K_SENSOR_CLEANUP = "sensor_cleanup"
         const val K_GAP_ALARM = "gap_alarm_enabled"
         const val K_DYNAMIC_COLOR = "dynamic_color"
+        const val K_CHART_MEALS = "chart_show_meals"
+        const val K_CHART_BOLUS = "chart_show_bolus"
+        const val K_CHART_BASAL = "chart_show_basal"
+        const val K_CHART_BASAL_MODE = "chart_basal_mode"
+        const val K_GLUCOSE_FAB = "glucose_quick_fab"
+        const val K_QUICK_ACTION = "quick_trigger_action"
+        const val K_QUICK_TAP_ALIAS = "quick_tap_launcher"
+        const val K_AUTO_ALERTS = "android_auto_alerts"
+        const val K_AUTO_MEDIA = "android_auto_media_widget"
+        const val K_AUTO_STATUS = "android_auto_status_notif"
     }
 }

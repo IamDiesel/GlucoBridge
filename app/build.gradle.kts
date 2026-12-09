@@ -74,6 +74,10 @@ dependencies {
     // --- Wear OS (Data Layer, Handy-seitiger Push) ---
     implementation(libs.play.services.wearable)
 
+    // --- Android Auto (Car App Library + optionale Media-Kachel) ---
+    implementation(libs.androidx.car.app)
+    implementation(libs.androidx.media)
+
     // --- Tagebuch: Strichcode lesen (Code-Scanner der Play-Dienste, ohne Kamera-Berechtigung) ---
     implementation(libs.play.services.code.scanner)
 

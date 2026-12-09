@@ -23,6 +23,25 @@ enum class WearHistoryMode { FULL, RECENT }
  *  Zielbereichs / bei schnellem Trend, sonst darf das System buendeln (kann spuerbar verzoegern). */
 enum class WearUrgency { ALWAYS, OUT_OF_RANGE }
 
+/** Zielaktion fuer Power-Taste (Assistent), Pixel Quick Tap, App-Shortcuts & Quick-Settings-Kachel. */
+enum class QuickLaunchAction(val label: String) {
+    PICKER("Schnellauswahl-Menü"),
+    PHOTO("Foto / Kamera"),
+    BARCODE("Strichcode scannen"),
+    MEAL("Mahlzeit eintragen"),
+    FAVORITE("Gericht / Favorit wählen"),
+    BOLUS("Bolus eintragen"),
+    BASAL("Basal eintragen")
+}
+
+/** Darstellungsart fuer Basisinsulin im Glukose-Diagramm. */
+enum class BasalChartMode(val label: String) {
+    OFF("Aus"),
+    ACTIVITY_RATE("Wirkrate (IE/h)"),
+    MARKER_ONLY("Nur Marker"),
+    REMAINING_DEPOT("Rest-Depot (IE)")
+}
+
 /** Nutzer-Einstellungen (FR-P1/P4/G4/G6). */
 data class Settings(
     val pollIntervalMin: Int = 3,
@@ -104,7 +123,18 @@ data class Settings(
     /** Alarm, wenn in riskanter Lage (fallend, Tief-Grenze in Reichweite) keine Werte mehr kommen. */
     val gapAlarmEnabled: Boolean = true,
     /** Systemfarben (Material You) statt festem Petrol-Schema verwenden (Android 12+). */
-    val dynamicColor: Boolean = false
+    val dynamicColor: Boolean = false,
+    // ===== DIAGRAMM-MARKEN, SCHNELLEINGABE & ANDROID AUTO =====
+    val chartShowMeals: Boolean = true,
+    val chartShowBolus: Boolean = true,
+    val chartShowBasal: Boolean = true,
+    val chartBasalMode: BasalChartMode = BasalChartMode.ACTIVITY_RATE,
+    val glucoseQuickFab: Boolean = true,
+    val quickTriggerAction: QuickLaunchAction = QuickLaunchAction.PICKER,
+    val quickTapLauncherEnabled: Boolean = false,
+    val androidAutoAlerts: Boolean = true,
+    val androidAutoMediaWidget: Boolean = false,
+    val androidAutoStatusNotification: Boolean = true
 )
 
 /**

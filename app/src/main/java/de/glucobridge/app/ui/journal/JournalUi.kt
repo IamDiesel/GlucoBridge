@@ -6,6 +6,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -13,6 +15,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
@@ -126,27 +129,88 @@ internal fun NumberField(
     )
 }
 
-/** Zeit eines Eintrags: Datum und Uhrzeit antippbar, dazu Schnellwahl. */
+/** Zeit eines Eintrags: klare Schnellwahl-Chips + beschriftete Felder fuer Datum und Uhrzeit. */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-internal fun TimeRow(time: Long, onChange: (Long) -> Unit) {
+internal fun TimeRow(
+    time: Long,
+    isNow: Boolean = false,
+    onSelectNow: (() -> Unit)? = null,
+    onChange: (Long) -> Unit
+) {
     val context = LocalContext.current
     val cal = Calendar.getInstance().apply { timeInMillis = time }
-    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        FilterChip(selected = false, onClick = {
-            DatePickerDialog(context, { _, y, m, d ->
-                onChange(Calendar.getInstance().apply { timeInMillis = time; set(y, m, d) }.timeInMillis)
-            }, cal.get(Calendar.YEAR), cal.get(Calendar.MONTH), cal.get(Calendar.DAY_OF_MONTH)).show()
-        }, label = { Text(dayLabel(time)) })
-        FilterChip(selected = false, onClick = {
-            TimePickerDialog(context, { _, h, min ->
-                onChange(Calendar.getInstance().apply {
-                    timeInMillis = time; set(Calendar.HOUR_OF_DAY, h); set(Calendar.MINUTE, min); set(Calendar.SECOND, 0)
-                }.timeInMillis)
-            }, cal.get(Calendar.HOUR_OF_DAY), cal.get(Calendar.MINUTE), true).show()
-        }, label = { Text(clock(time)) })
-        FilterChip(selected = false, onClick = { onChange(System.currentTimeMillis()) }, label = { Text("jetzt") })
-        FilterChip(selected = false, onClick = { onChange(System.currentTimeMillis() - 15 * 60_000L) }, label = { Text("vor 15 min") })
-        FilterChip(selected = false, onClick = { onChange(System.currentTimeMillis() - 30 * 60_000L) }, label = { Text("vor 30 min") })
+    val nowMs = System.currentTimeMillis()
+    val diffMin = ((nowMs - time) / 60_000L).toInt()
+    val nowSelected = isNow || kotlin.math.abs(nowMs - time) < 90_000L
+    val muted = MaterialTheme.colorScheme.onSurfaceVariant
+    val small = MaterialTheme.typography.labelSmall
+
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+        shape = RoundedCornerShape(14.dp),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                FilterChip(
+                    selected = nowSelected,
+                    onClick = { if (onSelectNow != null) onSelectNow() else onChange(System.currentTimeMillis()) },
+                    label = { Text("Jetzt") }
+                )
+                FilterChip(
+                    selected = !nowSelected && diffMin in 12..18,
+                    onClick = { onChange(System.currentTimeMillis() - 15 * 60_000L) },
+                    label = { Text("vor 15 min") }
+                )
+                FilterChip(
+                    selected = !nowSelected && diffMin in 27..33,
+                    onClick = { onChange(System.currentTimeMillis() - 30 * 60_000L) },
+                    label = { Text("vor 30 min") }
+                )
+                FilterChip(
+                    selected = !nowSelected && diffMin in 55..65,
+                    onClick = { onChange(System.currentTimeMillis() - 60 * 60_000L) },
+                    label = { Text("vor 1 h") }
+                )
+            }
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Surface(
+                    onClick = {
+                        DatePickerDialog(context, { _, y, m, d ->
+                            onChange(Calendar.getInstance().apply { timeInMillis = time; set(y, m, d) }.timeInMillis)
+                        }, cal.get(Calendar.YEAR), cal.get(Calendar.MONTH), cal.get(Calendar.DAY_OF_MONTH)).show()
+                    },
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                        Text("Datum", style = small, color = muted)
+                        Text(dayLabel(time), style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                    }
+                }
+                Surface(
+                    onClick = {
+                        TimePickerDialog(context, { _, h, min ->
+                            onChange(Calendar.getInstance().apply {
+                                timeInMillis = time; set(Calendar.HOUR_OF_DAY, h); set(Calendar.MINUTE, min); set(Calendar.SECOND, 0)
+                            }.timeInMillis)
+                        }, cal.get(Calendar.HOUR_OF_DAY), cal.get(Calendar.MINUTE), true).show()
+                    },
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                        Text("Uhrzeit", style = small, color = muted)
+                        Text("${clock(time)} Uhr", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                    }
+                }
+            }
+        }
     }
 }
 

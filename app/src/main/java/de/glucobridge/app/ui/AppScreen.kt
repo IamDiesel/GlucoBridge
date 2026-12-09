@@ -8,6 +8,7 @@ import android.os.Build
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -23,46 +24,129 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
-import de.glucobridge.app.R
-import androidx.compose.ui.unit.sp
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import de.glucobridge.app.R
+import de.glucobridge.app.quick.QuickActionSheet
 import de.glucobridge.app.service.GlucoseMonitorService
+import de.glucobridge.app.ui.journal.DoseSheet
+import de.glucobridge.app.ui.journal.Editing
+import de.glucobridge.app.ui.journal.FavoritePicker
 import de.glucobridge.app.ui.journal.JournalScreen
 import de.glucobridge.app.ui.journal.JournalViewModel
 import de.glucobridge.app.ui.journal.journalHeaderColor
+import de.glucobridge.domain.BasalChartMode
 import de.glucobridge.domain.GlucoseState
+import de.glucobridge.domain.InsulinDose
+import de.glucobridge.domain.InsulinKind
+import de.glucobridge.domain.QuickLaunchAction
 
 /**
  * Wurzel-Screen. Zwei getrennte Bereiche, umgeschaltet ueber die untere Leiste:
- *  - Glukose: Hauptansicht wie bisher, Einstellungen ueber die TopAppBar.
- *  - Tagebuch: Mahlzeiten, Insulin, Lebensmittel - eigener Bereich mit eigenen Einstellungen,
- *    farblich abgesetzt (siehe ui/journal).
+ *  - Glukose: Hauptansicht mit optionalem Schnelleingabe-Menue neben dem Wert, Einstellungen ueber TopAppBar.
+ *  - Tagebuch: Mahlzeiten, Insulin, Lebensmittel - eigener Bereich (siehe ui/journal).
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun AppScreen(vm: GlucoseViewModel, journalVm: JournalViewModel) {
+fun AppScreen(
+    vm: GlucoseViewModel,
+    journalVm: JournalViewModel,
+    quickEvent: Pair<Int, QuickLaunchAction>? = null,
+    onConsumeQuickEvent: (Int) -> Unit = {}
+) {
     val state by vm.state.collectAsStateWithLifecycle()
-    // Nur fuer die Marken im Glukose-Diagramm (Mahlzeiten, Insulin) - abschaltbar in den Tagebuch-Einstellungen.
+    val settings by vm.settings.collectAsStateWithLifecycle()
     val journal by journalVm.journal.collectAsStateWithLifecycle()
     var showSettings by rememberSaveable { mutableStateOf(false) }
     // 0 = Glukose, 1 = Tagebuch
     var area by rememberSaveable { mutableStateOf(0) }
 
-    // Nur ein ECHTER Logout fuehrt zurueck zum Login. Transiente Loading/Error-Zustaende
-    // (z. B. waehrend eines Abrufs) lassen die Settings-Seite unberuehrt.
+    // Schnelleingabe-Zustaende fuer Schnellzugriff-Button & System-Gesten (Power-Taste / Quick Tap / Shortcuts / Tile)
+    var showQuickPickerSheet by remember { mutableStateOf(false) }
+    var quickFavoritePicker by remember { mutableStateOf(false) }
+    var quickDoseEdit by remember { mutableStateOf<Editing.DoseEdit?>(null) }
+    var focusNewTabSeq by remember { mutableIntStateOf(0) }
+    var triggerPhotoSeq by remember { mutableIntStateOf(0) }
+    var triggerScanSeq by remember { mutableIntStateOf(0) }
+
     val loggedOut = state is GlucoseState.LoggedOut
     BackgroundServiceController(vm)
-    LaunchedEffect(loggedOut) { if (loggedOut) { showSettings = false; area = 0 } }
+    LaunchedEffect(loggedOut) {
+        if (loggedOut) {
+            showSettings = false
+            area = 0
+            showQuickPickerSheet = false
+            quickFavoritePicker = false
+            quickDoseEdit = null
+        }
+    }
+
+    fun executeQuickAction(action: QuickLaunchAction) {
+        showQuickPickerSheet = false
+        if (loggedOut) return
+        when (action) {
+            QuickLaunchAction.PICKER -> showQuickPickerSheet = true
+            QuickLaunchAction.PHOTO -> {
+                showSettings = false
+                journalVm.clearMealEdit()
+                journalVm.resetFreshDraft(discardPhotos = false)
+                area = 1
+                focusNewTabSeq++
+                triggerPhotoSeq++
+            }
+            QuickLaunchAction.BARCODE -> {
+                showSettings = false
+                journalVm.clearMealEdit()
+                journalVm.resetFreshDraft(discardPhotos = false)
+                area = 1
+                focusNewTabSeq++
+                triggerScanSeq++
+            }
+            QuickLaunchAction.MEAL -> {
+                showSettings = false
+                journalVm.clearMealEdit()
+                area = 1
+                focusNewTabSeq++
+            }
+            QuickLaunchAction.FAVORITE -> {
+                quickFavoritePicker = true
+            }
+            QuickLaunchAction.BOLUS -> {
+                quickDoseEdit = Editing.DoseEdit(
+                    InsulinDose(journalVm.newId(), System.currentTimeMillis(), 0.0, InsulinKind.BOLUS),
+                    isNew = true
+                )
+            }
+            QuickLaunchAction.BASAL -> {
+                quickDoseEdit = Editing.DoseEdit(
+                    InsulinDose(journalVm.newId(), System.currentTimeMillis(), 0.0, InsulinKind.BASAL),
+                    isNew = true
+                )
+            }
+        }
+    }
+
+    LaunchedEffect(quickEvent, loggedOut) {
+        val ev = quickEvent ?: return@LaunchedEffect
+        if (!loggedOut) {
+            onConsumeQuickEvent(ev.first)
+            executeQuickAction(ev.second)
+        }
+    }
+
     val inJournal = area == 1 && !showSettings && !loggedOut
     BackHandler(enabled = showSettings) { showSettings = false }
     BackHandler(enabled = inJournal) { area = 0 }
+
+    val showAnyChartMark = settings.chartShowMeals || settings.chartShowBolus || settings.chartBasalMode != BasalChartMode.OFF
 
     Scaffold(
         modifier = Modifier.fillMaxSize(),
@@ -80,7 +164,6 @@ fun AppScreen(vm: GlucoseViewModel, journalVm: JournalViewModel) {
                         }
                     },
                     actions = {
-                        // Das Zahnrad gehoert zum Glukose-Teil; das Tagebuch hat seinen eigenen Reiter "Einstellungen".
                         if (!showSettings && !inJournal) IconButton(onClick = { showSettings = true }) {
                             Icon(painterResource(R.drawable.ic_settings), contentDescription = "Einstellungen")
                         }
@@ -105,13 +188,59 @@ fun AppScreen(vm: GlucoseViewModel, journalVm: JournalViewModel) {
             }
         }
     ) { padding ->
-        if (showSettings && !loggedOut) {
-            SettingsScreen(vm, Modifier.padding(padding))
-        } else if (inJournal) {
-            JournalScreen(journalVm, Modifier.padding(padding))
-        } else {
-            GlucoseScreen(vm, Modifier.padding(padding), journal?.takeIf { it.therapy.showInChart })
+        Box(Modifier.fillMaxSize().padding(padding)) {
+            if (showSettings && !loggedOut) {
+                SettingsScreen(vm, Modifier.fillMaxSize())
+            } else if (inJournal) {
+                JournalScreen(
+                    vm = journalVm,
+                    modifier = Modifier.fillMaxSize(),
+                    focusNewTabSeq = focusNewTabSeq,
+                    triggerPhotoSeq = triggerPhotoSeq,
+                    triggerScanSeq = triggerScanSeq,
+                    onPhotoTriggered = { triggerPhotoSeq = 0 },
+                    onScanTriggered = { triggerScanSeq = 0 }
+                )
+            } else {
+                GlucoseScreen(
+                    vm = vm,
+                    modifier = Modifier.fillMaxSize(),
+                    journal = journal?.takeIf { showAnyChartMark },
+                    onQuickAction = if (settings.glucoseQuickFab) ({ executeQuickAction(it) }) else null
+                )
+            }
         }
+    }
+
+    if (showQuickPickerSheet) {
+        QuickActionSheet(
+            onSelect = { executeQuickAction(it) },
+            onDismiss = { showQuickPickerSheet = false }
+        )
+    }
+
+    val j = journal
+    if (quickFavoritePicker && j != null) {
+        FavoritePicker(
+            journal = j,
+            initialOnlyFavorites = false,
+            onPick = { picked ->
+                quickFavoritePicker = false
+                showSettings = false
+                journalVm.clearMealEdit()
+                journalVm.freshDraft.applyPicked(picked)
+                journalVm.freshDraft.step = 0
+                journalVm.freshDraft.sheet = true
+                area = 1
+                focusNewTabSeq++
+            },
+            onDismiss = { quickFavoritePicker = false }
+        )
+    }
+
+    val doseEdit = quickDoseEdit
+    if (doseEdit != null && j != null) {
+        DoseSheet(journalVm, j, doseEdit) { quickDoseEdit = null }
     }
 }
 

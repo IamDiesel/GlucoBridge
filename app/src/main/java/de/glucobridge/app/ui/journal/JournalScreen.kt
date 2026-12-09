@@ -83,13 +83,30 @@ import kotlin.math.roundToInt
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun JournalScreen(vm: JournalViewModel, modifier: Modifier = Modifier) {
+fun JournalScreen(
+    vm: JournalViewModel,
+    modifier: Modifier = Modifier,
+    focusNewTabSeq: Int = 0,
+    triggerPhotoSeq: Int = 0,
+    triggerScanSeq: Int = 0,
+    onPhotoTriggered: () -> Unit = {},
+    onScanTriggered: () -> Unit = {}
+) {
     val journal by vm.journal.collectAsStateWithLifecycle()
     var tab by rememberSaveable { mutableStateOf(0) }
     var templateEdit by remember { mutableStateOf<Editing.TemplateEdit?>(null) }
     var doseEdit by remember { mutableStateOf<Editing.DoseEdit?>(null) }
     var detailMeal by remember { mutableStateOf<Meal?>(null) }
     val j = journal
+
+    LaunchedEffect(focusNewTabSeq) {
+        if (focusNewTabSeq > 0) {
+            templateEdit = null
+            doseEdit = null
+            detailMeal = null
+            tab = 0
+        }
+    }
 
     fun open(e: Editing) {
         when (e) {
@@ -132,6 +149,10 @@ fun JournalScreen(vm: JournalViewModel, modifier: Modifier = Modifier) {
                         NewTab(
                             vm, j, draft,
                             isExternal = external,
+                            triggerPhotoSeq = triggerPhotoSeq,
+                            triggerScanSeq = triggerScanSeq,
+                            onPhotoTriggered = onPhotoTriggered,
+                            onScanTriggered = onScanTriggered,
                             onSaved = {
                                 if (external) vm.clearMealEdit() else vm.resetFreshDraft()
                                 tab = 1
@@ -750,7 +771,23 @@ private fun TherapyTab(vm: JournalViewModel, j: Journal) {
 
         SectionTitle("Basalinsulin")
         var basalName by remember { mutableStateOf(t.basalName) }
+        var basalDurInput by remember { mutableStateOf<Double?>(t.basalDurationHours?.toDouble()) }
         OutlinedTextField(value = basalName, onValueChange = { basalName = it; vm.updateTherapy { s -> s.copy(basalName = it) } }, singleLine = true, modifier = Modifier.fillMaxWidth(), label = { Text("Name") })
+        NumberField(
+            "Wirkdauer (Standard ${t.effectiveBasalDurationHours()} h)",
+            basalDurInput,
+            { v ->
+                basalDurInput = v
+                vm.updateTherapy { s ->
+                    s.copy(basalDurationHours = v?.toInt()?.takeIf { it in 8..72 })
+                }
+            },
+            Modifier.fillMaxWidth(),
+            "Stunden, leer = Standard"
+        )
+        if (basalDurInput != null && (basalDurInput!! < 8.0 || basalDurInput!! > 72.0)) {
+            Text("Gültig zwischen 8 und 72 Stunden (Standard für ${t.basalName.ifBlank { "Basal" }}: ${de.glucobridge.domain.defaultBasalDurationHours(t.basalName)} h).", style = small, color = MaterialTheme.colorScheme.error)
+        }
         NumberField("Übliche Dosis morgens", t.basalMorning, { v -> vm.updateTherapy { it.copy(basalMorning = v) } }, Modifier.fillMaxWidth(), "IE, leer = keine")
         NumberField("Übliche Dosis abends", t.basalEvening, { v -> vm.updateTherapy { it.copy(basalEvening = v) } }, Modifier.fillMaxWidth(), "IE, leer = keine")
         Text("Die üblichen Dosen erscheinen beim Eintragen als Schnellwahl.", style = small, color = muted)

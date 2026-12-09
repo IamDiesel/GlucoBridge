@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="quick_photo"
+        android:enabled="true"
+        android:icon="@drawable/ic_nav_journal"
+        android:shortcutShortLabel="@string/shortcut_photo"
+        android:shortcutLongLabel="@string/shortcut_photo_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="de.glucobridge.app"
+            android:targetClass="de.glucobridge.app.MainActivity">
+            <extra android:name="de.glucobridge.app.extra.QUICK_ACTION" android:value="PHOTO" />
+        </intent>
+    </shortcut>
+    <shortcut
+        android:shortcutId="quick_barcode"
+        android:enabled="true"
+        android:icon="@drawable/ic_nav_journal"
+        android:shortcutShortLabel="@string/shortcut_barcode"
+        android:shortcutLongLabel="@string/shortcut_barcode_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="de.glucobridge.app"
+            android:targetClass="de.glucobridge.app.MainActivity">
+            <extra android:name="de.glucobridge.app.extra.QUICK_ACTION" android:value="BARCODE" />
+        </intent>
+    </shortcut>
+    <shortcut
+        android:shortcutId="quick_bolus"
+        android:enabled="true"
+        android:icon="@drawable/ic_stat_glucose"
+        android:shortcutShortLabel="@string/shortcut_bolus"
+        android:shortcutLongLabel="@string/shortcut_bolus_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="de.glucobridge.app"
+            android:targetClass="de.glucobridge.app.MainActivity">
+            <extra android:name="de.glucobridge.app.extra.QUICK_ACTION" android:value="BOLUS" />
+        </intent>
+    </shortcut>
+    <shortcut
+        android:shortcutId="quick_meal"
+        android:enabled="true"
+        android:icon="@drawable/ic_nav_journal"
+        android:shortcutShortLabel="@string/shortcut_meal"
+        android:shortcutLongLabel="@string/shortcut_meal_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="de.glucobridge.app"
+            android:targetClass="de.glucobridge.app.MainActivity">
+            <extra android:name="de.glucobridge.app.extra.QUICK_ACTION" android:value="MEAL" />
+        </intent>
+    </shortcut>
+</shortcuts>

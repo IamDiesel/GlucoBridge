@@ -54,6 +54,8 @@ import de.glucobridge.domain.PhotoResult
 internal fun PhotoBar(
     vm: JournalViewModel,
     mealId: String,
+    triggerCameraSeq: Int = 0,
+    onCameraTriggered: () -> Unit = {},
     onFound: (PhotoResult, String?) -> Unit,
     entries: @Composable (photoLabel: String, busy: Boolean, takePhoto: () -> Unit) -> Unit
 ) {
@@ -93,6 +95,13 @@ internal fun PhotoBar(
         localError = null
         appendNext = addAnother
         gallery.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+    }
+
+    LaunchedEffect(triggerCameraSeq) {
+        if (triggerCameraSeq > 0) {
+            onCameraTriggered()
+            launchCamera(pictures.isNotEmpty() && pictures.size < MealPhotos.MAX_PHOTOS)
+        }
     }
 
     val activeForThis = ui.mealId == mealId
