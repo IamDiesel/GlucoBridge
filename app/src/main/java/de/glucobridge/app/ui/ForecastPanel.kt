@@ -4,7 +4,9 @@ import android.graphics.Paint
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -15,6 +17,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
@@ -40,16 +43,11 @@ import kotlin.math.ceil
 
 private val PANEL_LEFT = 40.dp
 private val PANEL_RIGHT = 48.dp
-private const val PANEL_PAST_MS = 30L * 60_000L
-private const val PANEL_FUTURE_MS = 17L * 60_000L
 
 /**
- * Eigener Ausschnitt fuer die Vorschau (Hochformat): die Live-Werte der letzten 30 Minuten, auf denen
- * die Schaetzung beruht, und der Faecher fuer 5/10/15 Minuten mit beschrifteten Punkten. Tippen oder
- * Ziehen setzt einen Cursor - auf die gemessenen Werte ebenso wie auf die Vorschau-Punkte.
- * [history] ist bereinigt; [replaced] sind die gemessenen Werte, die dabei ersetzt wurden (Sensorstoerung) -
- * sie bleiben als hohle Punkte sichtbar. [nowMs] ist gesetzt, solange keine neuen Werte kommen: dann
- * markiert eine Linie, wo "jetzt" im Faecher liegt.
+ * Eigener Ausschnitt fuer die Vorschau (Hochformat): die Live-Werte der letzten 30–60 Minuten, auf denen
+ * die Schaetzung beruht, und der Faecher fuer die gewaehlte Vorhersagedauer (15 / 30 / 60 min) mit beschrifteten Punkten.
+ * Tippen oder Ziehen setzt einen Cursor - auf die gemessenen Werte ebenso wie auf die Vorschau-Punkte.
  */
 @Composable
 internal fun ForecastPanel(
@@ -61,24 +59,39 @@ internal fun ForecastPanel(
     nowMs: Long? = null
 ) {
     val unit = settings.unit
-    val mins = TrendConfig.FORECAST_MINUTES
-    val tStart = fc.anchorTs - PANEL_PAST_MS
-    val tEnd = fc.anchorTs + PANEL_FUTURE_MS
+    val horizon = fc.horizonMinutes
+    val mins = fc.stepMinutes
+    val sMid = fc.stepMid
+    val sLo = fc.stepLo
+    val sHi = fc.stepHi
+    val sEx = fc.stepExtreme
+    val pastMin = when {
+        horizon >= 45 -> 60L
+        horizon >= 22 -> 40L
+        else -> 30L
+    }
+    val futureMin = when {
+        horizon >= 45 -> 66L
+        horizon >= 22 -> 34L
+        else -> 17L
+    }
+    val tStart = fc.anchorTs - pastMin * 60_000L
+    val tEnd = fc.anchorTs + futureMin * 60_000L
     // Live-Werte (Trend != UNKNOWN) des Fensters, aufsteigend; der letzte ist der aktuelle Wert.
-    val live = remember(history, fc.anchorTs) {
+    val live = remember(history, fc.anchorTs, pastMin) {
         history.filter {
             it.trend != Trend.UNKNOWN && it.timestampEpochMillis >= tStart && it.timestampEpochMillis <= fc.anchorTs
         }.sortedBy { it.timestampEpochMillis }
     }
-    // Alle anwaehlbaren Punkte: erst die gemessenen, dann die drei der Vorschau.
-    val pointTimes = remember(live, fc.anchorTs) {
+    // Alle anwaehlbaren Punkte: erst die gemessenen, dann die der Vorschau.
+    val pointTimes = remember(live, fc.anchorTs, mins) {
         LongArray(live.size + mins.size) { i ->
             if (i < live.size) live[i].timestampEpochMillis else fc.anchorTs + mins[i - live.size] * 60_000L
         }
     }
-    var sel by remember(fc.anchorTs) { mutableStateOf<Int?>(null) }
+    var sel by remember(fc.anchorTs, horizon) { mutableStateOf<Int?>(null) }
     // Gemessene, aber ersetzte Werte im Ausschnitt.
-    val ghosts = remember(replaced, fc.anchorTs) {
+    val ghosts = remember(replaced, fc.anchorTs, pastMin) {
         replaced.filter { it.timestampEpochMillis >= tStart && it.timestampEpochMillis < fc.anchorTs }
     }
     val errorColor = MaterialTheme.colorScheme.error
@@ -98,22 +111,29 @@ internal fun ForecastPanel(
             "${fmtTime(live[s].timestampEpochMillis)} · gemessen ${formatGlucose(live[s].valueMgDl, unit)} ${unitLabel(unit)}"
         else -> {
             val k = (s - live.size).coerceIn(0, mins.size - 1)
-            val ex = fc.extreme
-            "in ${mins[k]} min: wahrscheinlich ${formatGlucose(fc.mid[k], unit)}, üblich " +
-                "${formatGlucose(fc.lo[k], unit)}–${formatGlucose(fc.hi[k], unit)}" +
-                (if (ex != null) ", extrem ${formatGlucose(ex[k], unit)}" else "")
+            "in ${mins[k]} min: wahrscheinlich ${formatGlucose(sMid[k], unit)}, üblich " +
+                "${formatGlucose(sLo[k], unit)}–${formatGlucose(sHi[k], unit)}" +
+                (if (sEx != null && k in sEx.indices) ", extrem ${formatGlucose(sEx[k], unit)}" else "")
         }
     }
 
     Column(modifier) {
-        Text("Vorschau", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
-        Text(info, style = MaterialTheme.typography.bodySmall, color = muted)
-        fc.contextNote?.let { note ->
-            Text("Kontext: $note", style = MaterialTheme.typography.bodySmall, color = muted)
+        if (s == null) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("Vorschau ($horizon min)", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                Text("Tippen/Ziehen = Werte", style = MaterialTheme.typography.bodySmall, color = muted)
+            }
+        } else {
+            Text("Vorschau ($horizon min)", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+            Text(info, style = MaterialTheme.typography.bodySmall, color = onSurface)
         }
-        Spacer(Modifier.height(4.dp))
+        Spacer(Modifier.height(2.dp))
         Canvas(
-            modifier = Modifier.fillMaxWidth().height(210.dp)
+            modifier = Modifier.fillMaxWidth().height(158.dp)
                 .pointerInput(pointTimes) {
                     detectTapGestures { pos ->
                         val hit = nearestPoint(pos.x, size.width.toFloat(), PANEL_LEFT.toPx(), PANEL_RIGHT.toPx(), pointTimes, tStart, tEnd)
@@ -140,8 +160,8 @@ internal fun ForecastPanel(
             if (plotW <= 0f || plotH <= 0f) return@Canvas
 
             // Wertebereich: gemessene Werte, Faecher und Extremlinie.
-            var minV = minOf(fc.anchorValue, fc.lo.min(), fc.extreme?.min() ?: Int.MAX_VALUE)
-            var maxV = maxOf(fc.anchorValue, fc.hi.max())
+            var minV = minOf(fc.anchorValue, sLo.min(), sEx?.min() ?: Int.MAX_VALUE)
+            var maxV = maxOf(fc.anchorValue, sHi.max())
             for (r in live) {
                 minV = minOf(minV, r.valueMgDl)
                 maxV = maxOf(maxV, r.valueMgDl)
@@ -211,7 +231,12 @@ internal fun ForecastPanel(
             val ay = y(fc.anchorValue.toFloat())
             drawLine(gridColor.copy(alpha = 0.35f), Offset(ax, top), Offset(ax, bottom), 1.5f)
             drawLine(gridColor, Offset(left, bottom), Offset(left + plotW, bottom), 1.5f)
-            for (m in listOf(-30, -20, -10, 0, 5, 10, 15)) {
+            val axisTicks = when {
+                horizon >= 45 -> listOf(-60, -30, 0, 15, 30, 45, 60)
+                horizon >= 22 -> listOf(-40, -20, 0, 10, 20, 30)
+                else -> listOf(-30, -20, -10, 0, 5, 10, 15)
+            }
+            for (m in axisTicks) {
                 val tx = x(fc.anchorTs + m * 60_000L)
                 val text = when {
                     m == 0 -> if (nowMs == null) "jetzt" else "letzter"
@@ -258,50 +283,55 @@ internal fun ForecastPanel(
             val fx = FloatArray(mins.size) { x(fc.anchorTs + mins[it] * 60_000L) }
             val fan = Path().apply {
                 moveTo(ax, ay)
-                for (k in mins.indices) lineTo(fx[k], y(fc.hi[k].toFloat()))
-                for (k in mins.indices.reversed()) lineTo(fx[k], y(fc.lo[k].toFloat()))
+                for (k in mins.indices) lineTo(fx[k], y(sHi[k].toFloat()))
+                for (k in mins.indices.reversed()) lineTo(fx[k], y(sLo[k].toFloat()))
                 close()
             }
             drawPath(fan, accent.copy(alpha = 0.20f))
             val edge = Stroke(width = 2f, cap = StrokeCap.Round, join = StrokeJoin.Round)
             val hiEdge = Path().apply {
                 moveTo(ax, ay)
-                for (k in mins.indices) lineTo(fx[k], y(fc.hi[k].toFloat()))
+                for (k in mins.indices) lineTo(fx[k], y(sHi[k].toFloat()))
             }
             val loEdge = Path().apply {
                 moveTo(ax, ay)
-                for (k in mins.indices) lineTo(fx[k], y(fc.lo[k].toFloat()))
+                for (k in mins.indices) lineTo(fx[k], y(sLo[k].toFloat()))
             }
             drawPath(hiEdge, accent.copy(alpha = 0.6f), style = edge)
             drawPath(loEdge, accent.copy(alpha = 0.6f), style = edge)
-            // Extremlinie (nur bei fallendem Pfeil).
-            val ex = fc.extreme
-            if (ex != null) {
+            // Extremlinie (nur bei fallendem Pfeil / Sport+IOB).
+            if (sEx != null && sEx.size == mins.size) {
                 val exPath = Path().apply {
                     moveTo(ax, ay)
-                    for (k in mins.indices) lineTo(fx[k], y(ex[k].toFloat()))
+                    for (k in mins.indices) lineTo(fx[k], y(sEx[k].toFloat()))
                 }
                 drawPath(
                     exPath, lowColor,
                     style = Stroke(width = 3f, cap = StrokeCap.Round, pathEffect = PathEffect.dashPathEffect(floatArrayOf(3f, 9f), 0f))
                 )
-                for (k in mins.indices) drawCircle(lowColor, 3.5f, Offset(fx[k], y(ex[k].toFloat())))
+                for (k in mins.indices) drawCircle(lowColor, 3.5f, Offset(fx[k], y(sEx[k].toFloat())))
             }
             // Wahrscheinlicher Verlauf: gestrichelt, Punkte mit Zahl.
             val mid = Path().apply {
                 moveTo(ax, ay)
-                for (k in mins.indices) lineTo(fx[k], y(fc.mid[k].toFloat()))
+                for (k in mins.indices) lineTo(fx[k], y(sMid[k].toFloat()))
             }
             drawPath(
                 mid, onSurface,
                 style = Stroke(width = 3.5f, cap = StrokeCap.Round, pathEffect = PathEffect.dashPathEffect(floatArrayOf(12f, 9f), 0f))
             )
+            val inlineLabels = when {
+                horizon >= 45 -> setOf(15, 30)
+                horizon >= 22 -> setOf(15)
+                else -> setOf(5, 10)
+            }
             for (k in mins.indices) {
-                val c = Offset(fx[k], y(fc.mid[k].toFloat()))
+                val c = Offset(fx[k], y(sMid[k].toFloat()))
                 drawCircle(surface, 8f, c)
                 drawCircle(onSurface, 5.5f, c)
-                // 5 und 10 min: Zahl ueber dem Punkt. 15 min steht rechts neben dem Punkt (siehe unten).
-                if (k < mins.size - 1) canvas.drawText(formatGlucose(fc.mid[k], unit), c.x, c.y - 12f, valuePaint)
+                if (mins[k] in inlineLabels && k < mins.size - 1) {
+                    canvas.drawText(formatGlucose(sMid[k], unit), c.x, c.y - 12f, valuePaint)
+                }
             }
             // Aktueller Wert: Punkt mit Hof und Zahl.
             drawCircle(accent.copy(alpha = 0.25f), 16f, Offset(ax, ay))
@@ -309,13 +339,15 @@ internal fun ForecastPanel(
             drawCircle(accent, 6.5f, Offset(ax, ay))
             canvas.drawText(formatGlucose(fc.anchorValue, unit), ax, ay - 14f, valuePaint)
 
-            // Rechts neben den 15-Minuten-Punkten: oberer Rand, Mitte, unterer Rand, Extremwert.
+            // Rechts neben den End-Punkten: oberer Rand, Mitte, unterer Rand, Extremwert.
             val last = mins.size - 1
             val labels = ArrayList<Triple<Float, String, Int>>()
-            labels.add(Triple(y(fc.hi[last].toFloat()), formatGlucose(fc.hi[last], unit), muted.toArgb()))
-            labels.add(Triple(y(fc.mid[last].toFloat()), formatGlucose(fc.mid[last], unit), onSurface.toArgb()))
-            labels.add(Triple(y(fc.lo[last].toFloat()), formatGlucose(fc.lo[last], unit), muted.toArgb()))
-            if (ex != null) labels.add(Triple(y(ex[last].toFloat()), formatGlucose(ex[last], unit), lowColor.toArgb()))
+            labels.add(Triple(y(sHi[last].toFloat()), formatGlucose(sHi[last], unit), muted.toArgb()))
+            labels.add(Triple(y(sMid[last].toFloat()), formatGlucose(sMid[last], unit), onSurface.toArgb()))
+            labels.add(Triple(y(sLo[last].toFloat()), formatGlucose(sLo[last], unit), muted.toArgb()))
+            if (sEx != null && sEx.size == mins.size) {
+                labels.add(Triple(y(sEx[last].toFloat()), formatGlucose(sEx[last], unit), lowColor.toArgb()))
+            }
             labels.sortBy { it.first }
             val gap = sidePaint.textSize + 3f
             val ys = FloatArray(labels.size) { labels[it].first }
@@ -331,10 +363,38 @@ internal fun ForecastPanel(
             if (s != null && s in pointTimes.indices) {
                 val cx = x(pointTimes[s])
                 val cy = if (s < live.size) y(live[s].valueMgDl.toFloat())
-                else y(fc.mid[(s - live.size).coerceIn(0, last)].toFloat())
+                else y(sMid[(s - live.size).coerceIn(0, last)].toFloat())
                 drawLine(onSurface.copy(alpha = 0.5f), Offset(cx, top), Offset(cx, bottom), 1.5f)
                 drawCircle(onSurface, 11f, Offset(cx, cy), style = Stroke(width = 2.5f))
             }
+        }
+        val lowLimit = if (settings.alarmLowEnabled) settings.alarmLowMgDl else settings.target.lowMgDl
+        val m30 = fc.mid30
+        val l30 = fc.lo30
+        val m60 = fc.mid60
+        val l60 = fc.lo60
+        val horizonParts = buildList {
+            add("15 min: ${formatGlucose(fc.mid[2], unit)} (${formatGlucose(fc.lo[2], unit)}–${formatGlucose(fc.hi[2], unit)})")
+            if (m30 != null) {
+                val tail30 = if (l30 != null && l30 < m30) " (ab ${formatGlucose(l30, unit)})" else ""
+                add("30 min: ${formatGlucose(m30, unit)}$tail30")
+            }
+            if (m60 != null) {
+                val tail60 = if (l60 != null && l60 < m60) " (ab ${formatGlucose(l60, unit)})" else ""
+                add("60 min: ${formatGlucose(m60, unit)}$tail60")
+            }
+        }
+        val anyLowWarn = (l30 != null && l30 <= lowLimit) || (l60 != null && l60 <= lowLimit)
+        Text(
+            horizonParts.joinToString(" · "),
+            style = MaterialTheme.typography.bodySmall,
+            color = if (anyLowWarn) lowColor else muted
+        )
+        fc.contextNote?.let { note ->
+            Text("Kontext: $note", style = MaterialTheme.typography.bodySmall, color = muted)
+        }
+        fc.regimeSummary?.let { summary ->
+            Text(summary, style = MaterialTheme.typography.bodySmall, color = muted)
         }
         if (ghosts.isNotEmpty()) {
             Text(

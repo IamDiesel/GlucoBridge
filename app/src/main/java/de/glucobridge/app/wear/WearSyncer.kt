@@ -51,7 +51,7 @@ class WearSyncer(
                 // Auch die Vorschau-Schalter gehoeren dazu: ein-/ausschalten soll sofort auf der Uhr ankommen.
                 val configKey = "${se.target.lowMgDl}|${se.target.highMgDl}|${se.unit.name}|" +
                     "${alarmLowFor(se)}|${alarmHighFor(se)}|${se.forecastEnabled && se.forecastOnWatch}|" +
-                    "${se.extremeEnabled}|${se.trendSource.name}"
+                    "${se.extremeEnabled}|${se.trendSource.name}|${se.forecastAlgorithm.name}|${se.forecastHorizonMinutes}"
                 val modeChanged = se.wearMode != lastMode
                 lastMode = se.wearMode
                 val isLow = r.valueMgDl < se.target.lowMgDl
@@ -136,11 +136,14 @@ class WearSyncer(
         val urgent = forceUrgent || se.wearUrgency == WearUrgency.ALWAYS || zone != Zone.IN_RANGE ||
             if (rate != null) abs(rate) >= TrendConfig.QUICK_RATE
             else r.trend == Trend.RISING_QUICK || r.trend == Trend.FALLING_QUICK
-        // Vorschau fuer die Uhr: je 3 Werte (5/10/15 min) fuer Mitte, unteren und oberen Rand, optional
-        // die Extremlinie. Leere Arrays = keine Vorschau (die Uhr loescht dann ihre alte).
+        // Vorschau fuer die Uhr: je 3 Basiswerte (5/10/15 min) fuer Abwaertskompatibilitaet plus
+        // vollstaendige variable Stuetzstellen (15/30/60 min). Leere Arrays = keine Vorschau.
         val fc = content.trend?.forecast?.takeIf { se.forecastOnWatch }
         val fcFan = if (fc == null) IntArray(0) else (fc.mid + fc.lo + fc.hi).toIntArray()
         val fcExtreme = fc?.extreme?.toIntArray() ?: IntArray(0)
+        val fcMinutes = fc?.stepMinutes?.toIntArray() ?: IntArray(0)
+        val fcStepFan = if (fc == null) IntArray(0) else (fc.stepMid + fc.stepLo + fc.stepHi).toIntArray()
+        val fcStepExtreme = fc?.stepExtreme?.toIntArray() ?: IntArray(0)
         runCatching {
             val req = PutDataMapRequest.create(PATH).apply {
                 dataMap.putInt("value", r.valueMgDl)
@@ -160,6 +163,9 @@ class WearSyncer(
                 dataMap.putBoolean("rateWeak", content.trend?.weak == true)
                 dataMap.putLongArray("fcFan", LongArray(fcFan.size) { fcFan[it].toLong() })
                 dataMap.putLongArray("fcExtreme", LongArray(fcExtreme.size) { fcExtreme[it].toLong() })
+                dataMap.putLongArray("fcMinutes", LongArray(fcMinutes.size) { fcMinutes[it].toLong() })
+                dataMap.putLongArray("fcStepFan", LongArray(fcStepFan.size) { fcStepFan[it].toLong() })
+                dataMap.putLongArray("fcStepExtreme", LongArray(fcStepExtreme.size) { fcStepExtreme[it].toLong() })
                 // Nonce -> Bytes aendern sich immer, onDataChanged feuert auch bei gleichem Wert (Cache-Antwort).
                 dataMap.putLong("pushedAt", now)
                 dataMap.putLongArray("histTs", LongArray(hist.size) { hist[it].timestampEpochMillis })

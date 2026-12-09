@@ -42,6 +42,13 @@ enum class BasalChartMode(val label: String) {
     REMAINING_DEPOT("Rest-Depot (IE)")
 }
 
+/** Auswahl des mathematischen Vorhersage-Modells. */
+enum class ForecastAlgorithm(val label: String) {
+    HYBRID("Hybrid (Ridge + k-NN)"),
+    IMM_SLDS("IMM / SLDS (Zustandsraum)"),
+    ENSEMBLE("Kombiniert (Hybrid + IMM)")
+}
+
 /** Nutzer-Einstellungen (FR-P1/P4/G4/G6). */
 data class Settings(
     val pollIntervalMin: Int = 3,
@@ -104,6 +111,10 @@ data class Settings(
     val trendFallStrong: Float = 1.6f,
     /** Vorschau (Faecher fuer 5/10/15 min) berechnen und auf dem Handy zeigen. */
     val forecastEnabled: Boolean = true,
+    /** Verwendetes Vorhersage-Modell (Hybrid, IMM/SLDS oder Ensemble). */
+    val forecastAlgorithm: ForecastAlgorithm = ForecastAlgorithm.HYBRID,
+    /** Gewaehlter Vorhersage-Horizont in Minuten (15, 30 oder 60). */
+    val forecastHorizonMinutes: Int = 15,
     /** Kontext (Bolus-IOB, KH, Sport/Puls von der Uhr) in die Vorschau einbeziehen. */
     val forecastContextEnabled: Boolean = true,
     /** Vorschau auch an die Uhr uebertragen (Uhr-App und Kachel). */

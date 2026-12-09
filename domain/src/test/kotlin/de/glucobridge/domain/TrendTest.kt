@@ -258,4 +258,42 @@ class TrendTest {
         assertNotNull("30-min-Ausblick wird bei Sport+IOB erzeugt", withCtx.mid30)
         assertNull(withoutCtx.contextNote)
     }
+
+    @Test fun hybrid_ridge_handles_partial_journal_and_learns_bolus_activity() {
+        val t0 = 1_000_000_000_000L
+        val n = 3 * 1440
+        val ts = LongArray(n) { t0 + it * min }
+        // 3 Tage: erste 2 Tage ohne Tagebuch, letzter Tag (ab Minute 2880) 6× Bolus (t % 240 == 0) -> Abfall,
+        // und 6× Mahlzeit (t % 240 == 120) -> Anstieg.
+        val values = IntArray(n) { i ->
+            val phase = i % 240
+            when {
+                phase < 40 -> 130
+                phase < 80 -> 130 - (phase - 40)       // Fiasp senkt
+                phase < 120 -> 90 + (phase - 80)       // Ausgleich
+                phase < 160 -> 130 + (phase - 120)     // KH heben
+                else -> 170 - (phase - 160) / 2
+            }
+        }
+        val doses = ArrayList<InsulinDose>()
+        val meals = ArrayList<Meal>()
+        for (cycStart in 2 * 1440 until n step 240) {
+            doses.add(InsulinDose("b$cycStart", t0 + cycStart * min, 5.0, InsulinKind.BOLUS))
+            meals.add(Meal("m$cycStart", t0 + (cycStart + 120) * min, listOf(MealItem.plainCarbs(50.0))))
+        }
+        val journal = Journal(doses = doses, meals = meals)
+        val model = ForecastModel.build(ts, values, ts.last(), journal = journal)
+        assertTrue(model.learned)
+        assertNotNull(model.selfCheck(80, t0))
+        assertNotNull(model.pinball(80, 60, 40))
+
+        val bolusPeakCtx = ForecastContext(bolusIob = 3.5, activeCarbs = 0.0, bolusActivity15Min = 0.9)
+        val carbCtx = ForecastContext(bolusIob = 0.0, activeCarbs = 50.0, bolusActivity15Min = 0.0)
+        val fBolus = model.fan(0.0, 130, 0.0, 130.0, 80, 720, context = bolusPeakCtx)!!
+        val fCarb = model.fan(0.0, 130, 0.0, 130.0, 80, 720, context = carbCtx)!!
+        assertTrue(
+            "Bolus-Wirkrate senkt 15-min-Vorhersage staerker als KH (${fBolus.mid[2]} vs ${fCarb.mid[2]})",
+            fBolus.mid[2] < fCarb.mid[2]
+        )
+    }
 }

@@ -68,19 +68,19 @@ fun GlucoseSparkline(
     // rechten Rand und der Rest gehoert den naechsten 15 Minuten.
     val fc = forecastFor(forecast, times, n)
     // Uhrzeiten fuer den linken und rechten Rand der x-Achse. Rechts endet die Achse mit Vorschau
-    // 15 Minuten nach dem aktuellen Wert, sonst beim aktuellen Wert.
-    val axisTimes = remember(times, fc?.anchorTs) {
+    // am gewaehlten Horizont nach dem aktuellen Wert, sonst beim aktuellen Wert.
+    val axisTimes = remember(times, fc?.anchorTs, fc?.horizonMinutes) {
         if (times.size == n && times[0] > 0L) {
-            val end = if (fc != null) fc.anchorTs + FC_MINUTES[2] * 60_000L else times[n - 1]
+            val end = if (fc != null) fc.anchorTs + fc.horizonMinutes * 60_000L else times[n - 1]
             clockOf(times[0]) to clockOf(end)
         } else null
     }
-    val histFrac = historyFraction(times, n, fc != null)
+    val histFrac = historyFraction(times, n, fc)
 
     Canvas(
         // Diese Flaeche von der System-Zurueck-Geste ausnehmen: waagerechtes Ziehen bewegt hier den
         // Cursor und soll die App nicht schliessen.
-        modifier = modifier.systemGestureExclusion().pointerInput(values, times, histFrac, fc != null) {
+        modifier = modifier.systemGestureExclusion().pointerInput(values, times, histFrac, fc?.horizonMinutes, fc?.minutes?.size) {
             awaitEachGesture {
                 fun idx(px: Float): Int {
                     val wpx = size.width.toFloat()
@@ -92,10 +92,10 @@ fun GlucoseSparkline(
                         val d = abs(frac[i] * histFrac - f)
                         if (d < bestDist) { bestDist = d; best = i }
                     }
-                    // Rechts vom aktuellen Wert: die drei Punkte der Vorschau.
+                    // Rechts vom aktuellen Wert: die Punkte der Vorschau.
                     if (fc != null) {
-                        for (k in 0 until 3) {
-                            val d = abs(histFrac + (1f - histFrac) * FC_MINUTES[k] / FC_FUTURE_MIN - f)
+                        for (k in fc.minutes.indices) {
+                            val d = abs(histFrac + (1f - histFrac) * fc.minutes[k] / fc.futureSpanMin - f)
                             if (d < bestDist) { bestDist = d; best = n + k }
                         }
                     }
@@ -141,7 +141,7 @@ fun GlucoseSparkline(
         val range = (hi - lo).toFloat().coerceAtLeast(1f)
         fun y(v: Float): Float = padTop + plotH * (1f - (v - lo) / range)
         fun x(f: Float): Float = padX + plotW * histFrac * f
-        fun xFuture(minutes: Int): Float = padX + plotW * (histFrac + (1f - histFrac) * minutes / FC_FUTURE_MIN)
+        fun xFuture(minutes: Int): Float = padX + plotW * (histFrac + (1f - histFrac) * minutes / (fc?.futureSpanMin ?: FC_FUTURE_MIN))
 
         // Zielbereich: sehr dezente Flaeche, Grenzen gestrichelt.
         val bandTop = y(targetHigh.toFloat())
@@ -235,23 +235,25 @@ fun GlucoseSparkline(
             if (sMin != m - 1) { dot(px[sMin], py[sMin], smooth.value[sMin], 3.5f); label(px[sMin], py[sMin], valueLabel(trueMin), above = false) }
         }
         // Vorschau: Schlauch mit sichtbaren Raendern, wahrscheinlicher Verlauf gestrichelt mit Punkten
-        // bei 5/10/15 min und Zahl am Ende, Extremlinie (nur bei fallendem Pfeil) gepunktet in Rot.
-        if (fc != null) {
+        // ueber alle Stuetzstellen und Zahl am Ende, Extremlinie (nur bei fallendem Pfeil) gepunktet in Rot.
+        if (fc != null && fc.minutes.isNotEmpty()) {
             val ax = px[m - 1]
             val ay = py[m - 1]
-            val fxs = FloatArray(3) { xFuture(FC_MINUTES[it]) }
+            val count = fc.minutes.size
+            val lastK = count - 1
+            val fxs = FloatArray(count) { xFuture(fc.minutes[it]) }
             val hiEdge = Path().apply {
                 moveTo(ax, ay)
-                for (k in 0 until 3) lineTo(fxs[k], y(fc.hi[k].toFloat()))
+                for (k in 0 until count) lineTo(fxs[k], y(fc.hi[k].toFloat()))
             }
             val loEdge = Path().apply {
                 moveTo(ax, ay)
-                for (k in 0 until 3) lineTo(fxs[k], y(fc.lo[k].toFloat()))
+                for (k in 0 until count) lineTo(fxs[k], y(fc.lo[k].toFloat()))
             }
             val fan = Path().apply {
                 moveTo(ax, ay)
-                for (k in 0 until 3) lineTo(fxs[k], y(fc.hi[k].toFloat()))
-                for (k in 2 downTo 0) lineTo(fxs[k], y(fc.lo[k].toFloat()))
+                for (k in 0 until count) lineTo(fxs[k], y(fc.hi[k].toFloat()))
+                for (k in lastK downTo 0) lineTo(fxs[k], y(fc.lo[k].toFloat()))
                 close()
             }
             drawPath(fan, color = FanColor.copy(alpha = 0.34f))
@@ -259,10 +261,10 @@ fun GlucoseSparkline(
             drawPath(hiEdge, color = FanColor.copy(alpha = 0.9f), style = edge)
             drawPath(loEdge, color = FanColor.copy(alpha = 0.9f), style = edge)
             val ex = fc.extreme
-            if (ex != null) {
+            if (ex != null && ex.size == count) {
                 val exLine = Path().apply {
                     moveTo(ax, ay)
-                    for (k in 0 until 3) lineTo(fxs[k], y(ex[k].toFloat()))
+                    for (k in 0 until count) lineTo(fxs[k], y(ex[k].toFloat()))
                 }
                 drawPath(
                     exLine, color = LowColor,
@@ -271,19 +273,19 @@ fun GlucoseSparkline(
             }
             val midLine = Path().apply {
                 moveTo(ax, ay)
-                for (k in 0 until 3) lineTo(fxs[k], y(fc.mid[k].toFloat()))
+                for (k in 0 until count) lineTo(fxs[k], y(fc.mid[k].toFloat()))
             }
             drawPath(
                 midLine, color = Color.White,
                 style = Stroke(width = 2.5f, cap = StrokeCap.Round, pathEffect = PathEffect.dashPathEffect(floatArrayOf(6f, 5f), 0f))
             )
-            for (k in 0 until 3) {
+            for (k in 0 until count) {
                 val center = Offset(fxs[k], y(fc.mid[k].toFloat()))
                 drawCircle(Color.Black, radius = 4.2f, center = center)
                 drawCircle(Color.White, radius = 2.8f, center = center)
             }
             // Zahl am Ende der Vorschau (wie bei Hoechst- und Tiefstwert).
-            label(fxs[2], y(fc.mid[2].toFloat()), valueLabel(fc.mid[2]), above = fc.mid[2] >= values[n - 1])
+            label(fxs[lastK], y(fc.mid[lastK].toFloat()), valueLabel(fc.mid[lastK]), above = fc.mid[lastK] >= values[n - 1])
         }
         // ... und der aktuelle Wert mit Hof.
         val lastValue = values[n - 1].toFloat()
@@ -328,9 +330,10 @@ fun GlucoseSparkline(
             if (cursorIndex in values.indices) {
                 cx = x(frac[cursorIndex])
                 cy = y(values[cursorIndex].toFloat())
-            } else if (fc != null && cursorIndex - n in 0..2) {
-                cx = xFuture(FC_MINUTES[cursorIndex - n])
-                cy = y(fc.mid[cursorIndex - n].toFloat())
+            } else if (fc != null && cursorIndex - n in fc.minutes.indices) {
+                val k = cursorIndex - n
+                cx = xFuture(fc.minutes[k])
+                cy = y(fc.mid[k].toFloat())
             }
             if (!cx.isNaN()) {
                 drawLine(Color(0xFFB0BEC5), Offset(cx, padTop), Offset(cx, padTop + plotH), strokeWidth = 1.5f)

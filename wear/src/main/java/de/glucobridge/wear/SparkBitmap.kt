@@ -54,7 +54,7 @@ object SparkBitmap {
         val n = values.size
         // Vorschau nur, wenn sie zum letzten gezeichneten Wert gehoert.
         val fc = forecastFor(forecast, times, n)
-        val histFrac = historyFraction(times, n, fc != null)
+        val histFrac = historyFraction(times, n, fc)
         val frac = timeFractions(n, times)
         val smooth = smoothSeries(values, frac, MAX_LINE_POINTS)
         val m = smooth.size
@@ -79,7 +79,7 @@ object SparkBitmap {
         val range = (hi - lo).toFloat().coerceAtLeast(1f)
         fun y(v: Float): Float = padTop + plotH * (1f - (v - lo) / range)
         fun x(f: Float): Float = padX + plotW * histFrac * f
-        fun xFuture(minutes: Int): Float = padX + plotW * (histFrac + (1f - histFrac) * minutes / FC_FUTURE_MIN)
+        fun xFuture(minutes: Int): Float = padX + plotW * (histFrac + (1f - histFrac) * minutes / (fc?.futureSpanMin ?: FC_FUTURE_MIN))
 
         // Zielbereich: nur gestrichelte Grenzen.
         val bandTop = y(targetHigh.toFloat())
@@ -130,14 +130,16 @@ object SparkBitmap {
 
         // Vorschau (klein): Schlauch mit Raendern, wahrscheinlicher Verlauf gestrichelt mit Endpunkt und
         // Zahl, Extremlinie gepunktet in Rot.
-        if (fc != null) {
+        if (fc != null && fc.minutes.isNotEmpty()) {
             val ax = px[m - 1]
             val ay = py[m - 1]
-            val fxs = FloatArray(3) { xFuture(FC_MINUTES[it]) }
+            val count = fc.minutes.size
+            val lastK = count - 1
+            val fxs = FloatArray(count) { xFuture(fc.minutes[it]) }
             val fan = Path().apply {
                 moveTo(ax, ay)
-                for (k in 0 until 3) lineTo(fxs[k], y(fc.hi[k].toFloat()))
-                for (k in 2 downTo 0) lineTo(fxs[k], y(fc.lo[k].toFloat()))
+                for (k in 0 until count) lineTo(fxs[k], y(fc.hi[k].toFloat()))
+                for (k in lastK downTo 0) lineTo(fxs[k], y(fc.lo[k].toFloat()))
                 close()
             }
             c.drawPath(fan, Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL; color = FAN_FILL })
@@ -147,11 +149,11 @@ object SparkBitmap {
             }
             val hiEdge = Path().apply {
                 moveTo(ax, ay)
-                for (k in 0 until 3) lineTo(fxs[k], y(fc.hi[k].toFloat()))
+                for (k in 0 until count) lineTo(fxs[k], y(fc.hi[k].toFloat()))
             }
             val loEdge = Path().apply {
                 moveTo(ax, ay)
-                for (k in 0 until 3) lineTo(fxs[k], y(fc.lo[k].toFloat()))
+                for (k in 0 until count) lineTo(fxs[k], y(fc.lo[k].toFloat()))
             }
             c.drawPath(hiEdge, thin)
             c.drawPath(loEdge, thin)
@@ -159,10 +161,10 @@ object SparkBitmap {
                 style = Paint.Style.STROKE; strokeCap = Paint.Cap.ROUND
             }
             val ex = fc.extreme
-            if (ex != null) {
+            if (ex != null && ex.size == count) {
                 val exLine = Path().apply {
                     moveTo(ax, ay)
-                    for (k in 0 until 3) lineTo(fxs[k], y(ex[k].toFloat()))
+                    for (k in 0 until count) lineTo(fxs[k], y(ex[k].toFloat()))
                 }
                 dashed.color = LOW
                 dashed.strokeWidth = 1.2f * density
@@ -171,22 +173,22 @@ object SparkBitmap {
             }
             val midLine = Path().apply {
                 moveTo(ax, ay)
-                for (k in 0 until 3) lineTo(fxs[k], y(fc.mid[k].toFloat()))
+                for (k in 0 until count) lineTo(fxs[k], y(fc.mid[k].toFloat()))
             }
             dashed.color = WHITE
             dashed.strokeWidth = 1.5f * density
             dashed.pathEffect = DashPathEffect(floatArrayOf(3f * density, 2.5f * density), 0f)
             c.drawPath(midLine, dashed)
-            val endX = fxs[2]
-            val endY = y(fc.mid[2].toFloat())
+            val endX = fxs[lastK]
+            val endY = y(fc.mid[lastK].toFloat())
             val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
             dotPaint.color = 0xFF000000.toInt(); c.drawCircle(endX, endY, 2.6f * density, dotPaint)
             dotPaint.color = WHITE; c.drawCircle(endX, endY, 1.7f * density, dotPaint)
             // Zahl am Ende der Vorschau (wie bei Hoechst- und Tiefstwert).
-            val endText = label(fc.mid[2])
+            val endText = label(fc.mid[lastK])
             val half = text.measureText(endText) / 2f
             val tx = endX.coerceIn(half + 1f, w - half - 1f)
-            val ty = if (fc.mid[2] >= values[n - 1]) endY - 4f * density else endY + 4f * density + labelH * 0.8f
+            val ty = if (fc.mid[lastK] >= values[n - 1]) endY - 4f * density else endY + 4f * density + labelH * 0.8f
             c.drawText(endText, tx, ty, text)
         }
 

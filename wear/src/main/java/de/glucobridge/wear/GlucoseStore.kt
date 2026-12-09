@@ -27,16 +27,41 @@ class GlucoseStore(context: Context) {
     val alarmHigh: Int get() = p.getInt("alarmHigh", 0)
 
     /** Vorschau vom Handy (gehoert zum gleichzeitig gespeicherten Wert); leer/null = keine Vorschau. */
-    fun saveForecast(fan: LongArray?, extreme: LongArray?) {
-        p.edit().putString("fcFan", fan?.joinToString(",") ?: "")
-            .putString("fcExtreme", extreme?.joinToString(",") ?: "").apply()
+    fun saveForecast(
+        fan: LongArray?,
+        extreme: LongArray?,
+        stepMinutes: LongArray? = null,
+        stepFan: LongArray? = null,
+        stepExtreme: LongArray? = null
+    ) {
+        p.edit()
+            .putString("fcFan", fan?.joinToString(",") ?: "")
+            .putString("fcExtreme", extreme?.joinToString(",") ?: "")
+            .putString("fcMinutes", stepMinutes?.joinToString(",") ?: "")
+            .putString("fcStepFan", stepFan?.joinToString(",") ?: "")
+            .putString("fcStepExtreme", stepExtreme?.joinToString(",") ?: "")
+            .apply()
     }
     fun forecast(): WatchForecast? {
         if (!has()) return null
-        return WatchForecast.of(ts, value, ints(p.getString("fcFan", "")), ints(p.getString("fcExtreme", "")))
+        return WatchForecast.of(
+            ts = ts,
+            value = value,
+            minutes = ints(p.getString("fcMinutes", "")),
+            stepFan = ints(p.getString("fcStepFan", "")),
+            stepExtreme = ints(p.getString("fcStepExtreme", "")),
+            legacyFan = ints(p.getString("fcFan", "")),
+            legacyExtreme = ints(p.getString("fcExtreme", ""))
+        )
     }
     /** Aendert sich mit der Vorschau (fuer die Bild-Version der Kachel). */
-    fun forecastKey(): Int = ((p.getString("fcFan", "") ?: "") + "|" + (p.getString("fcExtreme", "") ?: "")).hashCode()
+    fun forecastKey(): Int = listOf(
+        p.getString("fcFan", "") ?: "",
+        p.getString("fcExtreme", "") ?: "",
+        p.getString("fcMinutes", "") ?: "",
+        p.getString("fcStepFan", "") ?: "",
+        p.getString("fcStepExtreme", "") ?: ""
+    ).joinToString("|").hashCode()
     private fun ints(s: String?): IntArray =
         if (s.isNullOrBlank()) IntArray(0)
         else runCatching { s.split(',').map { it.trim().toInt() }.toIntArray() }.getOrDefault(IntArray(0))
@@ -63,20 +88,28 @@ class GlucoseStore(context: Context) {
 }
 
 /**
- * Vorschau fuer 5/10/15 Minuten nach dem Messwert [anchorTs]: wahrscheinlicher Verlauf [mid],
- * ueblicher Bereich [lo]..[hi], optional die Extremlinie [extreme] (nur bei fallendem Pfeil).
+ * Vorschau nach dem Messwert [anchorTs]: wahrscheinlicher Verlauf [mid],
+ * ueblicher Bereich [lo]..[hi], optional Extremlinie [extreme] fuer [minutes] (15/30/60 min).
  */
 class WatchForecast(
-    val anchorTs: Long, val anchorValue: Int,
-    val mid: IntArray, val lo: IntArray, val hi: IntArray, val extreme: IntArray?
+    val anchorTs: Long,
+    val anchorValue: Int,
+    val mid: IntArray,
+    val lo: IntArray,
+    val hi: IntArray,
+    val extreme: IntArray?,
+    val minutes: IntArray = FC_MINUTES
 ) {
+    val horizonMinutes: Int get() = minutes.lastOrNull() ?: 15
+    val futureSpanMin: Float get() = horizonMinutes + 2f
+
     companion object {
         /** [fan] = 9 Werte (Mitte, unten, oben je 3), [extreme] = 3 Werte oder leer. */
         fun of(ts: Long, value: Int, fan: IntArray, extreme: IntArray): WatchForecast? {
             if (fan.size != 9) return null
             return WatchForecast(
                 ts, value, fan.copyOfRange(0, 3), fan.copyOfRange(3, 6), fan.copyOfRange(6, 9),
-                extreme.takeIf { it.size == 3 }
+                extreme.takeIf { it.size == 3 }, FC_MINUTES
             )
         }
         fun of(ts: Long, value: Int, fan: LongArray?, extreme: LongArray?): WatchForecast? = of(
@@ -84,10 +117,50 @@ class WatchForecast(
             fan?.let { a -> IntArray(a.size) { a[it].toInt() } } ?: IntArray(0),
             extreme?.let { a -> IntArray(a.size) { a[it].toInt() } } ?: IntArray(0)
         )
+        fun of(
+            ts: Long,
+            value: Int,
+            minutes: IntArray,
+            stepFan: IntArray,
+            stepExtreme: IntArray,
+            legacyFan: IntArray,
+            legacyExtreme: IntArray
+        ): WatchForecast? {
+            val k = minutes.size
+            if (k >= 3 && stepFan.size == k * 3) {
+                return WatchForecast(
+                    anchorTs = ts,
+                    anchorValue = value,
+                    mid = stepFan.copyOfRange(0, k),
+                    lo = stepFan.copyOfRange(k, 2 * k),
+                    hi = stepFan.copyOfRange(2 * k, 3 * k),
+                    extreme = stepExtreme.takeIf { it.size == k },
+                    minutes = minutes
+                )
+            }
+            return of(ts, value, legacyFan, legacyExtreme)
+        }
+        fun of(
+            ts: Long,
+            value: Int,
+            minutes: LongArray?,
+            stepFan: LongArray?,
+            stepExtreme: LongArray?,
+            legacyFan: LongArray?,
+            legacyExtreme: LongArray?
+        ): WatchForecast? = of(
+            ts,
+            value,
+            minutes?.let { a -> IntArray(a.size) { a[it].toInt() } } ?: IntArray(0),
+            stepFan?.let { a -> IntArray(a.size) { a[it].toInt() } } ?: IntArray(0),
+            stepExtreme?.let { a -> IntArray(a.size) { a[it].toInt() } } ?: IntArray(0),
+            legacyFan?.let { a -> IntArray(a.size) { a[it].toInt() } } ?: IntArray(0),
+            legacyExtreme?.let { a -> IntArray(a.size) { a[it].toInt() } } ?: IntArray(0)
+        )
     }
 }
 
-/** Stuetzstellen der Vorschau in Minuten und Breite des Zukunfts-Bereichs in den Kurven. */
+/** Stuetzstellen der Vorschau in Minuten (Standard 5/10/15) und Breite des Zukunfts-Bereichs in den Kurven. */
 internal val FC_MINUTES = intArrayOf(5, 10, 15)
 
 /** Ab hier gilt "keine neuen Werte" (der Sensor liefert sonst jede Minute). */
@@ -96,17 +169,17 @@ internal const val GAP_NOTICE_MIN = 3.0
 internal const val GAP_ALARM_TITLE = "Keine Werte"
 
 /**
- * Ueberbrueckung bei ausbleibenden Werten: Linie [points] (5/10/15 min) der Vorschau, [elapsedMin] Minuten
- * nach dem letzten Wert; null jenseits von 15 min.
+ * Ueberbrueckung bei ausbleibenden Werten: Linie [points] ueber [minutes], [elapsedMin] Minuten
+ * nach dem letzten Wert; null jenseits des letzten Horizonts.
  */
 internal fun WatchForecast.at(points: IntArray, elapsedMin: Double): Int? {
-    if (elapsedMin < 0.0 || elapsedMin > FC_MINUTES.last() || points.size != FC_MINUTES.size) return null
+    if (elapsedMin < 0.0 || points.size != minutes.size || minutes.isEmpty() || elapsedMin > minutes.last()) return null
     var t0 = 0.0
     var v0 = anchorValue.toDouble()
     for (i in points.indices) {
-        val t1 = FC_MINUTES[i].toDouble()
+        val t1 = minutes[i].toDouble()
         val v1 = points[i].toDouble()
-        if (elapsedMin <= t1) return Math.round(v0 + (elapsedMin - t0) / (t1 - t0) * (v1 - v0)).toInt()
+        if (elapsedMin <= t1) return Math.round(v0 + (elapsedMin - t0) / (t1 - t0).coerceAtLeast(1.0) * (v1 - v0)).toInt()
         t0 = t1
         v0 = v1
     }
@@ -122,12 +195,13 @@ internal const val FC_MAX_AGE_MS = 10L * 60_000L
 internal fun forecastFor(forecast: WatchForecast?, times: LongArray, n: Int): WatchForecast? =
     forecast?.takeIf { n >= 1 && times.size == n && kotlin.math.abs(it.anchorTs - times[n - 1]) <= 90_000L }
 
-/** Anteil der Breite fuer den Verlauf: zeitgetreu, aber die Vorschau bekommt mindestens 14 %. */
-internal fun historyFraction(times: LongArray, n: Int, hasForecast: Boolean): Float {
-    if (!hasForecast) return 1f
+/** Anteil der Breite fuer den Verlauf: zeitgetreu, bei langem Horizont mind. 55 % fuer den Verlauf. */
+internal fun historyFraction(times: LongArray, n: Int, forecast: WatchForecast?): Float {
+    if (forecast == null) return 1f
     if (times.size != n || n < 2) return FC_MAX_HISTORY_FRACTION
     val span = (times[n - 1] - times[0]).coerceAtLeast(1L).toFloat()
-    return minOf(span / (span + FC_FUTURE_MIN * 60_000f), FC_MAX_HISTORY_FRACTION)
+    val futMs = forecast.futureSpanMin * 60_000f
+    return (span / (span + futMs)).coerceIn(0.55f, FC_MAX_HISTORY_FRACTION)
 }
 
 /** Grau fuer veraltete Werte (statt Zonenfarbe). */

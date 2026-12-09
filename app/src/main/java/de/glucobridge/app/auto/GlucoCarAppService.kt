@@ -82,7 +82,11 @@ private class GlucoCarScreen(carContext: CarContext) : Screen(carContext) {
         )
 
         val forecastText = (st as? GlucoseState.Content)?.trend?.forecast?.let { fc ->
-            "In 15 min: ${formatGlucose(fc.mid[2], se.unit)} (${formatGlucose(fc.lo[2], se.unit)}–${formatGlucose(fc.hi[2], se.unit)}) ${unitLabel(se.unit)}"
+            val targetMin = fc.stepMinutes.lastOrNull() ?: 15
+            val midEnd = fc.stepMid.lastOrNull() ?: fc.mid[2]
+            val loEnd = fc.stepLo.lastOrNull() ?: fc.lo[2]
+            val hiEnd = fc.stepHi.lastOrNull() ?: fc.hi[2]
+            "In $targetMin min: ${formatGlucose(midEnd, se.unit)} (${formatGlucose(loEnd, se.unit)}–${formatGlucose(hiEnd, se.unit)}) ${unitLabel(se.unit)}"
         } ?: "Zielbereich: ${formatGlucose(se.target.lowMgDl, se.unit)}–${formatGlucose(se.target.highMgDl, se.unit)} ${unitLabel(se.unit)}"
 
         pane.addRow(

@@ -179,7 +179,15 @@ class MainActivity : ComponentActivity(), DataClient.OnDataChangedListener {
         // Cache immer frisch halten (Tile/Complication lesen daraus) + Refresh anstossen.
         val mode = m.getString("mode") ?: "PUSH"
         runCatching { GlucoseStore(this).save(raw.value, raw.trend, raw.ts, raw.targetLow, raw.targetHigh, raw.unit, mode, raw.staleMs) }
-        runCatching { GlucoseStore(this).saveForecast(m.getLongArray("fcFan"), m.getLongArray("fcExtreme")) }
+        runCatching {
+            GlucoseStore(this).saveForecast(
+                fan = m.getLongArray("fcFan"),
+                extreme = m.getLongArray("fcExtreme"),
+                stepMinutes = m.getLongArray("fcMinutes"),
+                stepFan = m.getLongArray("fcStepFan"),
+                stepExtreme = m.getLongArray("fcStepExtreme")
+            )
+        }
         runCatching { TileService.getUpdater(this).requestUpdate(GlucoseTileService::class.java) }
         requestComplicationUpdates(this)
     }
@@ -196,7 +204,15 @@ class MainActivity : ComponentActivity(), DataClient.OnDataChangedListener {
         staleMs = m.getLong("staleMs", GlucoseStore.DEFAULT_STALE_MS),
         alarmLow = m.getInt("alarmLow", 0),
         alarmHigh = m.getInt("alarmHigh", 0),
-        forecast = WatchForecast.of(m.getLong("ts"), m.getInt("value"), m.getLongArray("fcFan"), m.getLongArray("fcExtreme"))
+        forecast = WatchForecast.of(
+            ts = m.getLong("ts"),
+            value = m.getInt("value"),
+            minutes = m.getLongArray("fcMinutes"),
+            stepFan = m.getLongArray("fcStepFan"),
+            stepExtreme = m.getLongArray("fcStepExtreme"),
+            legacyFan = m.getLongArray("fcFan"),
+            legacyExtreme = m.getLongArray("fcExtreme")
+        )
     )
 }
 
@@ -252,7 +268,7 @@ private fun WearApp(
                         if (steps != 0) {
                             rotaryRest[0] -= steps * ROTARY_PX_PER_STEP
                             val last = n - 1
-                            val maxIdx = if (fcActive != null) last + 3 else last
+                            val maxIdx = if (fcActive != null) last + fcActive.minutes.size else last
                             val current = cursorIndex
                             val cur = (current ?: last).coerceIn(0, maxIdx)
                             val uptime = android.os.SystemClock.uptimeMillis()
@@ -380,17 +396,19 @@ private fun WearApp(
                             Text(
                                 text = if (ci != null && ci in visVal.indices) {
                                     "${hhmm(visTs.getOrElse(ci) { 0L })} · ${formatVal(visVal[ci], data.unit)}"
-                                } else if (ci != null && fcShown != null && ci - visVal.size in 0..2) {
+                                } else if (ci != null && fcShown != null && ci - visVal.size in fcShown.minutes.indices) {
                                     // Cursor auf einem Punkt der Vorschau.
                                     val k = ci - visVal.size
-                                    "in ${FC_MINUTES[k]} min · ${formatVal(fcShown.mid[k], data.unit)} " +
+                                    "in ${fcShown.minutes[k]} min · ${formatVal(fcShown.mid[k], data.unit)} " +
                                         "(${formatVal(fcShown.lo[k], data.unit)}–${formatVal(fcShown.hi[k], data.unit)})"
-                                } else if (fcShown != null) {
+                                } else if (fcShown != null && fcShown.minutes.isNotEmpty()) {
                                     // Vorschau statt Durchschnitt; mit Extremlinie ohne Zeitraum (Platz).
-                                    val mid15 = formatVal(fcShown.mid[2], data.unit)
+                                    val lastK = fcShown.minutes.lastIndex
+                                    val hMin = fcShown.minutes[lastK]
+                                    val midEnd = formatVal(fcShown.mid[lastK], data.unit)
                                     val ex = fcShown.extreme
-                                    if (ex != null) "15 min: $mid15 · extrem ${formatVal(ex[2], data.unit)}"
-                                    else "${spanLabel(visTs)} · 15 min: $mid15"
+                                    if (ex != null && lastK in ex.indices) "$hMin min: $midEnd · extrem ${formatVal(ex[lastK], data.unit)}"
+                                    else "${spanLabel(visTs)} · $hMin min: $midEnd"
                                 } else {
                                     "${spanLabel(visTs)} · Ø ${formatVal(visVal.average().toInt(), data.unit)}"
                                 },

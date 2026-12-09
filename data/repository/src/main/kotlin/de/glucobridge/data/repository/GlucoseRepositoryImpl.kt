@@ -286,9 +286,10 @@ class GlucoseRepositoryImpl(
 
     private fun trendKey(s: Settings): String = listOf(
         s.trendSource, s.trendSensitivity, s.trendFallEarlier, s.trendRiseSlight, s.trendRiseStrong,
-        s.trendFallSlight, s.trendFallStrong, s.forecastEnabled, s.forecastContextEnabled, s.forecastCoverage,
-        s.extremeEnabled, s.extremeMode, s.extremeRarityPermille, s.extremeManualRate,
-        s.sensorCleanup, s.alarmLowEnabled, s.alarmLowMgDl, s.target.lowMgDl
+        s.trendFallSlight, s.trendFallStrong, s.forecastEnabled, s.forecastAlgorithm, s.forecastHorizonMinutes,
+        s.forecastContextEnabled, s.forecastCoverage, s.extremeEnabled, s.extremeMode,
+        s.extremeRarityPermille, s.extremeManualRate, s.sensorCleanup, s.alarmLowEnabled,
+        s.alarmLowMgDl, s.target.lowMgDl
     ).joinToString("|")
 
     /** Gelerntes Modell synchron aufbauen (z. B. beim Kaltstart oder fuer trendModelStatus). */
@@ -389,14 +390,20 @@ class GlucoseRepositoryImpl(
             val now = System.currentTimeMillis()
             fetchMutex.withLock { ensureTrendModel(now) }
             val s = _settings.value
-            val check = trendEngine.selfCheck(s.forecastCoverage, now - SELF_CHECK_DAYS * DAY_MS)
+            val check = trendEngine.selfCheck(
+                s.forecastCoverage,
+                now - SELF_CHECK_DAYS * DAY_MS,
+                s.forecastAlgorithm,
+                s.forecastHorizonMinutes
+            )
             TrendModelStatus(
                 samples = trendEngine.modelSize,
                 learned = trendEngine.modelLearned,
                 extremeDeltas = trendEngine.extremeDeltas(s),
                 extremeLearned = trendEngine.extremeLearned(s),
                 insidePct = check?.first,
-                checked = check?.second ?: 0
+                checked = check?.second ?: 0,
+                autoFitNote = trendEngine.autoFitNote(s.forecastAlgorithm)
             )
         }.getOrNull()
     }

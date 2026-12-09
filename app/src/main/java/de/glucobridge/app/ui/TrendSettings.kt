@@ -52,8 +52,8 @@ internal fun TrendTab(vm: GlucoseViewModel, modifier: Modifier = Modifier) {
     }
     // Stand des gelernten Modells, aktuelle Extremlinie und Selbstkontrolle des Faechers.
     val statusKey = listOf(
-        settings.forecastCoverage, settings.extremeMode, settings.extremeRarityPermille,
-        (settings.extremeManualRate * 10).roundToInt()
+        settings.forecastAlgorithm, settings.forecastHorizonMinutes, settings.forecastCoverage,
+        settings.extremeMode, settings.extremeRarityPermille, (settings.extremeManualRate * 10).roundToInt()
     )
     val status by produceState<TrendModelStatus?>(null, statusKey) {
         delay(500)
@@ -178,17 +178,59 @@ internal fun TrendTab(vm: GlucoseViewModel, modifier: Modifier = Modifier) {
 
         SectionTitle("Vorschau")
         SwitchRow(
-            title = "Vorschau für 5, 10 und 15 Minuten",
+            title = "Glukose-Vorschau",
             description = "Fächer im Diagramm: gestrichelt der wahrscheinliche Verlauf, die Fläche der übliche " +
                 "Bereich. Gelernt aus ähnlichen Situationen deines gespeicherten Verlaufs (letzte 90 Tage).",
             checked = settings.forecastEnabled,
             onChange = { on -> vm.updateSettings { it.copy(forecastEnabled = on) } }
         )
         if (settings.forecastEnabled) {
+            Text(
+                "Vorhersage-Modell",
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = androidx.compose.ui.text.font.FontWeight.Medium,
+                modifier = Modifier.padding(top = 6.dp, bottom = 2.dp)
+            )
+            Column(
+                modifier = Modifier.padding(bottom = 6.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                de.glucobridge.domain.ForecastAlgorithm.entries.forEach { algo ->
+                    FilterChip(
+                        selected = settings.forecastAlgorithm == algo,
+                        onClick = { vm.updateSettings { it.copy(forecastAlgorithm = algo) } },
+                        label = { Text(algo.label) }
+                    )
+                }
+                val algoDesc = when (settings.forecastAlgorithm) {
+                    de.glucobridge.domain.ForecastAlgorithm.HYBRID ->
+                        "2-Stufen-Ridge-Regression plus Kontext-k-NN aus den letzten 90 Tagen (bewährt, sehr präzise für 5–15 min)."
+                    de.glucobridge.domain.ForecastAlgorithm.IMM_SLDS ->
+                        "Probabilistisches 5-Regime-Zustandsraummodell (Kalman / Switching LMS) für Mahlzeit, Insulin, Sport & Sensor-Artefakte inkl. 60-min-Ausblick."
+                    de.glucobridge.domain.ForecastAlgorithm.ENSEMBLE ->
+                        "Kombiniert statistisches Hybrid-Modell mit dem physikalischen IMM-Zustandsraumfilter und zeigt Stoffwechsel-Regime + 60-min-Ausblick."
+                }
+                Text(
+                    algoDesc,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(top = 2.dp)
+                )
+            }
+            Text("Vorhersagedauer", style = MaterialTheme.typography.bodyLarge)
+            ChipRow {
+                de.glucobridge.domain.TrendConfig.FORECAST_HORIZONS.forEach { hMin ->
+                    FilterChip(
+                        selected = de.glucobridge.domain.TrendConfig.normalizeHorizon(settings.forecastHorizonMinutes) == hMin,
+                        onClick = { vm.updateSettings { it.copy(forecastHorizonMinutes = hMin) } },
+                        label = { Text("$hMin min") }
+                    )
+                }
+            }
             SwitchRow(
                 title = "Kontext einbeziehen (Insulin, KH, Bewegung)",
                 description = "Berücksichtigt aktives Bolus-Insulin, Mahlzeiten sowie Training, Gehen und Live-Puls " +
-                    "von der Uhr für Fächer, Extremlinie und 30-min-Ausblick.",
+                    "von der Uhr für Fächer, Extremlinie und Ausblick.",
                 checked = settings.forecastContextEnabled,
                 onChange = { on -> vm.updateSettings { it.copy(forecastContextEnabled = on) } }
             )
@@ -221,10 +263,15 @@ internal fun TrendTab(vm: GlucoseViewModel, modifier: Modifier = Modifier) {
                 },
                 style = small, color = muted
             )
+            val fitNote = st?.autoFitNote
+            if (fitNote != null) {
+                Text("Auto-Fitting: $fitNote", style = small, color = muted)
+            }
             val insidePct = st?.insidePct
+            val hShown = de.glucobridge.domain.TrendConfig.normalizeHorizon(settings.forecastHorizonMinutes)
             if (st != null && insidePct != null) {
                 Text(
-                    "Selbstkontrolle: In den letzten 14 Tagen lag der Wert nach 15 Minuten in $insidePct % " +
+                    "Selbstkontrolle: In den letzten 14 Tagen lag der Wert nach $hShown Minuten in $insidePct % " +
                         "der Fälle im Fächer (${st.checked} Stichproben).",
                     style = small, color = muted
                 )

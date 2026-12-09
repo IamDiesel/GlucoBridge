@@ -9,6 +9,8 @@ import kotlin.math.floor
 import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sin
+import kotlin.math.sqrt
+import kotlin.math.tanh
 
 /** Woher der angezeigte Trendpfeil kommt: selbst berechnet (Standard) oder unveraendert vom Sensor. */
 enum class TrendSource { COMPUTED, SENSOR }
@@ -39,7 +41,20 @@ object TrendConfig {
     /** Fest (unabhaengig von den Anzeige-Grenzen): ab diesem Tempo gilt der Trend fuer Abruf/Push als schnell. */
     const val QUICK_RATE = 2.0
     val FORECAST_MINUTES: List<Int> = listOf(5, 10, 15)
+    val FORECAST_HORIZONS: List<Int> = listOf(15, 30, 60)
     /** Waehlbare Seltenheit der gelernten Extremlinie in Promille aller Zeitpunkte (1 %, 0,5 %, 0,2 %). */
+
+    fun normalizeHorizon(minutes: Int): Int = when {
+        minutes >= 45 -> 60
+        minutes >= 22 -> 30
+        else -> 15
+    }
+
+    fun stepsForHorizon(minutes: Int): List<Int> = when (normalizeHorizon(minutes)) {
+        60 -> listOf(5, 10, 15, 20, 30, 45, 60)
+        30 -> listOf(5, 10, 15, 20, 25, 30)
+        else -> listOf(5, 10, 15)
+    }
     val EXTREME_RARITIES: List<Int> = listOf(10, 5, 2)
     const val EXTREME_RATE_MIN = 2.0f
     const val EXTREME_RATE_MAX = 5.0f
@@ -85,15 +100,17 @@ class TrendEstimate(
     val fitted: Double,
     val count: Int,
     val lastValue: Int,
-    val lastTs: Long
+    val lastTs: Long,
+    /** Gewichtete lokale Unruhe (RMS-Abweichung von der Ausgleichsgeraden in mg/dL). */
+    val volatility: Double = 0.0
 ) {
     /** Wenige Werte im Fenster -> Pfeil blass darstellen. */
     val weak: Boolean get() = count < TrendEstimator.SOLID_POINTS
 }
 
 /**
- * Steigung ueber die Live-Werte der letzten 20 Minuten; neuere Werte zaehlen staerker
- * (Gewicht exp(-Alter/10 min)). Noetig sind mindestens drei Werte ueber mindestens 10 Minuten.
+ * Steigung ueber die Live-Werte eines Zeitfensters; neuere Werte zaehlen staerker
+ * (Gewicht exp(-Alter/tauMin)). Standard: 20 Minuten, tau = 10 Minuten, >= 3 Werte ueber >= 10 Minuten.
  */
 object TrendEstimator {
     const val WINDOW_MS = 20L * 60_000L
@@ -103,19 +120,27 @@ object TrendEstimator {
     const val SOLID_POINTS = 5
 
     /** [ts] aufsteigend sortiert; geschaetzt wird fuer den Punkt mit Index [end]. */
-    fun estimate(ts: LongArray, values: IntArray, end: Int): TrendEstimate? {
+    fun estimate(
+        ts: LongArray,
+        values: IntArray,
+        end: Int,
+        windowMs: Long = WINDOW_MS,
+        tauMin: Double = TAU_MIN,
+        minPoints: Int = MIN_POINTS,
+        minSpanMs: Long = MIN_SPAN_MS
+    ): TrendEstimate? {
         if (end < 0 || end >= ts.size) return null
         val t0 = ts[end]
         var start = end
-        while (start > 0 && t0 - ts[start - 1] <= WINDOW_MS) start--
+        while (start > 0 && t0 - ts[start - 1] <= windowMs) start--
         val n = end - start + 1
-        if (n < MIN_POINTS || t0 - ts[start] < MIN_SPAN_MS) return null
+        if (n < minPoints || t0 - ts[start] < minSpanMs) return null
         var sw = 0.0
         var swt = 0.0
         var swv = 0.0
         for (i in start..end) {
             val tt = (ts[i] - t0) / 60_000.0
-            val w = exp(tt / TAU_MIN)
+            val w = exp(tt / tauMin)
             sw += w; swt += w * tt; swv += w * values[i]
         }
         val tm = swt / sw
@@ -124,13 +149,22 @@ object TrendEstimator {
         var cov = 0.0
         for (i in start..end) {
             val tt = (ts[i] - t0) / 60_000.0
-            val w = exp(tt / TAU_MIN)
+            val w = exp(tt / tauMin)
             den += w * (tt - tm) * (tt - tm)
             cov += w * (tt - tm) * (values[i] - vm)
         }
         if (den <= 1e-9) return null
         val rate = cov / den
-        return TrendEstimate(rate, vm - rate * tm, n, values[end], t0)
+        val fitted = vm - rate * tm
+        var sq = 0.0
+        for (i in start..end) {
+            val tt = (ts[i] - t0) / 60_000.0
+            val w = exp(tt / tauMin)
+            val err = values[i] - (fitted + rate * tt)
+            sq += w * err * err
+        }
+        val vol = sqrt((sq / sw).coerceAtLeast(0.0))
+        return TrendEstimate(rate, fitted, n, values[end], t0, vol)
     }
 }
 
@@ -197,13 +231,23 @@ data class Forecast(
     val samples: Int,
     val mid30: Int? = null,
     val lo30: Int? = null,
-    val contextNote: String? = null
+    val contextNote: String? = null,
+    val mid60: Int? = null,
+    val lo60: Int? = null,
+    val regimeSummary: String? = null,
+    val horizonMinutes: Int = 15,
+    val stepMinutes: List<Int> = TrendConfig.FORECAST_MINUTES,
+    val stepMid: List<Int> = mid,
+    val stepLo: List<Int> = lo,
+    val stepHi: List<Int> = hi,
+    val stepExtreme: List<Int>? = extreme
 ) {
-    /** Minuten, bis die Extremlinie [limit] erreicht (linear zwischen den Stuetzstellen, bis 30 min); null = nicht absehbar. */
+    /** Minuten, bis die Extremlinie [limit] erreicht (linear zwischen den Stuetzstellen); null = nicht absehbar. */
     fun extremeMinutesTo(limit: Int): Int? {
-        val e = extreme ?: return null
+        val baseEx = extreme ?: return null
+        val e = stepExtreme ?: baseEx
         if (anchorValue <= limit) return 0
-        val minutes = TrendConfig.FORECAST_MINUTES
+        val minutes = if (e.size == stepMinutes.size) stepMinutes else TrendConfig.FORECAST_MINUTES
         var prevT = 0.0
         var prevV = anchorValue.toDouble()
         for (i in e.indices) {
@@ -216,13 +260,13 @@ data class Forecast(
             }
             prevT = t; prevV = v
         }
-        // Ueber 15 min hinaus mit dem Tempo des letzten Abschnitts weiterrechnen.
         val n = e.size
         if (n < 2) return null
-        val slope = (e[n - 1] - e[n - 2]).toDouble() / (minutes[n - 1] - minutes[n - 2])
+        val slope = (e[n - 1] - e[n - 2]).toDouble() / (minutes[n - 1] - minutes[n - 2]).coerceAtLeast(1)
         if (slope >= 0.0) return null
         val t = prevT + (limit - prevV) / slope
-        return if (t <= 30.0) t.roundToInt() else null
+        val maxHorizon = maxOf(30.0, horizonMinutes.toDouble())
+        return if (t <= maxHorizon) t.roundToInt() else null
     }
 }
 
@@ -233,7 +277,9 @@ data class ForecastContext(
     val activityLoad: Double = 0.0,
     val activeActivityLabel: String? = null,
     val liveHr: Int = 0,
-    val minsSinceActivity: Int? = null
+    val minsSinceActivity: Int? = null,
+    /** Momentan ueber die naechsten 15 min erwartete Bolus-Wirkung in IE. */
+    val bolusActivity15Min: Double = 0.0
 ) {
     val hasContext: Boolean get() = bolusIob >= 0.25 || activeCarbs >= 5.0 || activityLoad >= 0.2
 }
@@ -246,7 +292,17 @@ object ForecastContextBuilder {
     private const val ONGOING_WATCH_STALE_MS = 35L * 60_000L
 
     fun at(ts: Long, journal: Journal?, liveWatch: LiveWatchSignal? = null): ForecastContext {
-        val bolusIob = if (journal == null) 0.0 else journal.therapy.bolusCurve().active(journal.doses, ts)
+        val bolusCurve = journal?.therapy?.bolusCurve()
+        val bolusIob = if (journal == null || bolusCurve == null) 0.0 else bolusCurve.active(journal.doses, ts)
+        var bolusAct15 = 0.0
+        if (journal != null && bolusCurve != null) {
+            val durMin = journal.therapy.bolusDurationMin.toDouble()
+            for (d in journal.doses) {
+                if (d.kind != InsulinKind.BOLUS || d.units <= 0.0 || d.time > ts) continue
+                val el = (ts - d.time) / 60_000.0
+                if (el in 0.0..durMin) bolusAct15 += d.units * bolusCurve.activity(el) * 15.0
+            }
+        }
         var carbs = 0.0
         if (journal != null) {
             for (m in journal.meals) {
@@ -329,7 +385,8 @@ object ForecastContextBuilder {
             activityLoad = activityLoad.coerceIn(0.0, 1.3),
             activeActivityLabel = activeLabel,
             liveHr = liveHr,
-            minsSinceActivity = minsSince
+            minsSinceActivity = minsSince,
+            bolusActivity15Min = bolusAct15
         )
     }
 
@@ -379,26 +436,40 @@ class FanDeltas(
     val mid30: Float = Float.NaN,
     val lo30: Float = Float.NaN,
     val meanIob: Float = 0f,
-    val meanActivity: Float = 0f
+    val meanActivity: Float = 0f,
+    val ctxShift15: Float = 0f,
+    val hi30: Float = Float.NaN,
+    val ext30: Float = Float.NaN,
+    val mid60: Float = Float.NaN,
+    val lo60: Float = Float.NaN,
+    val hi60: Float = Float.NaN,
+    val ext60: Float = Float.NaN
 )
 
 /**
- * Lernt aus dem gespeicherten Verlauf: zu jedem frueheren Live-Wert sind Tempo, Niveau, Tempoaenderung,
- * geglaettete Abweichung, Tageszeit sowie optional Kontext (IOB, KH, Bewegung) gespeichert - und wie
- * es 5/10/15/30 Minuten spaeter stand. Fuer die Vorschau werden die [NEIGHBOURS] aehnlichsten Situationen
- * distanz- und aktualitaetsgewichtet herangezogen.
+ * Hybrides Vorhersage-Modell (2-stufige Ridge-Regression + heteroskedastisches Residuen-k-NN):
+ *  - Stufe 1 (CGM-Ridge): schaetzt den bedingten Mittelwert fuer 5/10/15/30 min aus mehrskaligen Steigungen,
+ *    Niveau, Glukose-Rausch-Korrektur, Steigungs-Asymmetrie und Tageszeit-Harmonischen.
+ *  - Stufe 2 (Kontext-Ridge): lernt auf dem belegten Tagebuch-Zeitraum die zusaetzliche Wirkung von momentaner
+ *    Bolus-Wirkrate, aktiven KH und Sport/Belastung (ohne unverzeichnete Tage zu verzerren).
+ *  - Residuen-k-NN: schaetzt aus den [RES_NEIGHBOURS] aehnlichsten Situationen im 6D-Regime-Raum (inkl. lokaler
+ *    Unruhe) die distanz-, aktualitaetsgewichteten und kalibrierten Quantile (Faecher + bedingte Extremlinie).
  */
 class ForecastModel private constructor(
-    private val feat: FloatArray,        // size * DIM, skaliert
-    private val outc: FloatArray,        // size * HORIZONS (5, 10, 15, 30 min), NaN = unbekannt
+    private val regFeat: FloatArray,     // size * DIM (6D Regime-Raum)
+    private val outc: FloatArray,        // size * HORIZONS (rohe Aenderungen, NaN = unbekannt)
+    private val resOut: FloatArray,      // size * HORIZONS (Residuen nach Ridge [+ Kontext])
+    private val basePredAt: FloatArray,  // size * HORIZONS (Basisvorhersage je Trainingspunkt fuer Selbstkontrolle)
     private val tsMin: IntArray,         // Zeitpunkt in Minuten (fuer Selbstkontrolle & Aktualitaet)
     private val iobAt: FloatArray,       // rohes Bolus-IOB je Situation
     private val actAt: FloatArray,       // rohe Aktivitaetslast je Situation
     val size: Int,
     val builtAt: Long,
-    private val allFalls: Array<FloatArray>,  // je 5/10/15-Horizont: Aenderungen bei fallenden/allen Werten
+    private val allFalls: Array<FloatArray>,
+    private val wCgm: Array<DoubleArray>,
+    private val wCtx: Array<DoubleArray>,
+    private val ctxLearned: Boolean,
     private val dayWeight: Double,
-    private val contextWeight: Double,
     private val hasJournalContext: Boolean
 ) {
     private val maxTsMin: Int = if (tsMin.isEmpty()) 0 else tsMin.max()
@@ -416,36 +487,67 @@ class ForecastModel private constructor(
         minuteOfDay: Int,
         context: ForecastContext? = null,
         useContext: Boolean = true,
-        extremePermille: Int = 5
+        extremePermille: Int = 5,
+        rateShort: Double? = null,
+        rateLong: Double? = null,
+        lastStepRate: Double? = null,
+        volatility: Double? = null,
+        accPer10Min: Double? = null
     ): FanDeltas? {
-        val cw = if (useContext && hasJournalContext) contextWeight else 0.0
-        val q = FloatArray(DIM)
-        fill(
-            q, 0, rate, value, prevRate, fitted, minuteOfDay, dayWeight,
-            iob = context?.bolusIob ?: 0.0,
-            carbs = context?.activeCarbs ?: 0.0,
-            activity = context?.activityLoad ?: 0.0,
-            contextWeight = cw
+        val regQ = FloatArray(DIM)
+        fillRegime(regQ, 0, rate, rateShort, value, volatility, minuteOfDay, dayWeight)
+
+        val xCgm = DoubleArray(RIDGE_DIM)
+        val acc = accPer10Min ?: if (prevRate == null) null else rate - prevRate
+        fillRidge(xCgm, rate, rateShort, lastStepRate, rateLong, acc, value, fitted, minuteOfDay, dayWeight)
+
+        val applyCtx = useContext && ctxLearned && context != null
+        val xCtx = if (applyCtx) {
+            DoubleArray(CTX_DIM).also {
+                fillCtx(it, context!!.bolusActivity15Min, context.activeCarbs, context.activityLoad, context.bolusIob)
+            }
+        } else null
+
+        val basePred = DoubleArray(HORIZONS)
+        var ctxShift15 = 0f
+        for (h in 0 until HORIZONS) {
+            var s = dot(xCgm, wCgm[h])
+            if (xCtx != null) {
+                val cs = dot(xCtx, wCtx[h])
+                s += cs
+                if (h == 2) ctxShift15 = cs.toFloat()
+            }
+            basePred[h] = s
+        }
+
+        return fanFor(
+            qReg = regQ,
+            qo = 0,
+            basePred = basePred,
+            coverage = coverage,
+            excludeMin = -1,
+            excludeSpan = EXCLUDE_MIN,
+            extremePermille = extremePermille,
+            ctxShift15 = ctxShift15
         )
-        return fanFor(q, 0, coverage, -1, EXCLUDE_MIN, useContext = cw > 0.0, extremePermille = extremePermille)
     }
 
     private fun fanFor(
-        q: FloatArray,
+        qReg: FloatArray,
         qo: Int,
+        basePred: DoubleArray,
         coverage: Int,
         excludeMin: Int,
         excludeSpan: Int,
-        useContext: Boolean = hasJournalContext && contextWeight > 0.0,
-        extremePermille: Int = 5
+        extremePermille: Int = 5,
+        ctxShift15: Float = 0f
     ): FanDeltas? {
         if (size < MIN_NEIGHBOURS) return null
-        val q0 = q[qo]; val q1 = q[qo + 1]; val q2 = q[qo + 2]; val q3 = q[qo + 3]
-        val q4 = q[qo + 4]; val q5 = q[qo + 5]
-        val q6 = q[qo + 6]; val q7 = q[qo + 7]; val q8 = q[qo + 8]
-        val hasQ2 = !q2.isNaN()
+        val q0 = qReg[qo]; val q1 = qReg[qo + 1]; val q2 = qReg[qo + 2]
+        val q3 = qReg[qo + 3]; val q4 = qReg[qo + 4]; val q5 = qReg[qo + 5]
+        val hasQ3 = !q3.isNaN()
 
-        val k = minOf(NEIGHBOURS, size)
+        val k = minOf(RES_NEIGHBOURS, size)
         val heapIdx = IntArray(k)
         val heapDist = FloatArray(k)
         var heapSize = 0
@@ -478,20 +580,14 @@ class ForecastModel private constructor(
         for (i in 0 until size) {
             if (excludeMin >= 0 && abs(tsMin[i] - excludeMin) <= excludeSpan) continue
             val o = i * DIM
-            val a = feat[o] - q0
-            val b = feat[o + 1] - q1
-            val f2 = feat[o + 2]
-            val c = if (hasQ2 && !f2.isNaN()) f2 - q2 else 0f
-            val e = feat[o + 3] - q3
-            val f = feat[o + 4] - q4
-            val g = feat[o + 5] - q5
-            var dSq = a * a + b * b + c * c + e * e + f * f + g * g
-            if (useContext) {
-                val h6 = feat[o + 6] - q6
-                val h7 = feat[o + 7] - q7
-                val h8 = feat[o + 8] - q8
-                dSq += h6 * h6 + h7 * h7 + h8 * h8
-            }
+            val a = regFeat[o] - q0
+            val b = regFeat[o + 1] - q1
+            val c = regFeat[o + 2] - q2
+            val f3 = regFeat[o + 3]
+            val e = if (hasQ3 && !f3.isNaN()) f3 - q3 else 0f
+            val f = regFeat[o + 4] - q4
+            val g = regFeat[o + 5] - q5
+            val dSq = a * a + b * b + c * c + e * e + f * f + g * g
             if (heapSize < k) {
                 heapIdx[heapSize] = i
                 heapDist[heapSize] = dSq
@@ -507,7 +603,7 @@ class ForecastModel private constructor(
 
         val distSorted = heapDist.copyOf(heapSize)
         distSorted.sort()
-        val scale = maxOf(distSorted[heapSize / 2], 0.08f).toDouble()
+        val scale = maxOf(distSorted[heapSize / 2], 0.05f).toDouble()
 
         val weights = FloatArray(heapSize)
         var sumW = 0.0
@@ -546,7 +642,7 @@ class ForecastModel private constructor(
         for (h in 0 until 3) {
             var n = 0
             for (m in 0 until heapSize) {
-                val v = outc[heapIdx[m] * HORIZONS + h]
+                val v = resOut[heapIdx[m] * HORIZONS + h]
                 if (!v.isNaN()) {
                     valBuf[n] = v
                     wtBuf[n] = weights[m]
@@ -555,16 +651,22 @@ class ForecastModel private constructor(
             }
             if (n < MIN_NEIGHBOURS) return null
             sortPairs(valBuf, wtBuf, n)
-            ext[h] = weightedQuantile(valBuf, wtBuf, n, condExtQ)
-            lo[h] = weightedQuantile(valBuf, wtBuf, n, loQ)
-            mid[h] = weightedQuantile(valBuf, wtBuf, n, 0.5)
-            hi[h] = weightedQuantile(valBuf, wtBuf, n, 1.0 - loQ)
+            val qExt = weightedQuantile(valBuf, wtBuf, n, condExtQ)
+            val qLo = weightedQuantile(valBuf, wtBuf, n, loQ)
+            val q50 = weightedQuantile(valBuf, wtBuf, n, 0.5)
+            val qHi = weightedQuantile(valBuf, wtBuf, n, 1.0 - loQ)
+            val bp = basePred[h].toFloat()
+            val mVal = bp + q50
+            mid[h] = mVal
+            lo[h] = mVal + (qLo - q50) * FAN_CALIB_SCALE
+            hi[h] = mVal + (qHi - q50) * FAN_CALIB_SCALE
+            ext[h] = mVal + (qExt - q50) * FAN_CALIB_SCALE
             samples = minOf(samples, n)
         }
 
         var n30 = 0
         for (m in 0 until heapSize) {
-            val v = outc[heapIdx[m] * HORIZONS + 3]
+            val v = resOut[heapIdx[m] * HORIZONS + 3]
             if (!v.isNaN()) {
                 valBuf[n30] = v
                 wtBuf[n30] = weights[m]
@@ -573,13 +675,48 @@ class ForecastModel private constructor(
         }
         var mid30 = Float.NaN
         var lo30 = Float.NaN
+        var hi30 = Float.NaN
+        var ext30 = Float.NaN
         if (n30 >= MIN_NEIGHBOURS) {
             sortPairs(valBuf, wtBuf, n30)
-            lo30 = weightedQuantile(valBuf, wtBuf, n30, loQ)
-            mid30 = weightedQuantile(valBuf, wtBuf, n30, 0.5)
+            val qExt30 = weightedQuantile(valBuf, wtBuf, n30, condExtQ)
+            val qLo30 = weightedQuantile(valBuf, wtBuf, n30, loQ)
+            val q5030 = weightedQuantile(valBuf, wtBuf, n30, 0.5)
+            val qHi30 = weightedQuantile(valBuf, wtBuf, n30, 1.0 - loQ)
+            val m30 = basePred[3].toFloat() + q5030
+            mid30 = m30
+            lo30 = m30 + (qLo30 - q5030) * FAN_CALIB_SCALE
+            hi30 = m30 + (qHi30 - q5030) * FAN_CALIB_SCALE
+            ext30 = m30 + (qExt30 - q5030) * FAN_CALIB_SCALE
         }
 
-        return FanDeltas(mid, lo, hi, samples, ext, mid30, lo30, meanIob, meanAct)
+        var n60 = 0
+        for (m in 0 until heapSize) {
+            val v = resOut[heapIdx[m] * HORIZONS + 4]
+            if (!v.isNaN()) {
+                valBuf[n60] = v
+                wtBuf[n60] = weights[m]
+                n60++
+            }
+        }
+        var mid60 = Float.NaN
+        var lo60 = Float.NaN
+        var hi60 = Float.NaN
+        var ext60 = Float.NaN
+        if (n60 >= MIN_NEIGHBOURS) {
+            sortPairs(valBuf, wtBuf, n60)
+            val qExt60 = weightedQuantile(valBuf, wtBuf, n60, condExtQ)
+            val qLo60 = weightedQuantile(valBuf, wtBuf, n60, loQ)
+            val q5060 = weightedQuantile(valBuf, wtBuf, n60, 0.5)
+            val qHi60 = weightedQuantile(valBuf, wtBuf, n60, 1.0 - loQ)
+            val m60 = basePred[4].toFloat() + q5060
+            mid60 = m60
+            lo60 = m60 + (qLo60 - q5060) * FAN_CALIB_SCALE
+            hi60 = m60 + (qHi60 - q5060) * FAN_CALIB_SCALE
+            ext60 = m60 + (qExt60 - q5060) * FAN_CALIB_SCALE
+        }
+
+        return FanDeltas(mid, lo, hi, samples, ext, mid30, lo30, meanIob, meanAct, ctxShift15, hi30, ext30, mid60, lo60, hi60, ext60)
     }
 
     /** Gelernte Extremlinie: so stark fiel der Wert nur in [permille] Promille aller Zeitpunkte (negativ). */
@@ -590,30 +727,84 @@ class ForecastModel private constructor(
     }
 
     /**
-     * Selbstkontrolle: wie oft lag der Wert nach 15 Minuten tatsaechlich im Faecher? Geprueft an bis zu
-     * [maxChecks] Zeitpunkten seit [sinceMillis]; die jeweilige Umgebung (+-[SELF_CHECK_EXCLUDE_MIN] min) zaehlt
-     * dabei nicht als "aehnliche Situation". @return (Anteil in Prozent, Anzahl) oder null.
+     * Selbstkontrolle: wie oft lag der Wert nach [horizonMinutes] Minuten tatsaechlich im Faecher?
      */
-    fun selfCheck(coverage: Int, sinceMillis: Long, maxChecks: Int = 200): Pair<Int, Int>? {
+    fun selfCheck(
+        coverage: Int,
+        sinceMillis: Long,
+        maxChecks: Int = 200,
+        horizonMinutes: Int = 15
+    ): Pair<Int, Int>? {
+        val hIdx = when {
+            horizonMinutes >= 45 -> 4
+            horizonMinutes >= 22 -> 3
+            else -> 2
+        }
         val since = (sinceMillis / 60_000L).toInt()
         val idx = ArrayList<Int>()
-        for (i in 0 until size) if (tsMin[i] >= since && !outc[i * HORIZONS + 2].isNaN()) idx.add(i)
+        for (i in 0 until size) if (tsMin[i] >= since && !outc[i * HORIZONS + hIdx].isNaN()) idx.add(i)
         if (idx.size < 20) return null
         val stride = maxOf(1, idx.size / maxChecks)
         var inside = 0
         var total = 0
         var p = 0
+        val bp = DoubleArray(HORIZONS)
         while (p < idx.size) {
             val i = idx[p]
-            val f = fanFor(feat, i * DIM, coverage, tsMin[i], SELF_CHECK_EXCLUDE_MIN)
+            for (h in 0 until HORIZONS) bp[h] = basePredAt[i * HORIZONS + h].toDouble()
+            val f = fanFor(regFeat, i * DIM, bp, coverage, tsMin[i], SELF_CHECK_EXCLUDE_MIN)
             if (f != null) {
-                val y = outc[i * HORIZONS + 2]
-                if (y >= f.lo[2] && y <= f.hi[2]) inside++
-                total++
+                val (loH, hiH) = when (hIdx) {
+                    3 -> f.lo30 to f.hi30
+                    4 -> f.lo60 to f.hi60
+                    else -> f.lo[2] to f.hi[2]
+                }
+                val y = outc[i * HORIZONS + hIdx]
+                if (!loH.isNaN() && !hiH.isNaN()) {
+                    if (y >= loH && y <= hiH) inside++
+                    total++
+                }
             }
             p += stride
         }
         return if (total < 20) null else (inside * 100.0 / total).roundToInt() to total
+    }
+
+    /** Kausaler 80%-Pinball-Verlust je Horizont (5/10/15/30/60 min) fuer die Ensemble-Gewichtung. */
+    fun horizonLosses(coverage: Int, sinceMillis: Long, maxChecks: Int = 120): DoubleArray? {
+        val loQ = (100 - coverage.coerceIn(50, 98)) / 200.0
+        val since = (sinceMillis / 60_000L).toInt()
+        val idx = ArrayList<Int>()
+        for (i in 0 until size) if (tsMin[i] >= since && !outc[i * HORIZONS + 2].isNaN()) idx.add(i)
+        if (idx.size < 20) return null
+        val stride = maxOf(1, idx.size / maxChecks)
+        val sum = DoubleArray(HORIZONS)
+        val cnt = IntArray(HORIZONS)
+        val bp = DoubleArray(HORIZONS)
+        var p = 0
+        while (p < idx.size) {
+            val i = idx[p]
+            for (h in 0 until HORIZONS) bp[h] = basePredAt[i * HORIZONS + h].toDouble()
+            val f = fanFor(regFeat, i * DIM, bp, coverage, tsMin[i], SELF_CHECK_EXCLUDE_MIN)
+            if (f != null) {
+                for (h in 0 until HORIZONS) {
+                    val y = outc[i * HORIZONS + h]
+                    if (y.isNaN()) continue
+                    val (loH, hiH) = when (h) {
+                        3 -> f.lo30 to f.hi30
+                        4 -> f.lo60 to f.hi60
+                        else -> f.lo[h] to f.hi[h]
+                    }
+                    if (loH.isNaN() || hiH.isNaN()) continue
+                    fun loss(q: Double, pred: Float): Double = if (y >= pred) q * (y - pred) else (1 - q) * (pred - y)
+                    sum[h] += 0.5 * (loss(loQ, loH) + loss(1.0 - loQ, hiH))
+                    cnt[h]++
+                }
+            }
+            p += stride
+        }
+        val out = DoubleArray(HORIZONS) { h -> if (cnt[h] >= 15) sum[h] / cnt[h] else Double.NaN }
+        return if (out.any { it.isFinite() }) out else null
     }
 
     /**
@@ -628,8 +819,10 @@ class ForecastModel private constructor(
         val count = IntArray(3)
         var inside = 0
         var i = 0
+        val bp = DoubleArray(HORIZONS)
         while (i < size) {
-            val f = fanFor(feat, i * DIM, coverage, tsMin[i], excludeSpan)
+            for (h in 0 until HORIZONS) bp[h] = basePredAt[i * HORIZONS + h].toDouble()
+            val f = fanFor(regFeat, i * DIM, bp, coverage, tsMin[i], excludeSpan)
             if (f != null) {
                 for (h in 0 until 3) {
                     val y = outc[i * HORIZONS + h]
@@ -647,27 +840,40 @@ class ForecastModel private constructor(
     }
 
     companion object {
-        /** Merkmale je Situation: Tempo, Niveau, Tempoaenderung, Abweichung, Tageszeit (2), IOB, KH, Aktivitaet. */
-        const val DIM = 9
-        const val HORIZONS = 4
-        val HORIZON_MINUTES = intArrayOf(5, 10, 15, 30)
+        /** Merkmale im Regime-Raum: Tempo, Kurzfrist-Abweichung, Niveau, lokale Unruhe, Tageszeit (2). */
+        const val DIM = 6
+        const val RIDGE_DIM = 16
+        const val CTX_DIM = 4
+        const val HORIZONS = 5
+        val HORIZON_MINUTES = intArrayOf(5, 10, 15, 30, 60)
         /** Gewicht der Tageszeit: 12 Stunden Abstand zaehlen so viel wie [DAY_WEIGHT] * 2 Einheiten der anderen Merkmale. */
         const val DAY_WEIGHT = 0.5
         const val CONTEXT_WEIGHT = 0.65
         const val RESIDUAL_SCALE = 12.0
         const val NEIGHBOURS = 200
+        const val RES_NEIGHBOURS = 250
         const val MIN_NEIGHBOURS = 30
         const val MIN_SAMPLES = 1500
         const val MIN_EXTREME_SAMPLES = 2000
         const val MAX_SAMPLES = 120_000
         const val EXCLUDE_MIN = 30
         const val SELF_CHECK_EXCLUDE_MIN = 60
-        private const val RECENCY_TAU_DAYS = 90.0
+        private const val RECENCY_TAU_DAYS = 60.0
+        private const val RIDGE_LAMBDA = 60.0
+        private const val CTX_LAMBDA = 180.0
+        private const val MIN_CTX_SAMPLES = 300
+        private const val FAN_CALIB_SCALE = 1.04f
         private const val HALF_WINDOW_MS = 150_000L          // Zielwert = Mittel der Live-Werte +-2,5 min
-        private const val PREV_GAP_MS = 10L * 60_000L        // Tempo "vor 10 Minuten" ...
-        private const val PREV_MAX_MS = 14L * 60_000L        // ... hoechstens 14 Minuten alt
+        private const val PREV_GAP_MS = 8L * 60_000L         // Tempo "vor ~10 Minuten" ...
+        private const val PREV_MAX_MS = 16L * 60_000L        // ... hoechstens 16 Minuten alt
+        internal const val SHORT_WIN_MS = 10L * 60_000L
+        internal const val SHORT_TAU_MIN = 4.0
+        internal const val SHORT_MIN_SPAN_MS = 4L * 60_000L
+        internal const val LONG_WIN_MS = 40L * 60_000L
+        internal const val LONG_TAU_MIN = 20.0
+        internal const val LONG_MIN_SPAN_MS = 20L * 60_000L
 
-        /** Merkmale skaliert ablegen (gleiche Skalierung fuer Aufbau und Abfrage). */
+        /** Merkmale skaliert ablegen (kompatibel fuer Tests). */
         internal fun fill(
             dst: FloatArray,
             off: Int,
@@ -676,11 +882,7 @@ class ForecastModel private constructor(
             prevRate: Double?,
             fitted: Double,
             minuteOfDay: Int,
-            dayWeight: Double,
-            iob: Double = 0.0,
-            carbs: Double = 0.0,
-            activity: Double = 0.0,
-            contextWeight: Double = 0.0
+            dayWeight: Double
         ) {
             dst[off] = rate.toFloat()
             dst[off + 1] = ((value - 140) / 40.0).toFloat()
@@ -689,9 +891,118 @@ class ForecastModel private constructor(
             val angle = 2.0 * Math.PI * (((minuteOfDay % 1440) + 1440) % 1440) / 1440.0
             dst[off + 4] = (dayWeight * cos(angle)).toFloat()
             dst[off + 5] = (dayWeight * sin(angle)).toFloat()
-            dst[off + 6] = (contextWeight * (iob / 3.0).coerceIn(0.0, 3.0)).toFloat()
-            dst[off + 7] = (contextWeight * (carbs / 40.0).coerceIn(0.0, 3.0)).toFloat()
-            dst[off + 8] = (contextWeight * (activity * 1.1).coerceIn(0.0, 2.0)).toFloat()
+        }
+
+        private fun fillRegime(
+            dst: FloatArray,
+            off: Int,
+            rate20: Double,
+            rateShort: Double?,
+            value: Int,
+            volatility: Double?,
+            minuteOfDay: Int,
+            dayWeight: Double
+        ) {
+            val r20 = rate20.coerceIn(-5.0, 5.0)
+            val dShort = abs((rateShort ?: r20).coerceIn(-5.0, 5.0) - r20).coerceIn(0.0, 3.0)
+            val vz = (value - 140) / 40.0
+            val angle = 2.0 * Math.PI * (((minuteOfDay % 1440) + 1440) % 1440) / 1440.0
+            dst[off] = r20.toFloat()
+            dst[off + 1] = (dShort * 0.7).toFloat()
+            dst[off + 2] = (vz * 0.6).toFloat()
+            dst[off + 3] = if (volatility == null) Float.NaN else ((volatility.coerceIn(0.0, 20.0) / 3.0) * 0.8).toFloat()
+            dst[off + 4] = (dayWeight * cos(angle)).toFloat()
+            dst[off + 5] = (dayWeight * sin(angle)).toFloat()
+        }
+
+        private fun fillRidge(
+            dst: DoubleArray,
+            rate20: Double,
+            rateShort: Double?,
+            lastStep: Double?,
+            rateLong: Double?,
+            accPer10Min: Double?,
+            value: Int,
+            fitted: Double,
+            minuteOfDay: Int,
+            dayWeight: Double
+        ) {
+            val r20 = rate20.coerceIn(-5.0, 5.0)
+            val r8 = (rateShort ?: r20).coerceIn(-5.0, 5.0)
+            val ls = (lastStep ?: r8).coerceIn(-5.0, 5.0)
+            val r40 = (rateLong ?: r20).coerceIn(-5.0, 5.0)
+            val ac = (accPer10Min ?: 0.0).coerceIn(-4.0, 4.0)
+            val res = (value - fitted).coerceIn(-25.0, 25.0)
+            val vz = (value - 140.0) / 40.0
+            val dayScale = if (dayWeight > 0.0) 1.0 else 0.0
+            val angle = 2.0 * Math.PI * (((minuteOfDay % 1440) + 1440) % 1440) / 1440.0
+            dst[0] = 1.0
+            dst[1] = r20
+            dst[2] = tanh(r20 / 1.5)
+            dst[3] = maxOf(0.0, r20)
+            dst[4] = r8 - r20
+            dst[5] = ls - r8
+            dst[6] = r40 - r20
+            dst[7] = ac
+            dst[8] = res
+            dst[9] = vz
+            dst[10] = vz * vz
+            dst[11] = vz * r20
+            dst[12] = dayScale * cos(angle)
+            dst[13] = dayScale * sin(angle)
+            dst[14] = dayScale * cos(2.0 * angle)
+            dst[15] = dayScale * sin(2.0 * angle)
+        }
+
+        private fun fillCtx(
+            dst: DoubleArray,
+            bolusActivity15: Double,
+            carbs: Double,
+            activityLoad: Double,
+            bolusIob: Double
+        ) {
+            dst[0] = (bolusActivity15 * 2.0).coerceIn(0.0, 6.0)
+            dst[1] = (carbs / 40.0).coerceIn(0.0, 3.0)
+            dst[2] = activityLoad.coerceIn(0.0, 1.5)
+            dst[3] = (activityLoad.coerceIn(0.0, 1.5) * minOf(bolusIob, 4.0) / 2.0).coerceIn(0.0, 3.0)
+        }
+
+        private fun dot(a: DoubleArray, b: DoubleArray): Double {
+            var s = 0.0
+            for (i in a.indices) s += a[i] * b[i]
+            return s
+        }
+
+        private fun solveSpd(a: Array<DoubleArray>, b: DoubleArray): DoubleArray {
+            val n = b.size
+            val l = Array(n) { DoubleArray(n) }
+            for (i in 0 until n) {
+                for (j in 0..i) {
+                    var sum = a[i][j]
+                    for (k in 0 until j) sum -= l[i][k] * l[j][k]
+                    if (i == j) {
+                        if (!sum.isFinite() || sum <= 1e-12) return DoubleArray(n)
+                        l[i][j] = sqrt(sum)
+                    } else {
+                        l[i][j] = sum / l[j][j]
+                    }
+                }
+            }
+            val y = DoubleArray(n)
+            for (i in 0 until n) {
+                var sum = b[i]
+                for (k in 0 until i) sum -= l[i][k] * y[k]
+                y[i] = sum / l[i][i]
+            }
+            val x = DoubleArray(n)
+            for (i in n - 1 downTo 0) {
+                var sum = y[i]
+                for (k in i + 1 until n) sum -= l[k][i] * x[k]
+                val v = sum / l[i][i]
+                if (!v.isFinite()) return DoubleArray(n)
+                x[i] = v
+            }
+            return x
         }
 
         /** Ortszeit des Geraets in Minuten seit Mitternacht (mit Sommerzeit). */
@@ -700,7 +1011,7 @@ class ForecastModel private constructor(
             return (((local / 60_000L) % 1440L + 1440L) % 1440L).toInt()
         }
 
-        /** In-place Insertion-Sort nach [vals] (fuer <= 200 Nachbarn allokationsfrei). */
+        /** In-place Insertion-Sort nach [vals] (fuer <= 250 Nachbarn allokationsfrei). */
         private fun sortPairs(vals: FloatArray, wts: FloatArray, n: Int) {
             for (i in 1 until n) {
                 val v = vals[i]
@@ -781,10 +1092,25 @@ class ForecastModel private constructor(
                 lo[h] = (m - half).toFloat()
                 hi[h] = (m + half).toFloat()
             }
-            return FanDeltas(mid, lo, hi, 0)
+            val m30 = (0.15 * rate * 30.0).toFloat()
+            val half30 = (2.4 * 30.0.pow(0.75) * widen).toFloat()
+            val m60 = (0.08 * rate * 60.0).toFloat()
+            val half60 = (2.4 * 60.0.pow(0.75) * widen).toFloat()
+            return FanDeltas(
+                mid = mid,
+                lo = lo,
+                hi = hi,
+                samples = 0,
+                mid30 = m30,
+                lo30 = m30 - half30,
+                hi30 = m30 + half30,
+                mid60 = m60,
+                lo60 = m60 - half60,
+                hi60 = m60 + half60
+            )
         }
 
-        /** [ts]/[values]: nur Live-Werte, aufsteigend nach Zeit. Optional mit [journal] fuer IOB/KH/Bewegungs-Kontext. */
+        /** [ts]/[values]: nur Live-Werte, aufsteigend nach Zeit. Optional mit [journal] fuer Stufe-2-Kontext. */
         fun build(
             ts: LongArray,
             values: IntArray,
@@ -798,11 +1124,28 @@ class ForecastModel private constructor(
             for (i in 0 until n) prefix[i + 1] = prefix[i] + values[i]
             val rate = DoubleArray(n) { Double.NaN }
             val fitted = DoubleArray(n)
+            val vol = DoubleArray(n) { 2.0 }
+            val rateShort = DoubleArray(n) { Double.NaN }
+            val rateLong = DoubleArray(n) { Double.NaN }
+            val lastStep = DoubleArray(n) { Double.NaN }
+
             for (i in 0 until n) {
-                val e = TrendEstimator.estimate(ts, values, i) ?: continue
-                rate[i] = e.ratePerMin
-                fitted[i] = e.fitted
+                val e = TrendEstimator.estimate(ts, values, i)
+                if (e != null) {
+                    rate[i] = e.ratePerMin
+                    fitted[i] = e.fitted
+                    vol[i] = e.volatility
+                }
+                val es = TrendEstimator.estimate(ts, values, i, SHORT_WIN_MS, SHORT_TAU_MIN, 2, SHORT_MIN_SPAN_MS)
+                if (es != null) rateShort[i] = es.ratePerMin
+                val el = TrendEstimator.estimate(ts, values, i, LONG_WIN_MS, LONG_TAU_MIN, 4, LONG_MIN_SPAN_MS)
+                if (el != null) rateLong[i] = el.ratePerMin
+                if (i > 0) {
+                    val dtMin = (ts[i] - ts[i - 1]) / 60_000.0
+                    if (dtMin in 1.0..10.0) lastStep[i] = (values[i] - values[i - 1]) / dtMin
+                }
             }
+
             val out = FloatArray(n * HORIZONS)
             val allCount = IntArray(3)
             for (i in 0 until n) {
@@ -828,60 +1171,97 @@ class ForecastModel private constructor(
                 arr.sort()
                 arr
             }
-            // Brauchbare Punkte: Tempo jetzt und vor ~10 Minuten bekannt, mindestens ein 5..15-min-Zielwert vorhanden.
+
+            // Brauchbare Punkte: gueltige 20-min-Steigung + mind. ein 5..15-min-Zielwert;
+            // fehlende prevRate im [8..16]-min-Fenster wird zeitnormiert toleriert statt den Punkt zu verwerfen.
             val keep = ArrayList<Int>()
-            val prevRate = DoubleArray(n) { Double.NaN }
+            val accArr = DoubleArray(n) { Double.NaN }
             var j = -1
             for (i in 0 until n) {
                 while (j + 1 < n && ts[j + 1] <= ts[i] - PREV_GAP_MS) j++
-                if (rate[i].isNaN() || j < 0) continue
-                if (ts[i] - ts[j] > PREV_MAX_MS || rate[j].isNaN()) continue
+                if (rate[i].isNaN()) continue
                 val o = i * HORIZONS
                 if (out[o].isNaN() && out[o + 1].isNaN() && out[o + 2].isNaN()) continue
-                prevRate[i] = rate[j]
+                if (j >= 0 && ts[i] - ts[j] <= PREV_MAX_MS && !rate[j].isNaN()) {
+                    val dtMin = ((ts[i] - ts[j]) / 60_000.0).coerceAtLeast(1.0)
+                    accArr[i] = (rate[i] - rate[j]) * (10.0 / dtMin)
+                }
                 keep.add(i)
             }
 
-            val hasJournalContext = journal != null && (
-                journal.doses.count { it.kind == InsulinKind.BOLUS } +
-                    journal.meals.size +
-                    journal.activities.count { !ActivityTracker.isSleep(it) }
-                ) >= 5
-            val cw = if (hasJournalContext) CONTEXT_WEIGHT else 0.0
+            val boluses = journal?.doses?.filter { it.kind == InsulinKind.BOLUS && it.units > 0.0 }?.sortedBy { it.time }.orEmpty()
+            val meals = journal?.meals?.filter { it.carbs > 0.0 }?.sortedBy { it.time }.orEmpty()
+            val acts = journal?.activities?.filter { !ActivityTracker.isSleep(it) }?.sortedBy { it.start }.orEmpty()
+            val hasJournalContext = (boluses.size + meals.size + acts.size) >= 5
+            val journalStartTs = if (hasJournalContext) {
+                minOf(
+                    boluses.firstOrNull()?.time ?: Long.MAX_VALUE,
+                    meals.firstOrNull()?.time ?: Long.MAX_VALUE,
+                    acts.firstOrNull()?.start ?: Long.MAX_VALUE
+                )
+            } else Long.MAX_VALUE
 
             val from = maxOf(0, keep.size - MAX_SAMPLES)
             val size = keep.size - from
-            val feat = FloatArray(size * DIM)
+            val regFeat = FloatArray(size * DIM)
             val outc = FloatArray(size * HORIZONS)
+            val resOut = FloatArray(size * HORIZONS) { Float.NaN }
+            val basePredAt = FloatArray(size * HORIZONS)
             val tsMin = IntArray(size)
             val iobAt = FloatArray(size)
             val actAt = FloatArray(size)
 
-            // Sortierte Indizes fuer schnellen O(N)-Kontext-Abgleich ueber Sliding-Windows.
+            val xCgmAll = Array(size) { DoubleArray(RIDGE_DIM) }
+            val xCtxAll = if (hasJournalContext) Array(size) { DoubleArray(CTX_DIM) } else emptyArray()
+            val inJournal = BooleanArray(size)
+
             val bolusCurve = journal?.therapy?.bolusCurve()
-            val bolusWindowMs = if (journal != null) journal.therapy.bolusDurationMin.toLong() * 60_000L else 0L
-            val boluses = if (hasJournalContext) journal!!.doses.filter { it.kind == InsulinKind.BOLUS && it.units > 0.0 }.sortedBy { it.time } else emptyList()
-            val meals = if (hasJournalContext) journal!!.meals.filter { it.carbs > 0.0 }.sortedBy { it.time } else emptyList()
-            val acts = if (hasJournalContext) journal!!.activities.filter { !ActivityTracker.isSleep(it) }.sortedBy { it.start } else emptyList()
+            val bolusDurMin = journal?.therapy?.bolusDurationMin?.toDouble() ?: 360.0
+            val bolusWindowMs = (bolusDurMin * 60_000.0).toLong()
             var dStart = 0; var dEnd = 0
             var mStart = 0; var mEnd = 0
             var aStart = 0; var aEnd = 0
 
+            val maxTsMs = if (size > 0) ts[keep[from + size - 1]] else now
             for (p in 0 until size) {
                 val i = keep[from + p]
                 val t = ts[i]
-                var iob = 0.0
-                var carbs = 0.0
-                var act = 0.0
-                if (hasJournalContext && bolusCurve != null) {
+                val mod = minuteOfDay(t, zone)
+                fillRegime(
+                    regFeat, p * DIM, rate[i],
+                    rateShort[i].takeIf { !it.isNaN() },
+                    values[i], vol[i], mod, dayWeight
+                )
+                fillRidge(
+                    xCgmAll[p], rate[i],
+                    rateShort[i].takeIf { !it.isNaN() },
+                    lastStep[i].takeIf { !it.isNaN() },
+                    rateLong[i].takeIf { !it.isNaN() },
+                    accArr[i].takeIf { !it.isNaN() },
+                    values[i], fitted[i], mod, dayWeight
+                )
+                val oo = i * HORIZONS
+                val po = p * HORIZONS
+                for (h in 0 until HORIZONS) outc[po + h] = out[oo + h]
+                tsMin[p] = (t / 60_000L).toInt()
+
+                if (hasJournalContext && bolusCurve != null && t >= journalStartTs) {
+                    inJournal[p] = true
                     while (dEnd < boluses.size && boluses[dEnd].time <= t) dEnd++
                     while (dStart < dEnd && t - boluses[dStart].time >= bolusWindowMs) dStart++
+                    var iob = 0.0
+                    var act15 = 0.0
                     for (k in dStart until dEnd) {
-                        iob += boluses[k].units * bolusCurve.remaining((t - boluses[k].time) / 60_000.0)
+                        val el = (t - boluses[k].time) / 60_000.0
+                        if (el in 0.0..bolusDurMin) {
+                            iob += boluses[k].units * bolusCurve.remaining(el)
+                            act15 += boluses[k].units * bolusCurve.activity(el) * 15.0
+                        }
                     }
 
                     while (mEnd < meals.size && meals[mEnd].time <= t) mEnd++
                     while (mStart < mEnd && t - meals[mStart].time >= 180L * 60_000L) mStart++
+                    var carbs = 0.0
                     for (k in mStart until mEnd) {
                         val el = (t - meals[k].time) / 60_000.0
                         val rem = if (el <= 15.0) 1.0 else ((180.0 - el) / 165.0).coerceIn(0.0, 1.0)
@@ -894,6 +1274,7 @@ class ForecastModel private constructor(
                         val evEnd = if (ev.end > 0L) ev.end else maxOf(ev.lastAt, ev.start)
                         if (t - evEnd > 4L * 60 * 60_000L) aStart++ else break
                     }
+                    var act = 0.0
                     for (k in aStart until aEnd) {
                         val ev = acts[k]
                         val ongoing = ev.end == 0L
@@ -918,23 +1299,101 @@ class ForecastModel private constructor(
                         }
                         if (load > act) act = load
                     }
+                    iobAt[p] = iob.toFloat()
+                    actAt[p] = act.toFloat()
+                    fillCtx(xCtxAll[p], act15, carbs, act, iob)
                 }
-                iobAt[p] = iob.toFloat()
-                actAt[p] = act.toFloat()
-                fill(
-                    feat, p * DIM, rate[i], values[i], prevRate[i], fitted[i],
-                    minuteOfDay(t, zone), dayWeight,
-                    iob = iob, carbs = carbs, activity = act, contextWeight = cw
-                )
-                val oo = i * HORIZONS
-                val po = p * HORIZONS
-                outc[po] = out[oo]
-                outc[po + 1] = out[oo + 1]
-                outc[po + 2] = out[oo + 2]
-                outc[po + 3] = out[oo + 3]
-                tsMin[p] = (t / 60_000L).toInt()
             }
-            return ForecastModel(feat, outc, tsMin, iobAt, actAt, size, now, allFalls, dayWeight, cw, hasJournalContext)
+
+            // Stufe 1: CGM-Ridge je Horizont fitten (aktualitaetsgewichtet)
+            val wCgm = Array(HORIZONS) { DoubleArray(RIDGE_DIM) }
+            val wCtx = Array(HORIZONS) { DoubleArray(CTX_DIM) }
+            var ctxSamples = 0
+            if (size >= MIN_SAMPLES) {
+                for (h in 0 until HORIZONS) {
+                    val aMat = Array(RIDGE_DIM) { DoubleArray(RIDGE_DIM) }
+                    val bVec = DoubleArray(RIDGE_DIM)
+                    for (p in 0 until size) {
+                        val y = outc[p * HORIZONS + h]
+                        if (y.isNaN()) continue
+                        val ageDays = ((maxTsMs - ts[keep[from + p]]) / 86_400_000.0).coerceAtLeast(0.0)
+                        val w = exp(-ageDays / RECENCY_TAU_DAYS)
+                        val x = xCgmAll[p]
+                        val wy = w * y
+                        for (r in 0 until RIDGE_DIM) {
+                            val wxr = w * x[r]
+                            bVec[r] += wxr * y
+                            for (c in 0..r) aMat[r][c] += wxr * x[c]
+                        }
+                    }
+                    for (r in 0 until RIDGE_DIM) {
+                        for (c in 0 until r) aMat[c][r] = aMat[r][c]
+                        aMat[r][r] += if (r == 0) 1e-3 else RIDGE_LAMBDA
+                    }
+                    wCgm[h] = solveSpd(aMat, bVec)
+
+                    for (p in 0 until size) {
+                        val y = outc[p * HORIZONS + h]
+                        if (y.isNaN()) continue
+                        val pred1 = dot(xCgmAll[p], wCgm[h])
+                        basePredAt[p * HORIZONS + h] = pred1.toFloat()
+                        resOut[p * HORIZONS + h] = (y - pred1).toFloat()
+                    }
+                }
+
+                // Stufe 2: Kontext-Ridge ausschliesslich auf dem belegten Tagebuch-Zeitraum fitten
+                if (hasJournalContext) {
+                    for (p in 0 until size) if (inJournal[p] && !resOut[p * HORIZONS + 2].isNaN()) ctxSamples++
+                    if (ctxSamples >= MIN_CTX_SAMPLES) {
+                        for (h in 0 until HORIZONS) {
+                            val aMat = Array(CTX_DIM) { DoubleArray(CTX_DIM) }
+                            val bVec = DoubleArray(CTX_DIM)
+                            for (p in 0 until size) {
+                                if (!inJournal[p]) continue
+                                val rErr = resOut[p * HORIZONS + h]
+                                if (rErr.isNaN()) continue
+                                val xc = xCtxAll[p]
+                                for (r in 0 until CTX_DIM) {
+                                    bVec[r] += xc[r] * rErr
+                                    for (c in 0..r) aMat[r][c] += xc[r] * xc[c]
+                                }
+                            }
+                            for (r in 0 until CTX_DIM) {
+                                for (c in 0 until r) aMat[c][r] = aMat[r][c]
+                                aMat[r][r] += CTX_LAMBDA
+                            }
+                            wCtx[h] = solveSpd(aMat, bVec)
+
+                            for (p in 0 until size) {
+                                if (!inJournal[p]) continue
+                                val rErr = resOut[p * HORIZONS + h]
+                                if (rErr.isNaN()) continue
+                                val shift = dot(xCtxAll[p], wCtx[h])
+                                basePredAt[p * HORIZONS + h] = (basePredAt[p * HORIZONS + h] + shift).toFloat()
+                                resOut[p * HORIZONS + h] = (rErr - shift).toFloat()
+                            }
+                        }
+                    }
+                }
+            }
+
+            return ForecastModel(
+                regFeat = regFeat,
+                outc = outc,
+                resOut = resOut,
+                basePredAt = basePredAt,
+                tsMin = tsMin,
+                iobAt = iobAt,
+                actAt = actAt,
+                size = size,
+                builtAt = now,
+                allFalls = allFalls,
+                wCgm = wCgm,
+                wCtx = wCtx,
+                ctxLearned = hasJournalContext && ctxSamples >= MIN_CTX_SAMPLES,
+                dayWeight = dayWeight,
+                hasJournalContext = hasJournalContext
+            )
         }
     }
 }
@@ -1005,7 +1464,9 @@ data class TrendModelStatus(
     val extremeLearned: Boolean,
     /** Selbstkontrolle: Anteil der Werte im Faecher (Prozent), null = noch nicht bestimmbar. */
     val insidePct: Int?,
-    val checked: Int
+    val checked: Int,
+    /** Zusammenfassung des Auto-Fittings (Sensorrauschen, Dynamik, Ensemble-Gewichte). */
+    val autoFitNote: String? = null
 )
 
 /**
@@ -1014,11 +1475,13 @@ data class TrendModelStatus(
  */
 class TrendEngine {
     @Volatile private var model: ForecastModel? = null
+    private val immEngine = ImmForecastEngine()
+    @Volatile private var ensembleImmWeights: DoubleArray = doubleArrayOf(0.20, 0.25, 0.30, 0.40, 0.55)
     private var prevTrend: Trend? = null
     private var prevTrendTs = 0L
 
-    val modelSize: Int get() = model?.size ?: 0
-    val modelLearned: Boolean get() = model?.learned == true
+    val modelSize: Int get() = model?.size ?: immEngine.sampleCount
+    val modelLearned: Boolean get() = model?.learned == true || immEngine.isLearned
 
     fun modelDue(now: Long): Boolean {
         val m = model ?: return true
@@ -1030,12 +1493,46 @@ class TrendEngine {
         val (ts, v) = liveArrays(all, null)
         val built = ForecastModel.build(ts, v, now, journal = journal)
         model = built
+        immEngine.fit(all.filter { it.trend != Trend.UNKNOWN }, journal ?: Journal())
+
+        val since14d = now - 14L * 86_400_000L
+        val hLoss = if (built.learned) built.horizonLosses(80, since14d) else null
+        val iLoss = immEngine.horizonLosses(80, since14d)
+        val fallbackW = doubleArrayOf(0.15, 0.20, 0.28, 0.40, 0.55)
+        ensembleImmWeights = DoubleArray(5) { h ->
+            val lh = hLoss?.getOrNull(h) ?: Double.NaN
+            val li = iLoss?.getOrNull(h) ?: Double.NaN
+            when {
+                !built.learned -> 0.85
+                lh.isFinite() && li.isFinite() && lh > 0.05 && li > 0.05 -> {
+                    val invH = 1.0 / (lh * lh * lh * lh)
+                    val invI = 1.0 / (li * li * li * li)
+                    (invI / (invH + invI)).coerceIn(0.05, 0.95)
+                }
+                else -> fallbackW[h]
+            }
+        }
     }
 
     fun reset() {
         model = null
+        immEngine.reset()
+        ensembleImmWeights = doubleArrayOf(0.20, 0.25, 0.30, 0.40, 0.55)
         prevTrend = null
         prevTrendTs = 0L
+    }
+
+    fun autoFitNote(algorithm: ForecastAlgorithm): String? {
+        if (algorithm == ForecastAlgorithm.HYBRID) return null
+        val base = immEngine.autoFitSummary ?: return null
+        return if (algorithm == ForecastAlgorithm.ENSEMBLE) {
+            val w15 = (ensembleImmWeights[2] * 100).roundToInt()
+            val w30 = (ensembleImmWeights[3] * 100).roundToInt()
+            val w60 = (ensembleImmWeights[4] * 100).roundToInt()
+            "$base · IMM-Anteil ${w15}% (15m) / ${w30}% (30m) / ${w60}% (60m)"
+        } else {
+            base
+        }
     }
 
     /** Aktuelle Extremlinie als Aenderung (mg/dL, negativ) fuer 5/10/15 min - unabhaengig vom Pfeil. */
@@ -1043,21 +1540,53 @@ class TrendEngine {
 
     /** true, wenn die Extremlinie gerade aus dem eigenen Verlauf stammt (sonst Vorgabe-Tempo). */
     fun extremeLearned(s: Settings): Boolean =
-        s.extremeMode == ExtremeMode.LEARNED && model?.extremeDelta(2, s.extremeRarityPermille) != null
+        s.extremeMode == ExtremeMode.LEARNED &&
+            (model?.extremeDelta(2, s.extremeRarityPermille) != null ||
+                (s.forecastAlgorithm != ForecastAlgorithm.HYBRID && immEngine.isLearned))
 
-    fun selfCheck(coverage: Int, sinceMillis: Long): Pair<Int, Int>? =
-        model?.takeIf { it.learned }?.selfCheck(coverage, sinceMillis)
+    fun selfCheck(
+        coverage: Int,
+        sinceMillis: Long,
+        algorithm: ForecastAlgorithm = ForecastAlgorithm.HYBRID,
+        horizonMinutes: Int = 15
+    ): Pair<Int, Int>? = when (algorithm) {
+        ForecastAlgorithm.IMM_SLDS -> immEngine.selfCheck(coverage, sinceMillis, horizonMinutes)
+        ForecastAlgorithm.HYBRID -> model?.takeIf { it.learned }?.selfCheck(coverage, sinceMillis, horizonMinutes = horizonMinutes)
+        ForecastAlgorithm.ENSEMBLE -> {
+            val h = model?.takeIf { it.learned }?.selfCheck(coverage, sinceMillis, horizonMinutes = horizonMinutes)
+            val im = immEngine.selfCheck(coverage, sinceMillis, horizonMinutes)
+            val hIdx = when {
+                horizonMinutes >= 45 -> 4
+                horizonMinutes >= 22 -> 3
+                else -> 2
+            }
+            val w = ensembleImmWeights[hIdx]
+            when {
+                h != null && im != null -> ((1.0 - w) * h.first + w * im.first).roundToInt() to ((h.second + im.second) / 2)
+                h != null -> h
+                else -> im
+            }
+        }
+    }
 
     private fun extremeDelta(s: Settings, h: Int): Double {
         val minutes = TrendConfig.FORECAST_MINUTES[h]
+        return extremeDeltaForMinutes(s, minutes)
+    }
+
+    private fun extremeDeltaForMinutes(s: Settings, minutes: Int): Double {
         val manual = -s.extremeManualRate.coerceIn(TrendConfig.EXTREME_RATE_MIN, TrendConfig.EXTREME_RATE_MAX).toDouble() * minutes
         if (s.extremeMode == ExtremeMode.MANUAL) return manual
-        val learned = model?.extremeDelta(h, s.extremeRarityPermille)
-        return learned?.toDouble() ?: (-TrendConfig.EXTREME_RATE_DEFAULT.toDouble() * minutes)
+        val learned = when {
+            minutes <= 5 -> model?.extremeDelta(0, s.extremeRarityPermille)?.toDouble()
+            minutes <= 10 -> model?.extremeDelta(1, s.extremeRarityPermille)?.toDouble()
+            else -> model?.extremeDelta(2, s.extremeRarityPermille)?.toDouble()?.let { it * (minutes / 15.0) }
+        }
+        return learned ?: (-TrendConfig.EXTREME_RATE_DEFAULT.toDouble() * minutes)
     }
 
     /**
-     * @param recent gespeicherte Werte der letzten ~45 Minuten (Live-Werte tragen einen Trend != UNKNOWN)
+     * @param recent gespeicherte Werte der letzten ~50 Minuten (Live-Werte tragen einen Trend != UNKNOWN)
      * @param reading der aktuelle Messwert (zaehlt immer als Live-Wert)
      */
     fun evaluate(
@@ -1075,10 +1604,25 @@ class TrendEngine {
             prevTrend = null
             return null
         }
+        val estShort = TrendEstimator.estimate(
+            ts, v, end, ForecastModel.SHORT_WIN_MS, ForecastModel.SHORT_TAU_MIN, 2, ForecastModel.SHORT_MIN_SPAN_MS
+        )?.ratePerMin
+        val estLong = TrendEstimator.estimate(
+            ts, v, end, ForecastModel.LONG_WIN_MS, ForecastModel.LONG_TAU_MIN, 4, ForecastModel.LONG_MIN_SPAN_MS
+        )?.ratePerMin
+        val lastStepRate = if (end > 0) {
+            val dtMin = (ts[end] - ts[end - 1]) / 60_000.0
+            if (dtMin in 1.0..10.0) (v[end] - v[end - 1]) / dtMin else null
+        } else null
         var j = end
         while (j >= 0 && ts[end] - ts[j] < PREV_GAP_MS) j--
-        val prevRate = if (j >= 0 && ts[end] - ts[j] <= PREV_MAX_MS) {
-            TrendEstimator.estimate(ts, v, j)?.ratePerMin
+        val prevEst = if (j >= 0 && ts[end] - ts[j] <= PREV_MAX_MS) {
+            TrendEstimator.estimate(ts, v, j)
+        } else null
+        val prevRate = prevEst?.ratePerMin
+        val accPer10Min = if (prevEst != null) {
+            val dtMin = ((ts[end] - ts[j]) / 60_000.0).coerceAtLeast(1.0)
+            (est.ratePerMin - prevEst.ratePerMin) * (10.0 / dtMin)
         } else null
 
         val th = TrendConfig.thresholds(s)
@@ -1087,14 +1631,21 @@ class TrendEngine {
         prevTrend = trend
         prevTrendTs = reading.timestampEpochMillis
 
-        val forecast = if (!s.forecastEnabled) null else buildForecast(est, prevRate, trend, reading, s, journal, liveWatch)
+        val forecast = if (!s.forecastEnabled) null else buildForecast(
+            est, prevRate, estShort, estLong, lastStepRate, accPer10Min, trend, recent, reading, s, journal, liveWatch
+        )
         return TrendInfo(est.ratePerMin, est.weak, trend, reading.trend, forecast)
     }
 
     private fun buildForecast(
         est: TrendEstimate,
         prevRate: Double?,
+        rateShort: Double?,
+        rateLong: Double?,
+        lastStepRate: Double?,
+        accPer10Min: Double?,
         trend: Trend,
+        recent: List<GlucoseReading>,
         reading: GlucoseReading,
         s: Settings,
         journal: Journal?,
@@ -1103,6 +1654,86 @@ class TrendEngine {
         val ctx = if (s.forecastContextEnabled && (journal != null || liveWatch != null)) {
             ForecastContextBuilder.at(reading.timestampEpochMillis, journal, liveWatch)
         } else null
+        val note = ctx?.let { ForecastContextBuilder.formatNote(it) }
+        val base = reading.valueMgDl
+        fun at(delta: Double): Int = (base + delta).roundToInt().coerceIn(VALUE_MIN, VALUE_MAX)
+
+        val falling = trend == Trend.FALLING || trend == Trend.FALLING_QUICK
+        val sportRisk = ctx != null && ctx.activityLoad >= 0.4 && ctx.bolusIob >= 0.5 && est.ratePerMin <= 0.3
+        val wantExtreme = s.extremeEnabled && (falling || sportRisk)
+        val horizon = TrendConfig.normalizeHorizon(s.forecastHorizonMinutes)
+        val steps = TrendConfig.stepsForHorizon(horizon)
+
+        fun interp(minute: Int, anchors: IntArray, vals: DoubleArray): Double {
+            if (minute <= anchors[0]) return vals[0]
+            if (minute >= anchors.last()) return vals.last()
+            for (i in 0 until anchors.lastIndex) {
+                if (minute <= anchors[i + 1]) {
+                    val span = (anchors[i + 1] - anchors[i]).coerceAtLeast(1)
+                    val f = (minute - anchors[i]).toDouble() / span
+                    return vals[i] + f * (vals[i + 1] - vals[i])
+                }
+            }
+            return vals.last()
+        }
+
+        val immResult = if (s.forecastAlgorithm != ForecastAlgorithm.HYBRID) {
+            val immReadings = recent.filter {
+                it.trend != Trend.UNKNOWN && it.timestampEpochMillis < reading.timestampEpochMillis
+            } + reading
+            immEngine.evaluate(
+                recentReadings = immReadings,
+                journal = journal ?: Journal(),
+                watch = liveWatch,
+                contextEnabled = s.forecastContextEnabled,
+                coverage = s.forecastCoverage / 100.0,
+                extremeTail = (s.extremeRarityPermille / 1000.0).coerceIn(0.005, 0.25)
+            )
+        } else null
+
+        if (s.forecastAlgorithm == ForecastAlgorithm.IMM_SLDS && immResult != null) {
+            val sMid = steps.map { m -> immResult.stepMid[(m / 5 - 1).coerceIn(0, 11)] }
+            val sLo = List(steps.size) { k -> minOf(immResult.stepLo[(steps[k] / 5 - 1).coerceIn(0, 11)], sMid[k]) }
+            val sHi = List(steps.size) { k -> maxOf(immResult.stepHi[(steps[k] / 5 - 1).coerceIn(0, 11)], sMid[k]) }
+            val sExtreme = if (wantExtreme) {
+                var floorV = base
+                List(steps.size) { k ->
+                    val mMin = steps[k]
+                    val raw = if (s.extremeMode == ExtremeMode.MANUAL) {
+                        at(extremeDeltaForMinutes(s, mMin))
+                    } else {
+                        immResult.stepExtreme[(mMin / 5 - 1).coerceIn(0, 11)]
+                    }
+                    val e = minOf(raw, sLo[k], floorV)
+                    floorV = e
+                    e
+                }
+            } else null
+
+            return Forecast(
+                anchorTs = reading.timestampEpochMillis,
+                anchorValue = base,
+                mid = sMid.take(3),
+                lo = sLo.take(3),
+                hi = sHi.take(3),
+                extreme = sExtreme?.take(3),
+                learned = immResult.learned,
+                samples = immResult.samples,
+                mid30 = immResult.mid30,
+                lo30 = minOf(immResult.lo30, immResult.mid30),
+                contextNote = note,
+                mid60 = immResult.mid60,
+                lo60 = minOf(immResult.lo60, immResult.mid60),
+                regimeSummary = immResult.regimeSummary,
+                horizonMinutes = horizon,
+                stepMinutes = steps,
+                stepMid = sMid,
+                stepLo = sLo,
+                stepHi = sHi,
+                stepExtreme = sExtreme
+            )
+        }
+
         val m = model
         val learnedFan = if (m != null && m.learned) {
             m.fan(
@@ -1114,13 +1745,18 @@ class TrendEngine {
                 ForecastModel.minuteOfDay(reading.timestampEpochMillis),
                 context = ctx,
                 useContext = s.forecastContextEnabled,
-                extremePermille = s.extremeRarityPermille
+                extremePermille = s.extremeRarityPermille,
+                rateShort = rateShort,
+                rateLong = rateLong,
+                lastStepRate = lastStepRate,
+                volatility = est.volatility,
+                accPer10Min = accPer10Min
             )
         } else null
         val d = learnedFan ?: ForecastModel.fallback(est.ratePerMin, s.forecastCoverage)
 
-        // Physiologischer Schutz, falls aktive Belastung + Rest-Bolus noch kaum im bisherigen k-NN abgebildet sind.
-        val extraRate = if (s.forecastContextEnabled && ctx != null) {
+        // Physiologischer Schutz, falls aktive Belastung + Rest-Bolus noch kaum in Stufe-2/k-NN abgebildet sind.
+        val rawExtraRate = if (s.forecastContextEnabled && ctx != null) {
             val unseenAct = (ctx.activityLoad - (learnedFan?.meanActivity?.toDouble() ?: 0.0)).coerceAtLeast(0.0)
             val unseenIob = (ctx.bolusIob - (learnedFan?.meanIob?.toDouble() ?: 0.0)).coerceAtLeast(0.0)
             val carbBuffer = 1.0 - (ctx.activeCarbs / 60.0).coerceIn(0.0, 0.7)
@@ -1129,70 +1765,186 @@ class TrendEngine {
                     .coerceIn(-1.5, 0.0)
             } else 0.0
         } else 0.0
+        val learnedCtxRate = if (learnedFan != null && learnedFan.ctxShift15 < 0f) (learnedFan.ctxShift15 / 15.0) else 0.0
+        val extraRate = if (rawExtraRate < 0.0) (rawExtraRate - learnedCtxRate).coerceIn(-1.5, 0.0) else 0.0
 
-        val base = reading.valueMgDl
-        fun at(delta: Double): Int = (base + delta).roundToInt().coerceIn(VALUE_MIN, VALUE_MAX)
-
-        val mins = TrendConfig.FORECAST_MINUTES
-        val mid = List(3) { h -> at(d.mid[h].toDouble() + 0.5 * extraRate * mins[h]) }
-        val lo = List(3) { h -> minOf(at(d.lo[h].toDouble() + extraRate * mins[h]), mid[h]) }
-        val hi = List(3) { h -> maxOf(at(d.hi[h].toDouble()), mid[h]) }
-
-        val falling = trend == Trend.FALLING || trend == Trend.FALLING_QUICK
-        val sportRisk = ctx != null && ctx.activityLoad >= 0.4 && ctx.bolusIob >= 0.5 && est.ratePerMin <= 0.3
-        val extreme = if (s.extremeEnabled && (falling || sportRisk)) {
-            var floorV = base
-            List(3) { h ->
-                val min = mins[h]
-                val baseExtDelta = when {
-                    s.extremeMode == ExtremeMode.MANUAL -> extremeDelta(s, h)
-                    d.extreme != null && !d.extreme[h].isNaN() -> d.extreme[h].toDouble()
-                    else -> extremeDelta(s, h)
+        val widen = if (s.forecastCoverage >= 90) 1.3 else 1.0
+        val hAnchors = ForecastModel.HORIZON_MINUTES
+        val hMid5 = DoubleArray(5)
+        val hLo5 = DoubleArray(5)
+        val hHi5 = DoubleArray(5)
+        val hExt5 = DoubleArray(5)
+        for (h in 0 until 3) {
+            val min = hAnchors[h].toDouble()
+            hMid5[h] = at(d.mid[h].toDouble() + 0.5 * extraRate * min).toDouble()
+            hLo5[h] = minOf(at(d.lo[h].toDouble() + extraRate * min).toDouble(), hMid5[h])
+            hHi5[h] = maxOf(at(d.hi[h].toDouble()).toDouble(), hMid5[h])
+        }
+        val mid30Delta = when {
+            !d.mid30.isNaN() -> d.mid30.toDouble()
+            ctx != null && ctx.activityLoad >= 0.4 && ctx.bolusIob >= 0.5 -> minOf(est.ratePerMin * 0.25, 0.0) * 30.0
+            else -> (hMid5[2] - base) * 1.45
+        }
+        hMid5[3] = at(mid30Delta + 0.5 * extraRate * 30.0).toDouble()
+        hLo5[3] = minOf(
+            if (!d.lo30.isNaN()) at(d.lo30.toDouble() + extraRate * 30.0).toDouble()
+            else at(mid30Delta - 2.4 * 30.0.pow(0.75) * widen + extraRate * 30.0).toDouble(),
+            hMid5[3]
+        )
+        hHi5[3] = maxOf(
+            if (!d.hi30.isNaN()) at(d.hi30.toDouble()).toDouble()
+            else at(mid30Delta + 2.4 * 30.0.pow(0.75) * widen).toDouble(),
+            hMid5[3]
+        )
+        val mid60Delta = when {
+            !d.mid60.isNaN() -> d.mid60.toDouble()
+            else -> (hMid5[3] - base) * 1.35
+        }
+        hMid5[4] = at(mid60Delta + 0.35 * extraRate * 60.0).toDouble()
+        hLo5[4] = minOf(
+            if (!d.lo60.isNaN()) at(d.lo60.toDouble() + 0.65 * extraRate * 60.0).toDouble()
+            else at(mid60Delta - 2.4 * 60.0.pow(0.75) * widen + 0.65 * extraRate * 60.0).toDouble(),
+            hMid5[4]
+        )
+        hHi5[4] = maxOf(
+            if (!d.hi60.isNaN()) at(d.hi60.toDouble()).toDouble()
+            else at(mid60Delta + 2.4 * 60.0.pow(0.75) * widen).toDouble(),
+            hMid5[4]
+        )
+        if (wantExtreme) {
+            for (h in 0 until 5) {
+                val mMin = hAnchors[h]
+                val rawExt = when {
+                    s.extremeMode == ExtremeMode.MANUAL -> extremeDeltaForMinutes(s, mMin)
+                    h < 3 && d.extreme != null && !d.extreme[h].isNaN() ->
+                        d.extreme[h].toDouble() + 1.2 * extraRate * mMin
+                    h == 3 && !d.ext30.isNaN() -> d.ext30.toDouble() + 1.0 * extraRate * 30.0
+                    h == 4 && !d.ext60.isNaN() -> d.ext60.toDouble() + 0.7 * extraRate * 60.0
+                    else -> extremeDeltaForMinutes(s, mMin) + 1.0 * extraRate * mMin
                 }
-                val shifted = baseExtDelta + if (s.extremeMode == ExtremeMode.LEARNED) 1.2 * extraRate * min else 0.0
-                val e = minOf(at(shifted), lo[h], floorV)
+                hExt5[h] = at(rawExt).toDouble()
+            }
+        }
+
+        val stepMidH = steps.map { mMin -> interp(mMin, hAnchors, hMid5).roundToInt().coerceIn(VALUE_MIN, VALUE_MAX) }
+        val stepLoH = List(steps.size) { k ->
+            minOf(interp(steps[k], hAnchors, hLo5).roundToInt().coerceIn(VALUE_MIN, VALUE_MAX), stepMidH[k])
+        }
+        val stepHiH = List(steps.size) { k ->
+            maxOf(interp(steps[k], hAnchors, hHi5).roundToInt().coerceIn(VALUE_MIN, VALUE_MAX), stepMidH[k])
+        }
+        val stepExtremeH = if (wantExtreme) {
+            var floorV = base
+            List(steps.size) { k ->
+                val raw = interp(steps[k], hAnchors, hExt5).roundToInt().coerceIn(VALUE_MIN, VALUE_MAX)
+                val e = minOf(raw, stepLoH[k], floorV)
                 floorV = e
                 e
             }
         } else null
 
-        val widen = if (s.forecastCoverage >= 90) 1.3 else 1.0
-        val mid30Raw = when {
-            !d.mid30.isNaN() -> at(d.mid30.toDouble() + 0.5 * extraRate * 30.0)
-            ctx != null && ctx.activityLoad >= 0.4 && ctx.bolusIob >= 0.5 -> {
-                val slope30 = minOf(est.ratePerMin * 0.25, 0.0) + 0.5 * extraRate
-                at(slope30 * 30.0)
+        if (s.forecastAlgorithm == ForecastAlgorithm.ENSEMBLE && immResult != null) {
+            val weightsAt5 = if (learnedFan == null) {
+                DoubleArray(5) { 0.85 }
+            } else {
+                ensembleImmWeights
             }
-            else -> null
-        }
-        val lo30Raw = when {
-            !d.lo30.isNaN() -> at(d.lo30.toDouble() + extraRate * 30.0)
-            mid30Raw != null -> at((mid30Raw - base).toDouble() - 2.4 * 30.0.pow(0.75) * widen + 0.5 * extraRate * 30.0)
-            else -> null
-        }
-        val lo30 = if (mid30Raw != null && lo30Raw != null) minOf(lo30Raw, mid30Raw) else lo30Raw
+            val stepMidE = ArrayList<Int>(steps.size)
+            val stepLoE = ArrayList<Int>(steps.size)
+            val stepHiE = ArrayList<Int>(steps.size)
+            for (k in steps.indices) {
+                val mMin = steps[k]
+                val immIdx = (mMin / 5 - 1).coerceIn(0, 11)
+                val wImm = interp(mMin, hAnchors, weightsAt5).coerceIn(0.05, 0.95)
+                val wHyb = 1.0 - wImm
+                val midVal = (wHyb * stepMidH[k] + wImm * immResult.stepMid[immIdx]).roundToInt().coerceIn(VALUE_MIN, VALUE_MAX)
+                val loVal = minOf((wHyb * stepLoH[k] + wImm * immResult.stepLo[immIdx]).roundToInt().coerceIn(VALUE_MIN, VALUE_MAX), midVal)
+                val hiVal = maxOf((wHyb * stepHiH[k] + wImm * immResult.stepHi[immIdx]).roundToInt().coerceIn(VALUE_MIN, VALUE_MAX), midVal)
+                stepMidE.add(midVal)
+                stepLoE.add(loVal)
+                stepHiE.add(hiVal)
+            }
+            val stepExtremeE = if (wantExtreme) {
+                var floorV = base
+                List(steps.size) { k ->
+                    val mMin = steps[k]
+                    val immIdx = (mMin / 5 - 1).coerceIn(0, 11)
+                    val wImm = interp(mMin, hAnchors, weightsAt5).coerceIn(0.05, 0.95)
+                    val wHyb = 1.0 - wImm
+                    val blended = if (s.extremeMode == ExtremeMode.MANUAL || stepExtremeH == null) {
+                        at(extremeDeltaForMinutes(s, mMin))
+                    } else {
+                        (wHyb * stepExtremeH[k] + wImm * immResult.stepExtreme[immIdx]).roundToInt().coerceIn(VALUE_MIN, VALUE_MAX)
+                    }
+                    val e = minOf(blended, stepLoE[k], floorV)
+                    floorV = e
+                    e
+                }
+            } else null
 
+            val w30 = weightsAt5[3]
+            val w60 = weightsAt5[4]
+            val mid30E = ((1.0 - w30) * hMid5[3] + w30 * immResult.mid30).roundToInt().coerceIn(VALUE_MIN, VALUE_MAX)
+            val lo30E = minOf(((1.0 - w30) * hLo5[3] + w30 * immResult.lo30).roundToInt().coerceIn(VALUE_MIN, VALUE_MAX), mid30E)
+            val mid60E = ((1.0 - w60) * hMid5[4] + w60 * immResult.mid60).roundToInt().coerceIn(VALUE_MIN, VALUE_MAX)
+            val lo60E = minOf(((1.0 - w60) * hLo5[4] + w60 * immResult.lo60).roundToInt().coerceIn(VALUE_MIN, VALUE_MAX), mid60E)
+
+            return Forecast(
+                anchorTs = reading.timestampEpochMillis,
+                anchorValue = base,
+                mid = stepMidE.take(3),
+                lo = stepLoE.take(3),
+                hi = stepHiE.take(3),
+                extreme = stepExtremeE?.take(3),
+                learned = learnedFan != null || immResult.learned,
+                samples = maxOf(d.samples, immResult.samples),
+                mid30 = mid30E,
+                lo30 = lo30E,
+                contextNote = note,
+                mid60 = mid60E,
+                lo60 = lo60E,
+                regimeSummary = immResult.regimeSummary,
+                horizonMinutes = horizon,
+                stepMinutes = steps,
+                stepMid = stepMidE,
+                stepLo = stepLoE,
+                stepHi = stepHiE,
+                stepExtreme = stepExtremeE
+            )
+        }
+
+        val mid30Out = hMid5[3].roundToInt().takeIf { !d.mid30.isNaN() || (ctx != null && ctx.activityLoad >= 0.4 && ctx.bolusIob >= 0.5) }
+        val lo30Out = if (mid30Out != null) minOf(hLo5[3].roundToInt(), mid30Out) else null
         return Forecast(
             anchorTs = reading.timestampEpochMillis,
             anchorValue = base,
-            mid = mid,
-            lo = lo,
-            hi = hi,
-            extreme = extreme,
+            mid = stepMidH.take(3),
+            lo = stepLoH.take(3),
+            hi = stepHiH.take(3),
+            extreme = stepExtremeH?.take(3),
             learned = learnedFan != null,
             samples = d.samples,
-            mid30 = mid30Raw,
-            lo30 = lo30,
-            contextNote = ctx?.let { ForecastContextBuilder.formatNote(it) }
+            mid30 = mid30Out,
+            lo30 = lo30Out,
+            contextNote = note,
+            mid60 = if (!d.mid60.isNaN()) hMid5[4].roundToInt() else null,
+            lo60 = if (!d.lo60.isNaN() && !d.mid60.isNaN()) minOf(hLo5[4].roundToInt(), hMid5[4].roundToInt()) else null,
+            regimeSummary = null,
+            horizonMinutes = horizon,
+            stepMinutes = steps,
+            stepMid = stepMidH,
+            stepLo = stepLoH,
+            stepHi = stepHiH,
+            stepExtreme = stepExtremeH
         )
     }
 
     companion object {
         const val REBUILD_MS = 6L * 60 * 60_000L          // Modell alle 6 Stunden neu lernen
         const val LEARN_WINDOW_MS = 90L * 24 * 60 * 60_000L
-        const val RECENT_WINDOW_MS = 45L * 60_000L
-        private const val PREV_GAP_MS = 10L * 60_000L
-        private const val PREV_MAX_MS = 14L * 60_000L
+        const val RECENT_WINDOW_MS = 120L * 60_000L
+        private const val PREV_GAP_MS = 8L * 60_000L
+        private const val PREV_MAX_MS = 16L * 60_000L
         private const val PREV_VALID_MS = 10L * 60_000L   // aelterer Pfeil zaehlt nicht mehr fuer die Traegheit
         private const val VALUE_MIN = 20
         private const val VALUE_MAX = 500

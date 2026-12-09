@@ -537,7 +537,7 @@ private fun ValueView(
                     )
                 }
             }
-            // Tempo, Vorschau und Extremfall - nur zu einem aktuellen Wert.
+            // Tempo, Vorschau und Extremfall - nur zu einem aktuellen Wert (max. 2-3 Zeilen).
             if (!inGap && !stale && info != null) {
                 val muted = MaterialTheme.colorScheme.onSurfaceVariant
                 Spacer(Modifier.height(4.dp))
@@ -545,39 +545,24 @@ private fun ValueView(
                 val fc = info.forecast
                 if (fc != null) {
                     val limit = if (settings.alarmLowEnabled) settings.alarmLowMgDl else settings.target.lowMgDl
+                    val targetMin = fc.stepMinutes.lastOrNull() ?: 15
+                    val midEnd = fc.stepMid.lastOrNull() ?: fc.mid[2]
+                    val loEnd = fc.stepLo.lastOrNull() ?: fc.lo[2]
+                    val hiEnd = fc.stepHi.lastOrNull() ?: fc.hi[2]
                     Text(
-                        "in 15 min wahrscheinlich ${formatGlucose(fc.mid[2], settings.unit)} " +
-                            "(${formatGlucose(fc.lo[2], settings.unit)}–${formatGlucose(fc.hi[2], settings.unit)})",
+                        "in $targetMin min wahrscheinlich ${formatGlucose(midEnd, settings.unit)} " +
+                            "(${formatGlucose(loEnd, settings.unit)}–${formatGlucose(hiEnd, settings.unit)})",
                         style = MaterialTheme.typography.bodyMedium, color = muted
                     )
-                    val ex = fc.extreme
-                    if (ex != null) {
+                    val sEx = fc.stepExtreme
+                    if (sEx != null && sEx.isNotEmpty()) {
                         val minutes = fc.extremeMinutesTo(limit)
                         val tail = if (minutes != null && minutes > 0) {
                             " · frühestens in $minutes min unter ${formatGlucose(limit, settings.unit)}"
                         } else ""
                         Text(
-                            "im Extremfall ${formatGlucose(ex[2], settings.unit)}$tail",
+                            "im Extremfall ${formatGlucose(sEx.last(), settings.unit)}$tail",
                             style = MaterialTheme.typography.bodyMedium, color = zoneColor(Zone.LOW)
-                        )
-                    }
-                    val m30 = fc.mid30
-                    val l30 = fc.lo30
-                    if (m30 != null && (fc.contextNote != null || (l30 != null && l30 <= limit))) {
-                        val warn30 = l30 != null && l30 <= limit
-                        val tail30 = if (l30 != null && l30 < m30) " (unten bis ${formatGlucose(l30, settings.unit)})" else ""
-                        Text(
-                            "in 30 min grob ${formatGlucose(m30, settings.unit)}$tail30",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = if (warn30) zoneColor(Zone.LOW) else muted
-                        )
-                    }
-                    fc.contextNote?.let { note ->
-                        Text(
-                            "Kontext: $note",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = muted,
-                            textAlign = TextAlign.Center
                         )
                     }
                 }
@@ -619,7 +604,7 @@ private fun ValueView(
                 LowEventCard(event, settings, onVerdict = { vm.setLowVerdict(event, it) })
             }
 
-            Spacer(Modifier.height(16.dp))
+            Spacer(Modifier.height(8.dp))
             Row(
                 modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -632,7 +617,7 @@ private fun ValueView(
                     )
                 }
             }
-            Spacer(Modifier.height(8.dp))
+            Spacer(Modifier.height(4.dp))
             // key(rangeHours): beim Wechsel der Zeitskala Zoom/Verschiebung/Cursor zuruecksetzen, nicht beim Panning.
             key(rangeHours) {
                 val minEndAllowed = now - 365L * 86_400_000L
@@ -669,7 +654,7 @@ private fun ValueView(
                         windowEndMs = if (nextEnd >= now - 30_000L) null else nextEnd
                     },
                     onJumpToLive = { windowEndMs = null },
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp).height(256.dp)
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp).height(212.dp)
                 )
             }
 
@@ -679,7 +664,7 @@ private fun ValueView(
             if (panelForecast != null &&
                 LocalConfiguration.current.orientation == Configuration.ORIENTATION_PORTRAIT
             ) {
-                Spacer(Modifier.height(16.dp))
+                Spacer(Modifier.height(8.dp))
                 ForecastPanel(
                     history = s.history, fc = panelForecast, settings = settings,
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp),
@@ -831,9 +816,9 @@ private fun GlucoseChart(
     // Vorschau nur, wenn sie zum letzten gezeichneten Punkt gehoert. Dann reicht die Zeitachse
     // 17 Minuten in die Zukunft, und der Wertebereich schliesst Faecher und Extremlinie ein.
     val fc = forecast?.takeIf { isLive && pts.isNotEmpty() && it.anchorTs == ptsLastT }
-    val tAxis1 = t1 + (if (fc != null) 17L * 60_000L else 0L)
-    val fcLow = if (fc == null) Int.MAX_VALUE else minOf(fc.lo.min(), fc.extreme?.min() ?: Int.MAX_VALUE)
-    val fcHigh = fc?.hi?.max() ?: Int.MIN_VALUE
+    val tAxis1 = t1 + (if (fc != null) (fc.horizonMinutes + 2) * 60_000L else 0L)
+    val fcLow = if (fc == null) Int.MAX_VALUE else minOf(fc.stepLo.min(), fc.stepExtreme?.min() ?: Int.MAX_VALUE)
+    val fcHigh = fc?.stepHi?.max() ?: Int.MIN_VALUE
     val minValData = values.minOrNull() ?: target.lowMgDl
     val maxValData = values.maxOrNull() ?: target.highMgDl
     val autoMinV = (minOf(minValData, target.lowMgDl, fcLow) - 15).toFloat()
@@ -895,7 +880,7 @@ private fun GlucoseChart(
         }
         val f = curFc
         if (f != null) {
-            val mins = TrendConfig.FORECAST_MINUTES
+            val mins = f.stepMinutes
             for (k in mins.indices) {
                 val d = abs(f.anchorTs + mins[k] * 60_000L - t)
                 if (d < bestDist) { bestDist = d; best = pList.size + k }
@@ -914,8 +899,8 @@ private fun GlucoseChart(
             else -> {
                 val f = curFc ?: return null
                 val k = ci - pList.size
-                if (k !in TrendConfig.FORECAST_MINUTES.indices) return null
-                f.anchorTs + TrendConfig.FORECAST_MINUTES[k] * 60_000L
+                if (k !in f.stepMinutes.indices) return null
+                f.anchorTs + f.stepMinutes[k] * 60_000L
             }
         }
         val frac = (ts - curT0).toFloat() / totalSpan.toFloat()
@@ -1306,23 +1291,26 @@ private fun GlucoseChart(
                         if (iMin != lastIdx) mark(iMin, above = false)
                     }
                     // Vorschau: ueblicher Bereich als Flaeche, wahrscheinlicher Verlauf gestrichelt mit Punkten
-                    // bei 5/10/15 min, Extremlinie (nur bei fallendem Pfeil) gepunktet in der Tief-Farbe.
+                    // ueber die gewaehlten Zeitschritte, Extremlinie gepunktet in der Tief-Farbe.
                     if (fc != null && tAxis1 > t0) {
                         fun fx(minutes: Int): Float =
                             sx((fc.anchorTs + minutes * 60_000L - t0).toFloat() / (tAxis1 - t0).toFloat())
                         val ax = fx(0)
                         val ay = sy(fc.anchorValue.toFloat())
-                        val mins = TrendConfig.FORECAST_MINUTES
+                        val mins = fc.stepMinutes
+                        val sMid = fc.stepMid
+                        val sLo = fc.stepLo
+                        val sHi = fc.stepHi
                         val fan = Path().apply {
                             moveTo(ax, ay)
-                            for (k in mins.indices) lineTo(fx(mins[k]), sy(fc.hi[k].toFloat()))
-                            for (k in mins.indices.reversed()) lineTo(fx(mins[k]), sy(fc.lo[k].toFloat()))
+                            for (k in mins.indices) lineTo(fx(mins[k]), sy(sHi[k].toFloat()))
+                            for (k in mins.indices.reversed()) lineTo(fx(mins[k]), sy(sLo[k].toFloat()))
                             close()
                         }
                         drawPath(fan, accent.copy(alpha = 0.16f))
                         val midPath = Path().apply {
                             moveTo(ax, ay)
-                            for (k in mins.indices) lineTo(fx(mins[k]), sy(fc.mid[k].toFloat()))
+                            for (k in mins.indices) lineTo(fx(mins[k]), sy(sMid[k].toFloat()))
                         }
                         drawPath(
                             midPath, accent,
@@ -1332,15 +1320,15 @@ private fun GlucoseChart(
                             )
                         )
                         for (k in mins.indices) {
-                            val c = Offset(fx(mins[k]), sy(fc.mid[k].toFloat()))
+                            val c = Offset(fx(mins[k]), sy(sMid[k].toFloat()))
                             drawCircle(surfaceColor, 5.5f, c)
                             drawCircle(accent, 3.8f, c)
                         }
-                        val ex = fc.extreme
-                        if (ex != null) {
+                        val sEx = fc.stepExtreme
+                        if (sEx != null && sEx.size == mins.size) {
                             val exPath = Path().apply {
                                 moveTo(ax, ay)
-                                for (k in mins.indices) lineTo(fx(mins[k]), sy(ex[k].toFloat()))
+                                for (k in mins.indices) lineTo(fx(mins[k]), sy(sEx[k].toFloat()))
                             }
                             drawPath(
                                 exPath, lowZoneColor,
@@ -1520,14 +1508,17 @@ private fun GlucoseChart(
                     if (hit != null) extras.add("${fmtTime(hit.time)}: ${hit.carbs.roundToInt()} g KH")
                 }
                 if (extras.isNotEmpty()) line3 = extras.joinToString(" · ")
-            } else if (ci != null && fc != null && tAxis1 > t0 && ci - pts.size in TrendConfig.FORECAST_MINUTES.indices) {
+            } else if (ci != null && fc != null && tAxis1 > t0 && ci - pts.size in fc.stepMinutes.indices) {
                 val k = ci - pts.size
-                val minutes = TrendConfig.FORECAST_MINUTES[k]
+                val minutes = fc.stepMinutes[k]
                 val tk = fc.anchorTs + minutes * 60_000L
+                val mv = fc.stepMid[k]
+                val lv = fc.stepLo[k]
+                val hv = fc.stepHi[k]
                 cursorX = sxTime(tk)
-                cursorY = sy(fc.mid[k].toFloat())
-                cursorColor = zoneCol(target.zoneFor(fc.mid[k]))
-                line1 = "${formatGlucose(fc.mid[k], unit)} (${formatGlucose(fc.lo[k], unit)}–${formatGlucose(fc.hi[k], unit)})"
+                cursorY = sy(mv.toFloat())
+                cursorColor = zoneCol(target.zoneFor(mv))
+                line1 = "${formatGlucose(mv, unit)} (${formatGlucose(lv, unit)}–${formatGlucose(hv, unit)})"
                 line2 = "in $minutes min · ${fmtTime(tk)}"
             }
             if (!cursorX.isNaN() && cursorX in plotLeft..plotRight) {
