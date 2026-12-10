@@ -147,7 +147,15 @@ data class Settings(
     val quickTapLauncherEnabled: Boolean = false,
     val androidAutoAlerts: Boolean = true,
     val androidAutoMediaWidget: Boolean = false,
-    val androidAutoStatusNotification: Boolean = true
+    val androidAutoStatusNotification: Boolean = true,
+    // ===== WECKER & ERINNERUNGEN (Basisinsulin, SEA & Split-Bolus) =====
+    val basalReminderEnabled: Boolean = false,
+    val reminderOnPhone: Boolean = true,
+    val reminderOnWatch: Boolean = true,
+    val reminderUseAlarmSound: Boolean = false,
+    val basalReminderSnoozeMin: Int = 15,
+    val basalReminderRepeatMin: Int = 0,
+    val bolusTimerSnoozeMin: Int = 15
 )
 
 /**

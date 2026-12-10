@@ -133,61 +133,125 @@ internal object GlucoAutoRenderer {
         canvas.drawText("${unitLabel(snap.settings.unit)} · ${snap.subtitle}".take(38), size / 2f, 224f, paint)
 
         // 3h Sparkline im unteren Drittel
+        val chartRect = RectF(36f, 260f, size - 36f, size - 32f)
+        drawSparkline3h(canvas, chartRect, snap, paint, strokeWidth = 7f, endpointRadius = 11f)
+        return bmp
+    }
+
+    /** Kompakte 3h-Sparkline mit transparentem Hintergrund fuer das Startbildschirm-/Car-Widget. */
+    fun renderWidgetSparklineBitmap(
+        snap: DisplaySnapshot,
+        widthPx: Int = 480,
+        heightPx: Int = 150
+    ): Bitmap? {
+        val r = snap.reading ?: return null
+        val from = r.timestampEpochMillis - 3L * 3_600_000L
+        val pts = snap.history.filter { it.timestampEpochMillis in from..r.timestampEpochMillis }
+        if (pts.size < 2) return null
+
+        val bmp = Bitmap.createBitmap(widthPx, heightPx, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bmp)
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+        val chartRect = RectF(8f, 10f, widthPx - 10f, heightPx - 10f)
+        drawSparkline3h(canvas, chartRect, snap, paint, strokeWidth = 5f, endpointRadius = 8f)
+        return bmp
+    }
+
+    /** Kontrastreiches rundes Zahlen-Avatar-Icon fuer Android Auto MessagingStyle-Benachrichtigungen. */
+    fun renderStatusBadgeBitmap(snap: DisplaySnapshot, sizePx: Int = 128): Bitmap {
+        val bmp = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bmp)
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+        val radius = sizePx / 2f
+
+        paint.style = Paint.Style.FILL
+        paint.color = 0xFF121619.toInt()
+        canvas.drawCircle(radius, radius, radius - 2f, paint)
+
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = sizePx * 0.07f
+        paint.color = snap.zoneColorInt
+        canvas.drawCircle(radius, radius, radius - paint.strokeWidth / 2f - 2f, paint)
+
+        val numberText = snap.reading?.let { formatGlucose(it.valueMgDl, snap.settings.unit) } ?: "--"
+        paint.style = Paint.Style.FILL
+        paint.color = snap.zoneColorInt
+        paint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        paint.textAlign = Paint.Align.CENTER
+        paint.textSize = sizePx * 0.44f
+        val maxTextWidth = sizePx * 0.74f
+        val measured = paint.measureText(numberText)
+        if (measured > maxTextWidth && measured > 0f) {
+            paint.textSize = paint.textSize * (maxTextWidth / measured)
+        }
+        val fm = paint.fontMetrics
+        val baseline = radius - (fm.ascent + fm.descent) / 2f
+        canvas.drawText(numberText, radius, baseline, paint)
+        return bmp
+    }
+
+    private fun drawSparkline3h(
+        canvas: Canvas,
+        chartRect: RectF,
+        snap: DisplaySnapshot,
+        paint: Paint,
+        strokeWidth: Float,
+        endpointRadius: Float
+    ) {
+        val r = snap.reading ?: return
         val now = r.timestampEpochMillis
         val from = now - 3L * 3_600_000L
         val pts = snap.history.filter { it.timestampEpochMillis in from..now }.sortedBy { it.timestampEpochMillis }
-        val chartRect = RectF(36f, 260f, size - 36f, size - 32f)
-        if (pts.size >= 2) {
-            val minV = minOf(pts.minOf { it.valueMgDl }, snap.settings.target.lowMgDl) - 10
-            val maxV = maxOf(pts.maxOf { it.valueMgDl }, snap.settings.target.highMgDl) + 10
-            val span = (maxV - minV).coerceAtLeast(30).toFloat()
-            fun xOf(ts: Long): Float = chartRect.left + chartRect.width() * (ts - from).toFloat() / (3L * 3_600_000L).toFloat()
-            fun yOf(mg: Int): Float = chartRect.bottom - chartRect.height() * (mg - minV) / span
+        if (pts.size < 2) return
 
-            // Zielband
-            paint.style = Paint.Style.FILL
-            paint.color = 0x2A66BB6A
-            val yHi = yOf(snap.settings.target.highMgDl).coerceIn(chartRect.top, chartRect.bottom)
-            val yLo = yOf(snap.settings.target.lowMgDl).coerceIn(chartRect.top, chartRect.bottom)
-            canvas.drawRect(chartRect.left, yHi, chartRect.right, yLo, paint)
+        val minV = minOf(pts.minOf { it.valueMgDl }, snap.settings.target.lowMgDl) - 10
+        val maxV = maxOf(pts.maxOf { it.valueMgDl }, snap.settings.target.highMgDl) + 10
+        val span = (maxV - minV).coerceAtLeast(30).toFloat()
+        fun xOf(ts: Long): Float = chartRect.left + chartRect.width() * (ts - from).toFloat() / (3L * 3_600_000L).toFloat()
+        fun yOf(mg: Int): Float = chartRect.bottom - chartRect.height() * (mg - minV) / span
 
-            val path = Path()
-            pts.forEachIndexed { idx, p ->
-                val px = xOf(p.timestampEpochMillis)
-                val py = yOf(p.valueMgDl).coerceIn(chartRect.top, chartRect.bottom)
-                if (idx == 0) path.moveTo(px, py) else path.lineTo(px, py)
-            }
-            val area = Path(path).apply {
-                lineTo(xOf(pts.last().timestampEpochMillis), chartRect.bottom)
-                lineTo(xOf(pts.first().timestampEpochMillis), chartRect.bottom)
-                close()
-            }
-            paint.shader = LinearGradient(
-                0f, chartRect.top, 0f, chartRect.bottom,
-                (snap.zoneColorInt and 0x00FFFFFF) or 0x55000000,
-                0x00000000,
-                Shader.TileMode.CLAMP
-            )
-            canvas.drawPath(area, paint)
-            paint.shader = null
+        // Zielband
+        paint.style = Paint.Style.FILL
+        paint.color = 0x2A66BB6A
+        val yHi = yOf(snap.settings.target.highMgDl).coerceIn(chartRect.top, chartRect.bottom)
+        val yLo = yOf(snap.settings.target.lowMgDl).coerceIn(chartRect.top, chartRect.bottom)
+        canvas.drawRect(chartRect.left, yHi, chartRect.right, yLo, paint)
 
-            paint.style = Paint.Style.STROKE
-            paint.strokeWidth = 7f
-            paint.strokeCap = Paint.Cap.ROUND
-            paint.strokeJoin = Paint.Join.ROUND
-            paint.color = snap.zoneColorInt
-            canvas.drawPath(path, paint)
-
-            // Aktueller Endpunkt
-            paint.style = Paint.Style.FILL
-            canvas.drawCircle(
-                xOf(r.timestampEpochMillis),
-                yOf(r.valueMgDl).coerceIn(chartRect.top, chartRect.bottom),
-                11f,
-                paint
-            )
+        val path = Path()
+        pts.forEachIndexed { idx, p ->
+            val px = xOf(p.timestampEpochMillis)
+            val py = yOf(p.valueMgDl).coerceIn(chartRect.top, chartRect.bottom)
+            if (idx == 0) path.moveTo(px, py) else path.lineTo(px, py)
         }
-        return bmp
+        val area = Path(path).apply {
+            lineTo(xOf(pts.last().timestampEpochMillis), chartRect.bottom)
+            lineTo(xOf(pts.first().timestampEpochMillis), chartRect.bottom)
+            close()
+        }
+        paint.shader = LinearGradient(
+            0f, chartRect.top, 0f, chartRect.bottom,
+            (snap.zoneColorInt and 0x00FFFFFF) or 0x55000000,
+            0x00000000,
+            Shader.TileMode.CLAMP
+        )
+        canvas.drawPath(area, paint)
+        paint.shader = null
+
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = strokeWidth
+        paint.strokeCap = Paint.Cap.ROUND
+        paint.strokeJoin = Paint.Join.ROUND
+        paint.color = snap.zoneColorInt
+        canvas.drawPath(path, paint)
+
+        // Aktueller Endpunkt
+        paint.style = Paint.Style.FILL
+        canvas.drawCircle(
+            xOf(r.timestampEpochMillis),
+            yOf(r.valueMgDl).coerceIn(chartRect.top, chartRect.bottom),
+            endpointRadius,
+            paint
+        )
     }
 
     fun applyMediaWidgetEnabled(context: Context, enabled: Boolean) {
@@ -206,7 +270,7 @@ internal object GlucoAutoRenderer {
             PackageManager.COMPONENT_ENABLED_STATE_ENABLED
     }.getOrDefault(false)
 
-    private fun trendGlyph(t: Trend): String = when (t) {
+    internal fun trendGlyph(t: Trend): String = when (t) {
         Trend.RISING_QUICK -> "↑"
         Trend.RISING -> "↗"
         Trend.STABLE -> "→"

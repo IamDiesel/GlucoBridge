@@ -75,7 +75,11 @@ data class Food(
     /** Ob beim Auswaehlen dieses Lebensmittels direkt "gekocht" aktiv sein soll. */
     val defaultCooked: Boolean = false,
     /** Zwischengespeichertes Rohgewicht (g), bis nach dem Kochen das Endgewicht gewogen wird. */
-    val pendingRawGrams: Double? = null
+    val pendingRawGrams: Double? = null,
+    /** Optionales Foto des Produkts (Dateiname in files/journal/photos). */
+    val photo: String = "",
+    /** Weitere verknuepfte Strichcodes (z. B. andere Packungsgroesse desselben Produkts). */
+    val extraBarcodes: List<String> = emptyList()
 ) {
     /** KH je 100 g im gekochten/zubereiteten Zustand, falls Umrechnung oder Herstellerwert vorliegt. */
     fun cookedCarbsPer100g(): Double? {
@@ -88,6 +92,34 @@ data class Food(
 
     fun effectiveCarbsPer100g(cooked: Boolean): Double =
         if (cooked) cookedCarbsPer100g() ?: carbsPer100g else carbsPer100g
+
+    fun allBarcodes(): List<String> =
+        (listOf(barcode) + extraBarcodes)
+            .map { it.filter(Char::isDigit) }
+            .filter { it.isNotEmpty() }
+            .distinct()
+
+    fun matchesBarcode(code: String): Boolean =
+        allBarcodes().any { FoodDedupe.sameBarcode(it, code) }
+
+    fun withAddedBarcode(code: String): Food {
+        val digits = code.filter(Char::isDigit)
+        if (digits.isEmpty() || matchesBarcode(digits)) return this
+        return if (barcode.isBlank()) copy(barcode = digits)
+        else copy(extraBarcodes = extraBarcodes + digits)
+    }
+
+    fun withoutBarcode(code: String): Food {
+        val primaryMatches = barcode.isNotBlank() && FoodDedupe.sameBarcode(barcode, code)
+        val remainingExtra = extraBarcodes.filterNot { FoodDedupe.sameBarcode(it, code) }
+        return if (primaryMatches) {
+            val nextPrimary = remainingExtra.firstOrNull().orEmpty()
+            val rest = if (nextPrimary.isEmpty()) emptyList() else remainingExtra.drop(1)
+            copy(barcode = nextPrimary, extraBarcodes = rest)
+        } else {
+            copy(extraBarcodes = remainingExtra)
+        }
+    }
 }
 
 /** Eine Position einer Mahlzeit. Werte sind kopiert - spaeteres Aendern des Lebensmittels aendert alte Eintraege nicht. */
@@ -165,7 +197,15 @@ data class MealTemplate(
     /** Uebliche Tellerportion (g) fuer Topf-Rezepte. */
     val defaultPortionGrams: Double? = null,
     /** Gemerktes Leergewicht des Topfes / der Form (Tara in g). */
-    val potTareGrams: Double? = null
+    val potTareGrams: Double? = null,
+    /** Optionaler Strichcode fuer das gespeicherte Gericht / Fertiggericht. */
+    val barcode: String = "",
+    /** Optionales Foto des Gerichts (Dateiname in files/journal/photos). */
+    val photo: String = "",
+    /** Optional vom Nutzer hinterlegter Standard-SEA in Minuten (null = keiner). */
+    val defaultSeaMin: Int? = null,
+    /** Optionaler Standard-Split als kompakte Spezifikation (z. B. "60:0,40:120"). */
+    val defaultSplitSpec: String = ""
 ) {
     val carbs: Double get() = items.sumOf { it.carbs }
     val isPotRecipe: Boolean get() = (yieldGrams ?: 0.0).let { it.isFinite() && it > 0.0 }
@@ -177,6 +217,9 @@ data class MealTemplate(
             val p = defaultPortionGrams?.takeIf { it.isFinite() && it > 0.0 } ?: return carbs
             return carbs * (p / y)
         }
+
+    fun matchesBarcode(code: String): Boolean =
+        barcode.split(',').any { it.isNotBlank() && FoodDedupe.sameBarcode(it, code) }
 }
 
 enum class InsulinKind { BOLUS, BASAL }
@@ -210,6 +253,15 @@ data class ActivityEvent(
     val ongoing: Boolean get() = end == 0L
 }
 
+/** Geplante taegliche Basisinsulin-Gabe (Name, Uhrzeit in Minuten ab 00:00, Soll-IE, Erinnerung ein/aus). */
+data class BasalSlot(
+    val id: String,
+    val label: String,
+    val minuteOfDay: Int,
+    val units: Double,
+    val reminderEnabled: Boolean = true
+)
+
 /**
  * Therapie-Einstellungen des Nutzers. Listen haben je einen Wert fuer morgens / mittags / abends
  * (null = nicht eingetragen). Mahlzeiten-Faktor in IE je 10 g KH, Korrekturfaktor in mg/dL je IE.
@@ -240,7 +292,9 @@ data class TherapySettings(
     /** USDA FoodData Central bei der Online-Suche mit abfragen. */
     val usdaEnabled: Boolean = true,
     /** Mindestzahl ruhiger Faelle fuer eine Erfahrungskurve / Auswertung (1..20). */
-    val minQuietCases: Int = 3
+    val minQuietCases: Int = 3,
+    /** Flexibler Basal-Plan (Uhrzeiten & Mengen). Leer = aus [basalMorning]/[basalEvening] ableiten. */
+    val basalSchedule: List<BasalSlot> = emptyList()
 ) {
     /** Tageszeit zu einer Minute des Tages (0..1439). Abends reicht ueber Mitternacht bis zum Morgen. */
     fun dayPart(minuteOfDay: Int): DayPart = when {
@@ -255,6 +309,20 @@ data class TherapySettings(
     fun bolusCurve(): InsulinCurve = InsulinCurve(bolusPeakMin.toDouble(), bolusDurationMin.toDouble())
     fun effectiveBasalDurationHours(): Int = (basalDurationHours ?: defaultBasalDurationHours(basalName)).coerceIn(8, 72)
     fun basalCurve(): BasalCurve = BasalCurve(effectiveBasalDurationHours().toDouble())
+
+    fun effectiveBasalSchedule(): List<BasalSlot> {
+        if (basalSchedule.isNotEmpty()) return basalSchedule.sortedBy { it.minuteOfDay }
+        return buildList {
+            basalMorning?.takeIf { it > 0.0 }?.let { u ->
+                add(BasalSlot("legacy_morning", "Morgens", 7 * 60, u, reminderEnabled = false))
+            }
+            basalEvening?.takeIf { it > 0.0 }?.let { u ->
+                add(BasalSlot("legacy_evening", "Abends", 22 * 60, u, reminderEnabled = false))
+            }
+        }
+    }
+
+    fun totalBasalDaily(): Double = effectiveBasalSchedule().sumOf { it.units }
 }
 
 /** Typische Wirkdauer (h) anhand des Basal-Namens (z. B. Toujeo 36 h, Tresiba 42 h, Levemir 18 h, sonst 24 h). */
@@ -406,6 +474,26 @@ enum class ContextTag(val label: String, val effectWindowMs: Long) {
 /** Freie Notiz mit Zeit und optionaler Kontext-Marke (z. B. "blutig gemessen 92", Krankheit, Alkohol). */
 data class JournalNote(val id: String, val time: Long, val text: String, val tag: ContextTag? = null)
 
+enum class PlannedBolusKind { SEA_EAT, SPLIT_BOLUS, BASAL }
+
+enum class PlannedBolusStatus { PENDING, TAKEN, SKIPPED }
+
+/** Geplanter SEA-Ess-Timer oder zukuenftiger Split-Bolus (kein aktives Insulin bis zur Bestaetigung). */
+data class PlannedBolus(
+    val id: String,
+    val mealId: String = "",
+    val mealTitle: String = "",
+    val kind: PlannedBolusKind,
+    val plannedTime: Long,
+    val units: Double = 0.0,
+    val partIndex: Int = 2,
+    val partTotal: Int = 2,
+    val createdAt: Long = 0L,
+    val status: PlannedBolusStatus = PlannedBolusStatus.PENDING,
+    val takenDoseId: String = "",
+    val penStep: Double = 1.0
+)
+
 /** Der ganze Tagebuch-Bestand. Klein genug, um ihn im Speicher zu halten. */
 data class Journal(
     val foods: List<Food> = emptyList(),
@@ -416,10 +504,11 @@ data class Journal(
     val therapy: TherapySettings = TherapySettings(),
     /** Glukoseverlaeufe um die Mahlzeiten (siehe MealAnalysis). */
     val episodes: List<Episode> = emptyList(),
-    val notes: List<JournalNote> = emptyList()
+    val notes: List<JournalNote> = emptyList(),
+    val plannedBoluses: List<PlannedBolus> = emptyList()
 )
 
-enum class JournalPart { FOODS, TEMPLATES, MEALS, DOSES, ACTIVITIES, THERAPY, EPISODES, NOTES }
+enum class JournalPart { FOODS, TEMPLATES, MEALS, DOSES, ACTIVITIES, THERAPY, EPISODES, NOTES, PLANNED }
 
 interface JournalStore {
     suspend fun load(): Journal
@@ -502,7 +591,8 @@ object JournalCodec {
         f.barcode, f.uses, f.lastUsed, num(f.fatPer100g), num(f.proteinPer100g), num(f.kcalPer100g), MealTag.text(f.tags),
         f.verifiedAt, num(f.sugarPer100g), num(f.fiberPer100g),
         num(f.cookFactor), num(f.cookRawGrams), num(f.cookPreparedGrams), num(f.preparedCarbsPer100g),
-        f.cookFactorSource?.name ?: "", if (f.defaultCooked) 1 else 0, num(f.pendingRawGrams)
+        f.cookFactorSource?.name ?: "", if (f.defaultCooked) 1 else 0, num(f.pendingRawGrams),
+        f.photo, f.extraBarcodes.joinToString(",")
     )
 
     fun parseFood(line: String): Food? {
@@ -519,7 +609,9 @@ object JournalCodec {
             f.d(20)?.takeIf { it in 0.0..100.0 },
             f.s(21).takeIf { it.isNotEmpty() }?.let { srcName -> CookFactorSource.entries.firstOrNull { it.name == srcName } },
             f.s(22) == "1",
-            f.d(23)?.takeIf { it > 0.0 }
+            f.d(23)?.takeIf { it > 0.0 },
+            f.s(24),
+            f.s(25).split(',').map { it.trim() }.filter { it.isNotEmpty() }
         )
     }
 
@@ -545,7 +637,8 @@ object JournalCodec {
     fun templateLine(t: MealTemplate): String =
         listOf(
             esc(t.id), esc(t.name), itemsField(t.items), t.uses.toString(), t.lastUsed.toString(), MealTag.text(t.tags),
-            if (t.favorite) "1" else "0", num(t.yieldGrams), num(t.defaultPortionGrams), num(t.potTareGrams)
+            if (t.favorite) "1" else "0", num(t.yieldGrams), num(t.defaultPortionGrams), num(t.potTareGrams),
+            esc(t.barcode), esc(t.photo), t.defaultSeaMin?.toString() ?: "", esc(t.defaultSplitSpec)
         ).joinToString("\t")
 
     fun parseTemplate(line: String): MealTemplate? {
@@ -558,7 +651,39 @@ object JournalCodec {
             MealTag.parse(raw.getOrNull(5) ?: ""), raw.getOrNull(6) != "0",
             raw.getOrNull(7)?.toDoubleOrNull()?.takeIf { it.isFinite() && it > 0.0 },
             raw.getOrNull(8)?.toDoubleOrNull()?.takeIf { it.isFinite() && it > 0.0 },
-            raw.getOrNull(9)?.toDoubleOrNull()?.takeIf { it.isFinite() && it >= 0.0 }
+            raw.getOrNull(9)?.toDoubleOrNull()?.takeIf { it.isFinite() && it >= 0.0 },
+            unesc(raw.getOrNull(10) ?: ""),
+            unesc(raw.getOrNull(11) ?: ""),
+            raw.getOrNull(12)?.toIntOrNull()?.takeIf { it in -45..90 },
+            unesc(raw.getOrNull(13) ?: "")
+        )
+    }
+
+    fun plannedLine(p: PlannedBolus): String = line(
+        p.id, p.mealId, p.mealTitle, p.kind.name, p.plannedTime,
+        p.units, p.partIndex, p.partTotal, p.createdAt,
+        p.status.name, p.takenDoseId, p.penStep
+    )
+
+    fun parsePlanned(line: String): PlannedBolus? {
+        val f = split(line)
+        if (f.s(0).isEmpty()) return null
+        val kind = runCatching { PlannedBolusKind.valueOf(f.s(3)) }.getOrNull() ?: return null
+        val time = f.getOrNull(4)?.toLongOrNull() ?: return null
+        val status = runCatching { PlannedBolusStatus.valueOf(f.s(9)) }.getOrDefault(PlannedBolusStatus.PENDING)
+        return PlannedBolus(
+            id = f.s(0),
+            mealId = f.s(1),
+            mealTitle = f.s(2),
+            kind = kind,
+            plannedTime = time,
+            units = f.d(5) ?: 0.0,
+            partIndex = f.n(6).coerceAtLeast(1),
+            partTotal = f.n(7).coerceAtLeast(1),
+            createdAt = f.l(8),
+            status = status,
+            takenDoseId = f.s(10),
+            penStep = f.d(11)?.takeIf { it > 0.0 } ?: 1.0
         )
     }
 
@@ -612,6 +737,30 @@ object JournalCodec {
     private fun doubles(s: String?): List<Double?> = (s ?: "").split(';').let { p -> (0..2).map { p.getOrNull(it)?.toDoubleOrNull() } }
     private fun ints(s: String?): List<Int?> = (s ?: "").split(';').let { p -> (0..2).map { p.getOrNull(it)?.toIntOrNull() } }
 
+    private fun encodeBasalSchedule(list: List<BasalSlot>): String =
+        list.joinToString(";") { slot ->
+            val id = esc(slot.id.replace('|', ' ').replace(';', ',').ifBlank { "slot" })
+            val lbl = esc(slot.label.replace('|', ' ').replace(';', ','))
+            listOf(id, lbl, slot.minuteOfDay.coerceIn(0, 1439), slot.units, if (slot.reminderEnabled) 1 else 0).joinToString("|")
+        }
+
+    private fun parseBasalSchedule(raw: String?): List<BasalSlot> {
+        if (raw.isNullOrBlank()) return emptyList()
+        return raw.split(';').mapIndexedNotNull { idx, token ->
+            val p = token.split('|')
+            if (p.size < 4) return@mapIndexedNotNull null
+            val min = p[2].toIntOrNull()?.coerceIn(0, 1439) ?: return@mapIndexedNotNull null
+            val units = p[3].toDoubleOrNull()?.takeIf { it.isFinite() && it >= 0.0 } ?: return@mapIndexedNotNull null
+            BasalSlot(
+                id = unesc(p[0]).ifBlank { "slot_$idx" },
+                label = unesc(p[1]),
+                minuteOfDay = min,
+                units = units,
+                reminderEnabled = p.getOrNull(4) != "0"
+            )
+        }
+    }
+
     /** Einstellungen als Zeilen "schluessel=wert". */
     fun therapyLines(t: TherapySettings): List<String> = listOf(
         "morningStartMin=${t.morningStartMin}", "noonStartMin=${t.noonStartMin}", "eveningStartMin=${t.eveningStartMin}",
@@ -622,7 +771,8 @@ object JournalCodec {
         "basalName=${esc(t.basalName)}", "basalMorning=${num(t.basalMorning)}", "basalEvening=${num(t.basalEvening)}",
         "basalDurationHours=${t.basalDurationHours ?: ""}",
         "showInChart=${t.showInChart}", "usdaEnabled=${t.usdaEnabled}",
-        "minQuietCases=${t.minQuietCases}"
+        "minQuietCases=${t.minQuietCases}",
+        "basalSchedule=${encodeBasalSchedule(t.basalSchedule)}"
     )
 
     fun parseTherapy(lines: List<String>): TherapySettings {
@@ -652,7 +802,8 @@ object JournalCodec {
             basalDurationHours = m["basalDurationHours"]?.toIntOrNull()?.takeIf { it in 8..72 },
             showInChart = m["showInChart"] != "false",
             usdaEnabled = m["usdaEnabled"] != "false",
-            minQuietCases = m["minQuietCases"]?.toIntOrNull()?.coerceIn(1, 20) ?: d.minQuietCases
+            minQuietCases = m["minQuietCases"]?.toIntOrNull()?.coerceIn(1, 20) ?: d.minQuietCases,
+            basalSchedule = parseBasalSchedule(m["basalSchedule"])
         )
     }
 }

@@ -1,5 +1,9 @@
 package de.glucobridge.domain
 
+import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.roundToInt
+
 /*
  * FOTO-ERKENNUNG (Schnittstelle und Auswertung der Antwort; reine Logik).
  * Die Erkennung selbst laeuft auf dem Geraet und liegt in einem abschaltbaren Teil der App
@@ -30,6 +34,324 @@ interface PhotoRecognizer {
     suspend fun recognize(jpeg: ByteArray): PhotoResult
     /** Optionaler KI-Schaetzer fuer das Gewichtsverhaeltnis gegart/roh; null, falls nicht verfuegbar. */
     suspend fun estimateCookFactor(foodName: String, rawCarbsPer100g: Double): Double? = null
+    /** Naehrwert-Etikett aus Foto + OCR-Rohtext auslesen (Werte je 100 g / 100 ml). */
+    suspend fun recognizeNutritionLabel(jpeg: ByteArray, ocrText: String = ""): NutritionScanResult? = null
+    /** Marken- und Produktname fuer die Onlinesuche aus Produktfoto + OCR erkennen. */
+    suspend fun recognizeProductName(jpeg: ByteArray, ocrText: String = ""): String? = null
+    /** Naehrwerte aus kopiertem Text (Webseite / Zwischenablage) strukturiert extrahieren. */
+    suspend fun parseNutritionText(rawText: String): NutritionScanResult? = null
+    /** Gesprochene Mahlzeit (z. B. von der Smartwatch) in Lebensmittel + Mengen zerlegen. */
+    suspend fun parseSpokenMeal(spokenText: String): PhotoResult? = null
+}
+
+/** Ergebnis der Naehrwert-Extraktion (aus Etikett-Foto, OCR oder kopiertem Text). */
+data class NutritionScanResult(
+    val name: String = "",
+    val carbsPer100g: Double? = null,
+    val sugarPer100g: Double? = null,
+    val fiberPer100g: Double? = null,
+    val fatPer100g: Double? = null,
+    val proteinPer100g: Double? = null,
+    val kcalPer100g: Double? = null,
+    val portionName: String = "",
+    val portionGrams: Double? = null,
+    val rawText: String = "",
+    val usedAi: Boolean = false
+) {
+    val hasAnyNutrient: Boolean
+        get() = carbsPer100g != null || sugarPer100g != null || fiberPer100g != null ||
+            fatPer100g != null || proteinPer100g != null || kcalPer100g != null
+}
+
+/** Ergebnis der Plausibilitaetspruefung eines Lebensmittels. */
+data class NutritionValidation(
+    val warnings: List<String> = emptyList(),
+    val errors: List<String> = emptyList()
+) {
+    val isValid: Boolean get() = errors.isEmpty()
+}
+
+/**
+ * Parser, Prompts und Plausibilitaetspruefung fuer Naehrwert-Etiketten, Produkt-Vorderseiten und
+ * kopierten Webtext. Funktioniert rein regelbasiert offline und nahtlos kombiniert mit Gemini Nano + OCR.
+ */
+object NutritionLabelParser {
+    const val LABEL_PROMPT =
+        "Read the nutrition facts label in this photo (and optional OCR text below). Extract values STRICTLY per 100 g or 100 ml (NOT per serving if both columns exist). " +
+            "Reply ONLY with these exact lines (use '-' if not visible):\n" +
+            "Name: <German product name if visible, else ->\n" +
+            "KH: <carbohydrates per 100g/100ml as decimal number>\n" +
+            "Zucker: <sugars per 100g/100ml as decimal number>\n" +
+            "Ballaststoffe: <fiber per 100g/100ml as decimal number>\n" +
+            "Fett: <fat per 100g/100ml as decimal number>\n" +
+            "Eiweiss: <protein per 100g/100ml as decimal number>\n" +
+            "Kcal: <energy kcal per 100g/100ml>\n" +
+            "Portion: <serving size in g or ml as number, e.g. 30, or ->\n" +
+            "No explanations, no units."
+
+    const val PRODUCT_PROMPT =
+        "Look at this product package photo (and optional OCR text below). Identify the exact brand and German product name suitable for searching a food database. " +
+            "Reply with ONLY one line:\nProdukt: <Brand and Product Name>\nOr 'Produkt: -' if unreadable."
+
+    const val TEXT_PROMPT =
+        "Extract nutrition facts per 100 g or 100 ml from the text below (NOT per serving if both exist). " +
+            "Reply ONLY with these exact lines (use '-' if missing):\n" +
+            "Name: <Product name if present, else ->\n" +
+            "KH: <carbohydrates per 100g/100ml>\n" +
+            "Zucker: <sugars per 100g/100ml>\n" +
+            "Ballaststoffe: <fiber per 100g/100ml>\n" +
+            "Fett: <fat per 100g/100ml>\n" +
+            "Eiweiss: <protein per 100g/100ml>\n" +
+            "Kcal: <energy kcal per 100g/100ml>\n" +
+            "Portion: <serving size in g or ml, or ->"
+
+    private val KV_LINE = Regex("""^\s*[-*•]?\s*([A-Za-zÄÖÜäöüß]+)\s*[:=]\s*(.+)$""")
+    private val NUM_VAL = Regex("""<?\s*(\d{1,4}(?:[.,]\d{1,2})?)""")
+    private val NUM_WITH_OPT_UNIT = Regex("""<?\s*(\d{1,4}(?:[.,]\d{1,2})?)\s*(?:g|mg|kcal|kj|ml|%)?""", RegexOption.IGNORE_CASE)
+    private val NO_VAL = setOf("", "-", "–", "—", "n/a", "none", "unbekannt", "unknown", "?")
+
+    private fun normalizeKey(raw: String): String =
+        raw.trim().lowercase()
+            .replace("ä", "ae")
+            .replace("ö", "oe")
+            .replace("ü", "ue")
+            .replace("ß", "ss")
+
+    fun parseStructured(text: String, rawFallback: String = "", usedAi: Boolean = true): NutritionScanResult {
+        var name = ""
+        var carbs: Double? = null
+        var sugar: Double? = null
+        var fiber: Double? = null
+        var fat: Double? = null
+        var protein: Double? = null
+        var kcal: Double? = null
+        var portionG: Double? = null
+
+        for (raw in text.lines()) {
+            val m = KV_LINE.find(raw) ?: continue
+            val key = normalizeKey(m.groupValues[1])
+            val valStr = m.groupValues[2].trim()
+            if (valStr.lowercase() in NO_VAL) continue
+            val n = NUM_WITH_OPT_UNIT.find(valStr)?.groupValues?.get(1)?.replace(',', '.')?.toDoubleOrNull()
+            when {
+                key == "name" || key == "produkt" -> {
+                    val clean = valStr.trim().trim('"', '\'', '„', '“').take(60)
+                    if (clean.lowercase() !in NO_VAL && clean.any { it.isLetter() }) name = clean
+                }
+                key == "kh" || key.startsWith("kohlenhydrat") || key.startsWith("carb") ->
+                    if (n != null && n in 0.0..100.0) carbs = n
+                key.startsWith("zucker") || key.startsWith("sugar") ->
+                    if (n != null && n in 0.0..100.0) sugar = n
+                key.startsWith("ballast") || key.startsWith("fiber") || key.startsWith("fibre") ->
+                    if (n != null && n in 0.0..100.0) fiber = n
+                key == "fett" || key == "fat" ->
+                    if (n != null && n in 0.0..100.0) fat = n
+                key.startsWith("eiweis") || key.startsWith("protein") ->
+                    if (n != null && n in 0.0..100.0) protein = n
+                key == "kcal" || key.startsWith("energ") || key.startsWith("brenn") ->
+                    if (n != null && n in 0.0..950.0) kcal = n
+                key.startsWith("portion") || key.startsWith("serving") ->
+                    if (n != null && n in 1.0..2000.0) portionG = n
+            }
+        }
+        return NutritionScanResult(
+            name = name,
+            carbsPer100g = carbs,
+            sugarPer100g = sugar,
+            fiberPer100g = fiber,
+            fatPer100g = fat,
+            proteinPer100g = protein,
+            kcalPer100g = kcal,
+            portionGrams = portionG,
+            rawText = rawFallback,
+            usedAi = usedAi
+        )
+    }
+
+    /**
+     * Regelbasierter Parser fuer deutschen/englischen Etikett-OCR-Text oder kopierten Shop-Text.
+     * Bevorzugt bei 2-spaltigen Tabellen automatisch den "pro 100 g / 100 ml"-Wert.
+     */
+    fun parseFreeText(raw: String): NutritionScanResult {
+        if (raw.isBlank()) return NutritionScanResult()
+        val lines = raw.lines().map { it.trim() }.filter { it.isNotEmpty() }
+        val lowerFull = raw.lowercase()
+        // Prüfen, ob im Kopf "pro Portion" vor "100 g" steht -> dann ist Spalte 2 der 100g-Wert.
+        val idx100 = Regex("""\b100\s*(?:g|ml)\b""").find(lowerFull)?.range?.first
+        val idxPortion = Regex("""\b(?:pro|je|per)\s+(?:portion|serving|stück|riegel|becher|scheibe)\b""").find(lowerFull)?.range?.first
+        val portionColFirst = idxPortion != null && idx100 != null && idxPortion < idx100
+
+        fun extractColNumber(line: String, maxAllowed: Double): Double? {
+            // Zeilenende nach Prozentangaben (% RM / % RI) ignorieren, nur g/mg/ohne-% Zahlen sammeln.
+            val scrubbed = line.replace(Regex("""\b\d{1,3}(?:[.,]\d{1,2})?\s*%"""), " ")
+                .replace(Regex("""\b100\s*(?:g|ml)\b""", RegexOption.IGNORE_CASE), " ")
+            val nums = NUM_VAL.findAll(scrubbed)
+                .mapNotNull { it.groupValues[1].replace(',', '.').toDoubleOrNull() }
+                .filter { it in 0.0..maxAllowed }
+                .toList()
+            if (nums.isEmpty()) return null
+            return if (portionColFirst && nums.size >= 2) nums[1] else nums.first()
+        }
+
+        var carbs: Double? = null
+        var sugar: Double? = null
+        var fiber: Double? = null
+        var fat: Double? = null
+        var protein: Double? = null
+        var kcal: Double? = null
+        var kj: Double? = null
+        var portionG: Double? = null
+        var portionName = ""
+
+        val reCarbs = Regex("""\b(?:kohlenhydrate|carbohydrates?|carbs?|total\s+carbs?)\b""", RegexOption.IGNORE_CASE)
+        val reSugar = Regex("""\b(?:davon\s+zucker|zucker|of\s+which\s+sugars?|sugars?)\b""", RegexOption.IGNORE_CASE)
+        val reFiber = Regex("""\b(?:ballaststoffe|dietary\s+fiber|fibre|fiber)\b""", RegexOption.IGNORE_CASE)
+        val reFat = Regex("""\b(?:fett|total\s+fat|fat)\b""", RegexOption.IGNORE_CASE)
+        val reSatFat = Regex("""\b(?:gesättigt|gesaettigt|saturates?|saturated|davon\s+ges)""", RegexOption.IGNORE_CASE)
+        val reProtein = Regex("""(?<![\p{L}])(?:eiwei(?:ß|ss)|protein)(?![\p{L}])""", RegexOption.IGNORE_CASE)
+        val reEnergy = Regex("""\b(?:brennwert|energie|energy|kalorien|calories|kcal)\b""", RegexOption.IGNORE_CASE)
+        val rePortionLine = Regex("""(?:portion(?:sgr[öo][ßs]e)?|serving\s*size)\s*[:=]?\s*(.{0,40})""", RegexOption.IGNORE_CASE)
+
+        for (idx in lines.indices) {
+            val line = lines[idx]
+            val nextLine = lines.getOrNull(idx + 1).orEmpty()
+            fun numOnThisOrNext(maxVal: Double): Double? =
+                extractColNumber(line, maxVal) ?: extractColNumber(nextLine, maxVal)
+
+            if (sugar == null && reSugar.containsMatchIn(line)) {
+                sugar = numOnThisOrNext(100.0)
+            } else if (carbs == null && reCarbs.containsMatchIn(line)) {
+                carbs = numOnThisOrNext(100.0)
+            } else if (fiber == null && reFiber.containsMatchIn(line)) {
+                fiber = numOnThisOrNext(100.0)
+            } else if (fat == null && reFat.containsMatchIn(line) && !reSatFat.containsMatchIn(line)) {
+                fat = numOnThisOrNext(100.0)
+            } else if (protein == null && reProtein.containsMatchIn(line)) {
+                protein = numOnThisOrNext(100.0)
+            } else if (kcal == null && reEnergy.containsMatchIn(line)) {
+                val kcalMatch = Regex("""(\d{1,4}(?:[.,]\d{1,2})?)\s*kcal\b""", RegexOption.IGNORE_CASE).find(line + " " + nextLine)
+                if (kcalMatch != null) {
+                    kcal = kcalMatch.groupValues[1].replace(',', '.').toDoubleOrNull()?.takeIf { it in 0.0..950.0 }
+                } else {
+                    val kjMatch = Regex("""(\d{1,4}(?:[.,]\d{1,2})?)\s*kj\b""", RegexOption.IGNORE_CASE).find(line + " " + nextLine)
+                    if (kjMatch != null) {
+                        kj = kjMatch.groupValues[1].replace(',', '.').toDoubleOrNull()
+                    } else {
+                        kcal = extractColNumber(line, 950.0)
+                    }
+                }
+            }
+            if (portionG == null) {
+                rePortionLine.find(line)?.let { pm ->
+                    val seg = pm.groupValues[1]
+                    val gm = Regex("""(\d{1,4}(?:[.,]\d{1,2})?)\s*(g|ml)\b""", RegexOption.IGNORE_CASE).find(seg)
+                    if (gm != null) {
+                        portionG = gm.groupValues[1].replace(',', '.').toDoubleOrNull()?.takeIf { it in 1.0..2000.0 }
+                        if (line.contains("stück", true) || line.contains("riegel", true)) {
+                            portionName = if (line.contains("riegel", true)) "Riegel" else "Stück"
+                        }
+                    }
+                }
+            }
+        }
+        if (kcal == null && kj != null && kj > 0.0) {
+            kcal = (kj / 4.184).roundToInt().toDouble().takeIf { it in 0.0..950.0 }
+        }
+        return NutritionScanResult(
+            name = "",
+            carbsPer100g = carbs,
+            sugarPer100g = sugar,
+            fiberPer100g = fiber,
+            fatPer100g = fat,
+            proteinPer100g = protein,
+            kcalPer100g = kcal,
+            portionName = portionName,
+            portionGrams = portionG,
+            rawText = raw,
+            usedAi = false
+        )
+    }
+
+    fun merge(primary: NutritionScanResult?, fallback: NutritionScanResult): NutritionScanResult {
+        if (primary == null) return fallback
+        return NutritionScanResult(
+            name = primary.name.ifBlank { fallback.name },
+            carbsPer100g = primary.carbsPer100g ?: fallback.carbsPer100g,
+            sugarPer100g = primary.sugarPer100g ?: fallback.sugarPer100g,
+            fiberPer100g = primary.fiberPer100g ?: fallback.fiberPer100g,
+            fatPer100g = primary.fatPer100g ?: fallback.fatPer100g,
+            proteinPer100g = primary.proteinPer100g ?: fallback.proteinPer100g,
+            kcalPer100g = primary.kcalPer100g ?: fallback.kcalPer100g,
+            portionName = primary.portionName.ifBlank { fallback.portionName },
+            portionGrams = primary.portionGrams ?: fallback.portionGrams,
+            rawText = primary.rawText.ifBlank { fallback.rawText },
+            usedAi = primary.usedAi
+        )
+    }
+
+    fun parseProductQuery(aiText: String, ocrFallback: String = ""): String {
+        for (raw in aiText.lines()) {
+            val m = KV_LINE.find(raw)
+            if (m != null && FoodSearch.fold(m.groupValues[1]) in setOf("produkt", "name", "product")) {
+                val cand = m.groupValues[2].trim().trim('"', '\'', '„', '“')
+                if (cand.lowercase() !in NO_VAL && cand.any { it.isLetter() }) return cand.take(60)
+            }
+        }
+        val cleanAi = aiText.lines().firstOrNull { it.isNotBlank() && it.lowercase() !in NO_VAL }
+            ?.replace(Regex("""^(produkt|name)\s*[:=]\s*""", RegexOption.IGNORE_CASE), "")
+            ?.trim()
+            ?.takeIf { it.length in 2..60 && it.lowercase() !in NO_VAL && it.any(Char::isLetter) }
+        if (cleanAi != null) return cleanAi
+        // Fallback: typische aussagekraeftige Zeilen aus Front-OCR kombinieren (ohne reine Gewichtszahlen/Preise).
+        return ocrFallback.lines()
+            .map { it.trim() }
+            .filter { line ->
+                line.length in 3..40 &&
+                    line.count(Char::isLetter) >= 3 &&
+                    !Regex("""^\d+\s*(?:g|kg|ml|l|€|eur)\b""", RegexOption.IGNORE_CASE).matches(line)
+            }
+            .take(3)
+            .joinToString(" ")
+            .take(60)
+    }
+
+    /** Plausibilitaetspruefung gegen Zahlendreher und Spaltenverwechslung (pro Portion statt pro 100 g). */
+    fun validate(
+        carbs: Double?,
+        sugar: Double? = null,
+        fiber: Double? = null,
+        fat: Double? = null,
+        protein: Double? = null,
+        kcal: Double? = null
+    ): NutritionValidation {
+        val warnings = ArrayList<String>()
+        val errors = ArrayList<String>()
+
+        if (carbs != null && (carbs < 0.0 || carbs > 100.0)) {
+            errors.add("Kohlenhydrate je 100 g müssen zwischen 0 und 100 g liegen.")
+        }
+        if ((sugar != null && sugar < 0.0) || (fiber != null && fiber < 0.0) ||
+            (fat != null && fat < 0.0) || (protein != null && protein < 0.0) || (kcal != null && kcal < 0.0)
+        ) {
+            errors.add("Negative Nährwerte sind nicht möglich.")
+        }
+        if (carbs != null && sugar != null && sugar > carbs + 0.5) {
+            warnings.add("Zucker (${sugar} g) ist höher als Kohlenhydrate (${carbs} g) – Zahlendreher oder Spalte prüfen.")
+        }
+        if (carbs != null && fat != null && protein != null && (carbs + fat + protein) > 105.0) {
+            warnings.add("Summe aus KH + Fett + Eiweiß (> 105 g je 100 g) ist unplausibel.")
+        } else if ((carbs ?: 0.0) + (fat ?: 0.0) + (protein ?: 0.0) + (fiber ?: 0.0) > 115.0) {
+            warnings.add("Summe der Makronährstoffe je 100 g übersteigt 100 g – Werte bitte prüfen.")
+        }
+        if (kcal != null && kcal > 10.0 && (carbs != null || fat != null || protein != null)) {
+            val expected = 4.0 * (carbs ?: 0.0) + 4.0 * (protein ?: 0.0) + 9.0 * (fat ?: 0.0)
+            val diff = abs(kcal - expected)
+            if (diff > max(40.0, 0.25 * kcal)) {
+                warnings.add("Energie (${kcal.roundToInt()} kcal) weicht von Makros ab (~${expected.roundToInt()} kcal) – ggf. Zahlendreher oder Portionsspalte?")
+            }
+        }
+        return NutritionValidation(warnings = warnings, errors = errors)
+    }
 }
 
 object PhotoAnswer {

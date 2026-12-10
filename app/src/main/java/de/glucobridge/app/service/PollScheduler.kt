@@ -112,5 +112,6 @@ class BootReceiver : BroadcastReceiver() {
             runBlocking { app.container.settingsStore.load().backgroundEnabled && app.container.hasSession() }
         }.getOrDefault(false)
         if (wanted) GlucoseMonitorService.start(app)
+        runCatching { runBlocking { app.container.bolusTimerManager.rescheduleOnBoot() } }
     }
 }

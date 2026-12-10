@@ -4,12 +4,12 @@ import android.Manifest
 import android.app.DatePickerDialog
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.os.Build
 import android.net.Uri
+import android.os.Build
 import android.os.PowerManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.health.connect.client.PermissionController
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -23,40 +23,48 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.PrimaryScrollableTabRow
 import androidx.compose.material3.RangeSlider
 import androidx.compose.material3.Slider
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
-import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.health.connect.client.PermissionController
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import de.glucobridge.app.alarm.GlucoseAlerter
 import de.glucobridge.app.GlucoBridgeApp
+import de.glucobridge.app.alarm.BolusTimerManager
+import de.glucobridge.app.alarm.GlucoseAlerter
 import de.glucobridge.app.auto.GlucoAutoRenderer
 import de.glucobridge.app.data.ExportSettings
 import de.glucobridge.app.export.ExportManager
@@ -64,12 +72,18 @@ import de.glucobridge.app.quick.applyQuickTapAliasEnabled
 import de.glucobridge.app.quick.isAssistantRoleAvailable
 import de.glucobridge.app.quick.isAssistantRoleHeld
 import de.glucobridge.app.quick.requestAssistantRoleIntent
+import de.glucobridge.app.ui.journal.DataSection
+import de.glucobridge.app.ui.journal.JournalViewModel
+import de.glucobridge.app.ui.journal.TherapySettingsContent
 import de.glucobridge.core.model.GlucoseUnit
 import de.glucobridge.core.model.TargetRange
 import de.glucobridge.domain.BasalChartMode
 import de.glucobridge.domain.DataSourceMode
+import de.glucobridge.domain.Journal
+import de.glucobridge.domain.PhotoStatus
 import de.glucobridge.domain.PollInterval
 import de.glucobridge.domain.QuickLaunchAction
+import de.glucobridge.domain.Settings
 import de.glucobridge.domain.WearHistoryMode
 import de.glucobridge.domain.WearMode
 import de.glucobridge.domain.WearUrgency
@@ -78,45 +92,151 @@ import kotlinx.coroutines.launch
 import java.util.Calendar
 import kotlin.math.roundToInt
 
-@OptIn(ExperimentalMaterial3Api::class)
+enum class SettingsCategory(val title: String) {
+    ACCOUNT_DISPLAY("Konto, Glukose & Anzeige"),
+    TREND_FORECAST("Vorhersage & Trend"),
+    THERAPY("Therapie & Insuline"),
+    ALARMS_POLL("Alarme, Abruf & Hintergrund"),
+    WATCH_AUTO("Uhr & Android Auto"),
+    QUICK_ACCESS("Schnellzugriff & Gesten"),
+    DATA_BACKUP("Daten, KI, Sync & Backup")
+}
+
+/**
+ * Zentraler Einstellungs-Hub fuer App-, Therapie-, Uhr-, Schnellzugriff- und Daten-Einstellungen.
+ * Die Navigation zwischen Uebersicht und Kategorie steuert [AppScreen] ueber [selectedCategory] / [onSelectCategory].
+ */
 @Composable
-fun SettingsScreen(vm: GlucoseViewModel, modifier: Modifier = Modifier) {
-    var tab by rememberSaveable { mutableStateOf(0) }
-    Column(modifier.fillMaxSize()) {
-        // Abruf (Pull) und Uhr (Push) sind bewusst getrennte Reiter.
-        val titles = listOf("Allgemein", "Trend", "Abruf", "Uhr", "Alarm", "Export")
-        PrimaryScrollableTabRow(selectedTabIndex = tab, edgePadding = 8.dp) {
-            titles.forEachIndexed { i, title ->
-                Tab(selected = tab == i, onClick = { tab = i }, text = { Text(title) })
+fun SettingsScreen(
+    vm: GlucoseViewModel,
+    journalVm: JournalViewModel,
+    modifier: Modifier = Modifier,
+    selectedCategory: SettingsCategory? = null,
+    onSelectCategory: (SettingsCategory?) -> Unit = {}
+) {
+    val settings by vm.settings.collectAsStateWithLifecycle()
+    val journal by journalVm.journal.collectAsStateWithLifecycle()
+
+    when (selectedCategory) {
+        null -> SettingsHubList(settings, journal, vm, onSelectCategory, modifier)
+        SettingsCategory.ACCOUNT_DISPLAY -> AccountDisplaySettings(vm, modifier)
+        SettingsCategory.TREND_FORECAST -> TrendTab(vm, modifier)
+        SettingsCategory.THERAPY -> TherapySettingsCategory(vm, journalVm, journal, onSelectCategory, modifier)
+        SettingsCategory.ALARMS_POLL -> AlarmsAndPollSettings(vm, journal, onSelectCategory, modifier)
+        SettingsCategory.WATCH_AUTO -> WatchAndAutoSettings(vm, modifier)
+        SettingsCategory.QUICK_ACCESS -> QuickAccessSettings(vm, modifier)
+        SettingsCategory.DATA_BACKUP -> DataAndBackupSettings(vm, journalVm, journal, modifier)
+    }
+}
+
+@Composable
+private fun SettingsHubList(
+    settings: Settings,
+    journal: Journal?,
+    vm: GlucoseViewModel,
+    onSelectCategory: (SettingsCategory?) -> Unit,
+    modifier: Modifier
+) {
+    val ctx = LocalContext.current
+    val muted = MaterialTheme.colorScheme.onSurfaceVariant
+    val small = MaterialTheme.typography.bodySmall
+
+    LaunchedEffect(settings.quickTapLauncherEnabled, settings.androidAutoMediaWidget) {
+        applyQuickTapAliasEnabled(ctx, settings.quickTapLauncherEnabled)
+        GlucoAutoRenderer.applyMediaWidgetEnabled(ctx, settings.androidAutoMediaWidget)
+    }
+
+    val entries = listOf(
+        Triple(
+            SettingsCategory.ACCOUNT_DISPLAY,
+            "Einheit ${unitLabel(settings.unit)} · Ziel ${formatGlucose(settings.target.lowMgDl, settings.unit)}–${formatGlucose(settings.target.highMgDl, settings.unit)}",
+            if (vm.aleAvailable) settings.dataSource.name else "REST · Diagramm-Overlays & Konto"
+        ),
+        Triple(
+            SettingsCategory.TREND_FORECAST,
+            if (settings.forecastEnabled) "Vorschau ${settings.forecastHorizonMinutes} min aktiv" else "Vorschau aus",
+            "Trendpfeil, Vorhersage-Modell & Extremlinie"
+        ),
+        Triple(
+            SettingsCategory.THERAPY,
+            journal?.let {
+                val basalSum = it.therapy.totalBasalDaily()
+                val basalTxt = if (basalSum > 0.0) " (${if (basalSum % 1.0 == 0.0) basalSum.toInt() else String.format("%.1f", basalSum)} IE)" else ""
+                "${it.therapy.bolusName} / ${it.therapy.basalName}$basalTxt"
+            } ?: "Wird geladen …",
+            "Faktoren, Tageszeiten, Basal-Verteilung & Wirkdauern"
+        ),
+        Triple(
+            SettingsCategory.ALARMS_POLL,
+            (if (settings.backgroundEnabled) "Hintergrund aktiv (${settings.pollIntervalMin} min)" else "Hintergrund aus") +
+                (if (settings.alarmLowEnabled || settings.alarmHighEnabled) " · BZ-Alarme ein" else "") +
+                (if (settings.basalReminderEnabled) " · Basal-Wecker ein" else ""),
+            "Abrufintervall, BZ-Alarme sowie Wecker & Erinnerungen für Basal/SEA/Split"
+        ),
+        Triple(
+            SettingsCategory.WATCH_AUTO,
+            "Uhr: ${if (settings.wearMode == WearMode.PUSH) "Immer aktuell" else "Akkusparen"}" +
+                (if (settings.androidAutoAlerts || settings.androidAutoStatusNotification) " · Android Auto aktiv" else ""),
+            "Wear OS Push, Kachel/Vorschau, Uhr-Protokoll & Auto-Widget"
+        ),
+        Triple(
+            SettingsCategory.QUICK_ACCESS,
+            "Standardaktion: ${settings.quickTriggerAction.label}",
+            "Power-Taste (Assistent), Pixel Quick Tap, Kachel & Shortcuts"
+        ),
+        Triple(
+            SettingsCategory.DATA_BACKUP,
+            journal?.let { "${it.foods.size} Lebensmittel · ${it.meals.size} Mahlzeiten" } ?: "Datenbanken & Exporte",
+            "Lokale KI (Gemini Nano), BLS/Schweiz, Libre-Übertrag, Health Connect, Nightscout & ZIP-Backup"
+        )
+    )
+
+    Column(
+        modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Text(
+            "Alle Änderungen werden sofort gespeichert.",
+            style = small,
+            color = muted,
+            modifier = Modifier.padding(horizontal = 4.dp)
+        )
+        entries.forEach { (cat, summary, detail) ->
+            Surface(
+                onClick = { onSelectCategory(cat) },
+                shape = RoundedCornerShape(14.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(cat.title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                        Text(summary, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.primary)
+                        Text(detail, style = small, color = muted)
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    Text("›", style = MaterialTheme.typography.headlineSmall, color = muted)
+                }
             }
         }
-        when (tab) {
-            0 -> GeneralTab(vm, Modifier.fillMaxSize())
-            1 -> TrendTab(vm, Modifier.fillMaxSize())
-            2 -> PullTab(vm, Modifier.fillMaxSize())
-            3 -> PushTab(vm, Modifier.fillMaxSize())
-            4 -> AlarmTab(vm, Modifier.fillMaxSize())
-            else -> ExportSettingsTab(vm, Modifier.fillMaxSize())
-        }
+        Spacer(Modifier.height(16.dp))
     }
 }
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
-private fun GeneralTab(vm: GlucoseViewModel, modifier: Modifier = Modifier) {
+private fun AccountDisplaySettings(vm: GlucoseViewModel, modifier: Modifier = Modifier) {
     val settings by vm.settings.collectAsStateWithLifecycle()
-
-    // Akku-Optimierung: nur mit Ausnahme darf die App im Doze-Modus zuverlaessig ins Netz.
     val ctx = LocalContext.current
-    val powerManager = remember { ctx.getSystemService(PowerManager::class.java) }
-    var batteryExempt by remember { mutableStateOf(powerManager.isIgnoringBatteryOptimizations(ctx.packageName)) }
-    val batteryLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.StartActivityForResult()
-    ) { batteryExempt = powerManager.isIgnoringBatteryOptimizations(ctx.packageName) }
-
-    Column(
-        modifier = modifier.verticalScroll(rememberScrollState()).padding(20.dp)
-    ) {
+    Column(modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp)) {
         SectionTitle("Zielbereich")
         Text(
             "${formatGlucose(settings.target.lowMgDl, settings.unit)} – " +
@@ -134,16 +254,14 @@ private fun GeneralTab(vm: GlucoseViewModel, modifier: Modifier = Modifier) {
             steps = ((300 - 40) / 5) - 1
         )
 
-        Spacer(Modifier.height(24.dp))
-
+        Spacer(Modifier.height(20.dp))
         SectionTitle("Einheit")
-        Row {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             FilterChip(
                 selected = settings.unit == GlucoseUnit.MG_DL,
                 onClick = { vm.updateSettings { it.copy(unit = GlucoseUnit.MG_DL) } },
                 label = { Text("mg/dL") }
             )
-            Spacer(Modifier.width(8.dp))
             FilterChip(
                 selected = settings.unit == GlucoseUnit.MMOL_L,
                 onClick = { vm.updateSettings { it.copy(unit = GlucoseUnit.MMOL_L) } },
@@ -151,16 +269,15 @@ private fun GeneralTab(vm: GlucoseViewModel, modifier: Modifier = Modifier) {
             )
         }
 
-        Spacer(Modifier.height(24.dp))
-
+        Spacer(Modifier.height(20.dp))
         SectionTitle("Datenquelle")
-        Row {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             FilterChip(
                 selected = settings.dataSource == DataSourceMode.ALE,
+                enabled = vm.aleAvailable,
                 onClick = { vm.updateSettings { it.copy(dataSource = DataSourceMode.ALE) } },
                 label = { Text("ALE (Standard)") }
             )
-            Spacer(Modifier.width(8.dp))
             FilterChip(
                 selected = settings.dataSource == DataSourceMode.REST,
                 onClick = { vm.updateSettings { it.copy(dataSource = DataSourceMode.REST) } },
@@ -168,64 +285,19 @@ private fun GeneralTab(vm: GlucoseViewModel, modifier: Modifier = Modifier) {
             )
         }
         if (!vm.aleAvailable) {
-            Spacer(Modifier.height(6.dp))
+            Spacer(Modifier.height(4.dp))
             Text(
-                "ALE-Modul (IP) ist noch nicht eingebunden – aktuell wird immer REST verwendet.",
+                "ALE-Modul ist in diesem Stand nicht enthalten – es wird REST verwendet.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
         }
 
-        Spacer(Modifier.height(24.dp))
-
-        SectionTitle("Hintergrund")
-        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-            Text("Aktualisierung + Benachrichtigung", modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
-            Switch(checked = settings.backgroundEnabled, onCheckedChange = { on -> vm.updateSettings { it.copy(backgroundEnabled = on) } })
-        }
-        Text(
-            "Hält den Wert aktuell, auch wenn die App geschlossen ist. Zeigt ihn als Zahl in der " +
-                "Statusleiste und auf dem Sperrbildschirm; startet nach einem Neustart automatisch.",
-            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
-        if (settings.backgroundEnabled && !batteryExempt) {
-            Spacer(Modifier.height(12.dp))
-            Text(
-                "Die Akku-Optimierung ist für GlucoBridge aktiv. Android kann Abrufe dann bei " +
-                    "ausgeschaltetem Display verzögern oder auslassen.",
-                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error
-            )
-            Spacer(Modifier.height(8.dp))
-            Button(
-                onClick = {
-                    runCatching {
-                        batteryLauncher.launch(
-                            Intent(
-                                android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
-                                Uri.parse("package:${ctx.packageName}")
-                            )
-                        )
-                    }
-                },
-                modifier = Modifier.fillMaxWidth()
-            ) { Text("Akku-Optimierung ausschalten") }
-        }
-
-        var assistantHeld by remember { mutableStateOf(isAssistantRoleHeld(ctx)) }
-        val assistantAvailable = remember { isAssistantRoleAvailable(ctx) }
-        val assistantLauncher = rememberLauncherForActivityResult(
-            ActivityResultContracts.StartActivityForResult()
-        ) { assistantHeld = isAssistantRoleHeld(ctx) }
-        LaunchedEffect(settings.quickTapLauncherEnabled, settings.androidAutoMediaWidget) {
-            applyQuickTapAliasEnabled(ctx, settings.quickTapLauncherEnabled)
-            GlucoAutoRenderer.applyMediaWidgetEnabled(ctx, settings.androidAutoMediaWidget)
-        }
-
-        Spacer(Modifier.height(24.dp))
-        SectionTitle("Darstellung & Diagramm")
+        Spacer(Modifier.height(20.dp))
+        SectionTitle("Darstellung & Glukose-Diagramm")
         SwitchRow(
             title = "Schnelleingabe-Button (Glukose-Ansicht)",
-            description = "Zeigt rechts neben dem Glukosewert einen +-Button mit Menü für Foto, Strichcode, Suchen, Bolus und Basal.",
+            description = "Zeigt rechts neben dem Glukosewert einen +-Button mit Menü für Foto, Strichcode, Suchen/Favoriten, Mahlzeit, Bolus und Basal.",
             checked = settings.glucoseQuickFab,
             onChange = { on -> vm.updateSettings { it.copy(glucoseQuickFab = on) } }
         )
@@ -241,7 +313,6 @@ private fun GeneralTab(vm: GlucoseViewModel, modifier: Modifier = Modifier) {
             checked = settings.chartShowBolus,
             onChange = { on -> vm.updateSettings { it.copy(chartShowBolus = on) } }
         )
-        Spacer(Modifier.height(8.dp))
         Text("Basal im Glukose-Diagramm", style = MaterialTheme.typography.bodyLarge)
         Spacer(Modifier.height(4.dp))
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -267,8 +338,8 @@ private fun GeneralTab(vm: GlucoseViewModel, modifier: Modifier = Modifier) {
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
-        Spacer(Modifier.height(8.dp))
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            Spacer(Modifier.height(12.dp))
             SwitchRow(
                 title = "Systemfarben (Material You)",
                 description = "Standardmäßig nutzt die App ruhiges Petrol, damit Warnfarben klar getrennt bleiben.",
@@ -278,91 +349,11 @@ private fun GeneralTab(vm: GlucoseViewModel, modifier: Modifier = Modifier) {
         }
 
         Spacer(Modifier.height(24.dp))
-        SectionTitle("Schnellzugriff & Gesten")
-        Text(
-            "Zielaktion für Power-Taste (Assistent), Pixel Quick Tap und Schnelleinstellungs-Kachel:",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
-        Spacer(Modifier.height(6.dp))
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            QuickLaunchAction.entries.forEach { action ->
-                FilterChip(
-                    selected = settings.quickTriggerAction == action,
-                    onClick = { vm.updateSettings { it.copy(quickTriggerAction = action) } },
-                    label = { Text(action.label) }
-                )
-            }
-        }
-        Spacer(Modifier.height(12.dp))
-        SwitchRow(
-            title = "Schnellstart-Symbol (z. B. Pixel Quick Tap)",
-            description = "Aktiviert ein eigenes Startsymbol „GlucoBridge Schnellstart“ – ideal für System → Gesten → Quick Tap (Doppeltippen auf Rückseite → App öffnen), ohne Gemini auf der Power-Taste zu ersetzen.",
-            checked = settings.quickTapLauncherEnabled,
-            onChange = { on ->
-                applyQuickTapAliasEnabled(ctx, on)
-                vm.updateSettings { it.copy(quickTapLauncherEnabled = on) }
-            }
-        )
-        if (assistantAvailable) {
-            OutlinedButton(
-                onClick = {
-                    requestAssistantRoleIntent(ctx)?.let { runCatching { assistantLauncher.launch(it) } }
-                },
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Text(
-                    if (assistantHeld) "✓ GlucoBridge ist Standard-Assistent (Power-Taste)"
-                    else "Power-Taste gedrückt halten einrichten (Assistent)"
-                )
-            }
-            Spacer(Modifier.height(6.dp))
-            Text(
-                "Hinweis: Wird GlucoBridge als digitaler Assistent gewählt, startet langes Drücken der Power-Taste diese Aktion anstelle von Gemini/Google Assistant. Alternativ stehen App-Shortcuts (App-Icon gedrückt halten) und die Schnelleinstellungs-Kachel „GlucoBridge +“ immer bereit.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-        }
-
-        Spacer(Modifier.height(24.dp))
-        SectionTitle("Android Auto")
-        Text(
-            "GlucoBridge stellt für Android Auto eine eigene Übersicht bereit (CarAppService). Hinweis: Die Auto-Statusleiste neben Uhr/Akku ist durch Google für Dritt-Apps gesperrt. Bei manueller APK-Installation in den Android-Auto-Einstellungen Entwicklermodus → „Unbekannte Quellen“ aktivieren.",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
-        Spacer(Modifier.height(12.dp))
-        SwitchRow(
-            title = "Stille Status-Karte im Auto-Benachrichtigungscenter",
-            description = "Hält den aktuellen Wert lautlos und ohne Popup-Overlay unter der Auto-Glocke bereit (nur während Android Auto verbunden ist; funktioniert parallel zu Maps & Spotify).",
-            checked = settings.androidAutoStatusNotification,
-            onChange = { on -> vm.updateSettings { it.copy(androidAutoStatusNotification = on) } }
-        )
-        SwitchRow(
-            title = "Alarm-Banner in Android Auto",
-            description = "Zeigt bei Unter-/Überzucker ein kurzes Hinweis-Banner im Auto-Display – funktioniert gleichzeitig neben Google Maps und Spotify.",
-            checked = settings.androidAutoAlerts,
-            onChange = { on -> vm.updateSettings { it.copy(androidAutoAlerts = on) } }
-        )
-        SwitchRow(
-            title = "Optionale Media-Kachel (Coolwalk Split-Screen)",
-            description = "Zeigt den aktuellen Wert samt 3h-Kurve in der Auto-Media-Kachel neben Google Maps. Hinweis: Belegt den Media-Slot (nicht gleichzeitig mit Spotify nutzbar).",
-            checked = settings.androidAutoMediaWidget,
-            onChange = { on ->
-                GlucoAutoRenderer.applyMediaWidgetEnabled(ctx, on)
-                vm.updateSettings { it.copy(androidAutoMediaWidget = on) }
-            }
-        )
-
-        Spacer(Modifier.height(32.dp))
-
-        // Bewusst kein gefuellter, breiter Button: der saehe am Seitenende wie "Uebernehmen" aus.
-        // Einstellungen werden sofort gespeichert; Abmelden ist eine eigene, abgesetzte Aktion.
         SectionTitle("Konto")
         Text(
-            "Einstellungen werden sofort gespeichert. Abmelden entfernt die Sitzung und den " +
-                "gespeicherten Verlauf von diesem Gerät.",
-            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant
+            "Einstellungen werden sofort gespeichert. Abmelden entfernt die Sitzung und den gespeicherten Verlauf von diesem Gerät (lokale Tagebuch-/Katalogdaten bleiben).",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
         )
         Spacer(Modifier.height(8.dp))
         var confirmLogout by remember { mutableStateOf(false) }
@@ -374,7 +365,7 @@ private fun GeneralTab(vm: GlucoseViewModel, modifier: Modifier = Modifier) {
             AlertDialog(
                 onDismissRequest = { confirmLogout = false },
                 title = { Text("Abmelden?") },
-                text = { Text("Die Sitzung und der gespeicherte Verlauf werden gelöscht. Es werden keine Werte mehr abgerufen oder an die Uhr gesendet.") },
+                text = { Text("Die Sitzung und der gespeicherte Glukoseverlauf werden gelöscht. Es werden keine Werte mehr abgerufen oder an die Uhr gesendet.") },
                 confirmButton = {
                     TextButton(onClick = { confirmLogout = false; vm.logout() }) {
                         Text("Abmelden", color = MaterialTheme.colorScheme.error)
@@ -387,244 +378,50 @@ private fun GeneralTab(vm: GlucoseViewModel, modifier: Modifier = Modifier) {
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun PullTab(vm: GlucoseViewModel, modifier: Modifier = Modifier) {
+private fun TherapySettingsCategory(
+    vm: GlucoseViewModel,
+    journalVm: JournalViewModel,
+    journal: Journal?,
+    onSelectCategory: (SettingsCategory?) -> Unit,
+    modifier: Modifier = Modifier
+) {
     val settings by vm.settings.collectAsStateWithLifecycle()
-
-    val allowed = PollInterval.allowed
-
-    Column(
-        modifier = modifier.verticalScroll(rememberScrollState()).padding(20.dp)
-    ) {
-        SectionTitle("Abruf vom Server (Handy)")
-        Text("Abrufintervall: alle ${settings.pollIntervalMin} min", style = MaterialTheme.typography.bodyLarge)
-        val idx = allowed.indexOf(settings.pollIntervalMin).coerceAtLeast(0)
-        Slider(
-            value = idx.toFloat(),
-            onValueChange = { v ->
-                val i = v.roundToInt().coerceIn(0, allowed.size - 1)
-                vm.updateSettings { it.copy(pollIntervalMin = allowed[i]) }
-            },
-            valueRange = 0f..(allowed.size - 1).toFloat(),
-            steps = (allowed.size - 2).coerceAtLeast(0)
-        )
-        Text("Wie oft das Handy den Wert vom Server holt. Unabhängig vom Push auf die Uhr (Reiter „Uhr“).",
-            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Spacer(Modifier.height(16.dp))
-        SwitchRow(
-            title = "Abruf: adaptives Intervall",
-            description = "Ruhig und klar im Zielbereich: bis zu 3× länger (max. 15 min). Außerhalb, " +
-                "nahe an den Grenzen oder bei schnellem Trend: halbes Intervall (min. 1 min).",
-            checked = settings.adaptivePolling,
-            onChange = { on -> vm.updateSettings { it.copy(adaptivePolling = on) } }
-        )
-        SwitchRow(
-            title = "Abruf: Verlauf seltener holen",
-            description = "Holt den Verlauf nur alle 30 min vom Server statt bei jedem Abruf " +
-                "(eine statt drei Anfragen pro Abruf).",
-            checked = settings.sparseHistoryFetch,
-            onChange = { on -> vm.updateSettings { it.copy(sparseHistoryFetch = on) } }
-        )
-        SwitchRow(
-            title = "Abruf: bei Abfall jede Minute",
-            description = "Wenn der berechnete Pfeil fällt und die Tief-Grenze (Alarmgrenze, sonst untere " +
-                "Zielgrenze) im Extremfall in 20 Minuten erreichbar ist, wird jede Minute abgerufen – unabhängig " +
-                "von Intervall und Nachtmodus. Tief-Alarm, Vorschau und Extremlinie bleiben so dicht am Wert.",
-            checked = settings.fastPollOnFall,
-            onChange = { on -> vm.updateSettings { it.copy(fastPollOnFall = on) } }
-        )
-        SwitchRow(
-            title = "Abruf: Nachtmodus",
-            description = "Im Zeitfenster seltener abrufen, solange der Wert unkritisch ist. Achtung: " +
-                "Auch Handy-Anzeige und Unterzucker-Erkennung werden dadurch nachts langsamer.",
-            checked = settings.nightMode,
-            onChange = { on -> vm.updateSettings { it.copy(nightMode = on) } }
-        )
-        if (settings.nightMode) {
-            NightWindow(
-                startHour = settings.nightStartHour,
-                endHour = settings.nightEndHour,
-                intervalMin = settings.nightIntervalMin,
-                onStart = { h -> vm.updateSettings { it.copy(nightStartHour = h) } },
-                onEnd = { h -> vm.updateSettings { it.copy(nightEndHour = h) } },
-                onInterval = { m -> vm.updateSettings { it.copy(nightIntervalMin = m) } }
+    Column(modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp)) {
+        if (journal == null) {
+            Text("Therapiedaten werden geladen …", style = MaterialTheme.typography.bodyMedium)
+        } else {
+            TherapySettingsContent(
+                vm = journalVm,
+                j = journal,
+                glucoseSettingsOverride = settings,
+                onUpdateGlucoseSettings = { transform -> vm.updateSettings(transform) },
+                onOpenAlarmSettings = { onSelectCategory(SettingsCategory.ALARMS_POLL) }
             )
         }
         Spacer(Modifier.height(16.dp))
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun PushTab(vm: GlucoseViewModel, modifier: Modifier = Modifier) {
+private fun AlarmsAndPollSettings(
+    vm: GlucoseViewModel,
+    journal: Journal?,
+    onSelectCategory: (SettingsCategory?) -> Unit,
+    modifier: Modifier = Modifier
+) {
     val settings by vm.settings.collectAsStateWithLifecycle()
+    val ctx = LocalContext.current
+    val powerManager = remember { ctx.getSystemService(PowerManager::class.java) }
+    var batteryExempt by remember { mutableStateOf(powerManager.isIgnoringBatteryOptimizations(ctx.packageName)) }
+    val batteryLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { batteryExempt = powerManager.isIgnoringBatteryOptimizations(ctx.packageName) }
 
-    Column(
-        modifier = modifier.verticalScroll(rememberScrollState()).padding(20.dp)
-    ) {
-        SectionTitle("Push auf die Uhr")
-        Text(
-            "Betrifft nur die Übertragung Handy → Uhr. Das Handy selbst bleibt so aktuell wie im Reiter „Abruf“ eingestellt.",
-            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
-        Spacer(Modifier.height(8.dp))
-        Row {
-            FilterChip(
-                selected = settings.wearMode == WearMode.PUSH,
-                onClick = { vm.updateSettings { it.copy(wearMode = WearMode.PUSH) } },
-                label = { Text("Immer aktuell") }
-            )
-            Spacer(Modifier.width(8.dp))
-            FilterChip(
-                selected = settings.wearMode == WearMode.ON_DEMAND,
-                onClick = { vm.updateSettings { it.copy(wearMode = WearMode.ON_DEMAND) } },
-                label = { Text("Akkusparen") }
-            )
-        }
-        Spacer(Modifier.height(6.dp))
-        Text(
-            if (settings.wearMode == WearMode.PUSH)
-                "Jeder neue Wert wird sofort an die Uhr geschickt."
-            else
-                "Die Uhr holt den Wert nur beim Öffnen der App/Kachel oder beim Antippen der " +
-                    "Complication. Unterzucker wird trotzdem sofort gemeldet.",
-            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
-
-        Spacer(Modifier.height(16.dp))
-
-        val pushSteps = PUSH_INTERVALS
-        val pushIdx = pushSteps.indexOf(settings.wearPushIntervalMin).coerceAtLeast(0)
-        Text(
-            if (settings.wearPushIntervalMin == 0) "Push-Intervall: jeder neue Wert"
-            else "Push-Intervall: höchstens alle ${settings.wearPushIntervalMin} min",
-            style = MaterialTheme.typography.bodyLarge
-        )
-        Slider(
-            value = pushIdx.toFloat(),
-            onValueChange = { v ->
-                val i = v.roundToInt().coerceIn(0, pushSteps.size - 1)
-                vm.updateSettings { it.copy(wearPushIntervalMin = pushSteps[i]) }
-            },
-            valueRange = 0f..(pushSteps.size - 1).toFloat(),
-            steps = pushSteps.size - 2
-        )
-        Text(
-            "Mindestabstand zwischen zwei Pushes. Gepusht wird frühestens, wenn das Handy einen neuen " +
-                "Wert abgerufen hat. Kritische Werte gehen immer sofort raus.",
-            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
-        Spacer(Modifier.height(16.dp))
-
-        SwitchRow(
-            title = "Push: adaptiver Abstand",
-            description = "Ruhig und klar im Zielbereich: Abstand bis 3× länger (max. 15 min). Außerhalb, " +
-                "nahe an den Grenzen oder bei schnellem Trend: jeder neue Wert sofort.",
-            checked = settings.wearAdaptive,
-            onChange = { on -> vm.updateSettings { it.copy(wearAdaptive = on) } }
-        )
-        SwitchRow(
-            title = "Push: Nachtmodus",
-            description = "Im Zeitfenster seltener an die Uhr senden, solange der Wert unkritisch ist. " +
-                "Das Handy ruft unverändert ab; kritische Werte gehen sofort an die Uhr.",
-            checked = settings.wearNightMode,
-            onChange = { on -> vm.updateSettings { it.copy(wearNightMode = on) } }
-        )
-        if (settings.wearNightMode) {
-            NightWindow(
-                startHour = settings.wearNightStartHour,
-                endHour = settings.wearNightEndHour,
-                intervalMin = settings.wearNightIntervalMin,
-                onStart = { h -> vm.updateSettings { it.copy(wearNightStartHour = h) } },
-                onEnd = { h -> vm.updateSettings { it.copy(wearNightEndHour = h) } },
-                onInterval = { m -> vm.updateSettings { it.copy(wearNightIntervalMin = m) } }
-            )
-        }
-        SwitchRow(
-            title = "Push: nur relevante Änderungen",
-            description = "Sendet erst ab 5 mg/dL Unterschied, bei Trend- oder Zonenwechsel, " +
-                "spätestens aber alle 10 min. Kritische Werte immer sofort.",
-            checked = settings.wearSignificantOnly,
-            onChange = { on -> vm.updateSettings { it.copy(wearSignificantOnly = on) } }
-        )
-
-        Text("Push: Verlauf an die Uhr", style = MaterialTheme.typography.bodyLarge)
-        Spacer(Modifier.height(4.dp))
-        Row {
-            FilterChip(
-                selected = settings.wearHistoryMode == WearHistoryMode.FULL,
-                onClick = { vm.updateSettings { it.copy(wearHistoryMode = WearHistoryMode.FULL) } },
-                label = { Text("Immer komplett") }
-            )
-            Spacer(Modifier.width(8.dp))
-            FilterChip(
-                selected = settings.wearHistoryMode == WearHistoryMode.RECENT,
-                onClick = { vm.updateSettings { it.copy(wearHistoryMode = WearHistoryMode.RECENT) } },
-                label = { Text("Nur neue Werte") }
-            )
-        }
-        Spacer(Modifier.height(6.dp))
-        Text(
-            if (settings.wearHistoryMode == WearHistoryMode.FULL)
-                "Jeder Push enthält den ganzen Verlauf (bis zu 240 Punkte)."
-            else
-                "Kompletter Verlauf nur beim ersten Push und danach stündlich; dazwischen nur die " +
-                    "letzten 30 min. Die Uhr ergänzt ihren eigenen Verlauf.",
-            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
-
-        Spacer(Modifier.height(16.dp))
-
-        Text("Push: Zustellung", style = MaterialTheme.typography.bodyLarge)
-        Spacer(Modifier.height(4.dp))
-        Row {
-            FilterChip(
-                selected = settings.wearUrgency == WearUrgency.ALWAYS,
-                onClick = { vm.updateSettings { it.copy(wearUrgency = WearUrgency.ALWAYS) } },
-                label = { Text("Immer sofort") }
-            )
-            Spacer(Modifier.width(8.dp))
-            FilterChip(
-                selected = settings.wearUrgency == WearUrgency.OUT_OF_RANGE,
-                onClick = { vm.updateSettings { it.copy(wearUrgency = WearUrgency.OUT_OF_RANGE) } },
-                label = { Text("Sofort nur wenn nötig") }
-            )
-        }
-        Spacer(Modifier.height(6.dp))
-        Text(
-            if (settings.wearUrgency == WearUrgency.ALWAYS)
-                "Jeder Wert wird als dringend übertragen."
-            else
-                "Sofort nur außerhalb des Zielbereichs oder bei schnellem Trend. Sonst darf Android " +
-                    "bündeln – der Wert kann dann deutlich verspätet auf der Uhr ankommen.",
-            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
-
-        Spacer(Modifier.height(16.dp))
-
-        SwitchRow(
-            title = "Push: nicht ohne verbundene Uhr",
-            description = "Überspringt Pushes, solange keine Uhr verbunden ist. Nach dem Verbinden " +
-                "kommt der Wert mit dem nächsten Abruf.",
-            checked = settings.wearSkipWhenDisconnected,
-            onChange = { on -> vm.updateSettings { it.copy(wearSkipWhenDisconnected = on) } }
-        )
-        Spacer(Modifier.height(16.dp))
-
-        WatchActivitySection()
-        Spacer(Modifier.height(16.dp))
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun AlarmTab(vm: GlucoseViewModel, modifier: Modifier = Modifier) {
-    val settings by vm.settings.collectAsStateWithLifecycle()
     var showLowEvents by remember { mutableStateOf(false) }
     if (showLowEvents) LowEventsDialog(vm, settings, onDismiss = { showLowEvents = false })
-    val ctx = LocalContext.current
-    // Alarme sind Benachrichtigungen -> ab Android 13 braucht es die Erlaubnis dafuer.
+
     val notifLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
     fun ensureNotificationPermission() {
         if (Build.VERSION.SDK_INT >= 33 &&
@@ -641,28 +438,109 @@ private fun AlarmTab(vm: GlucoseViewModel, modifier: Modifier = Modifier) {
         }
     }
 
-    Column(
-        modifier = modifier.verticalScroll(rememberScrollState()).padding(20.dp)
-    ) {
-        SectionTitle("Alarm")
+    val allowed = PollInterval.allowed
+
+    Column(modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp)) {
+        SectionTitle("Hintergrund-Abruf")
+        SwitchRow(
+            title = "Aktualisierung + Benachrichtigung",
+            description = "Hält den Wert aktuell, auch wenn die App geschlossen ist. Zeigt ihn in der Statusleiste und startet nach einem Neustart automatisch.",
+            checked = settings.backgroundEnabled,
+            onChange = { on -> vm.updateSettings { it.copy(backgroundEnabled = on) } }
+        )
+        if (settings.backgroundEnabled && !batteryExempt) {
+            Text(
+                "Akku-Optimierung ist für GlucoBridge aktiv – Android kann Abrufe bei ausgeschaltetem Display verzögern.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error
+            )
+            Spacer(Modifier.height(6.dp))
+            Button(
+                onClick = {
+                    runCatching {
+                        batteryLauncher.launch(
+                            Intent(
+                                android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                                Uri.parse("package:${ctx.packageName}")
+                            )
+                        )
+                    }
+                },
+                modifier = Modifier.fillMaxWidth()
+            ) { Text("Akku-Optimierung ausschalten") }
+            Spacer(Modifier.height(16.dp))
+        }
+
+        SectionTitle("Abruf vom Server (Handy)")
+        Text("Abrufintervall: alle ${settings.pollIntervalMin} min", style = MaterialTheme.typography.bodyLarge)
+        val idx = allowed.indexOf(settings.pollIntervalMin).coerceAtLeast(0)
+        Slider(
+            value = idx.toFloat(),
+            onValueChange = { v ->
+                val i = v.roundToInt().coerceIn(0, allowed.size - 1)
+                vm.updateSettings { it.copy(pollIntervalMin = allowed[i]) }
+            },
+            valueRange = 0f..(allowed.size - 1).toFloat(),
+            steps = (allowed.size - 2).coerceAtLeast(0)
+        )
+        SwitchRow(
+            title = "Adaptives Abruf-Intervall",
+            description = "Ruhig im Zielbereich: bis zu 3× länger (max. 15 min). Außerhalb, nahe Grenzen oder bei schnellem Trend: halbes Intervall (min. 1 min).",
+            checked = settings.adaptivePolling,
+            onChange = { on -> vm.updateSettings { it.copy(adaptivePolling = on) } }
+        )
+        SwitchRow(
+            title = "Verlauf seltener holen",
+            description = "Holt den kompletten Server-Verlauf nur alle 30 min statt bei jedem Abruf.",
+            checked = settings.sparseHistoryFetch,
+            onChange = { on -> vm.updateSettings { it.copy(sparseHistoryFetch = on) } }
+        )
+        SwitchRow(
+            title = "Bei Abfall jede Minute abrufen",
+            description = "Wenn der berechnete Pfeil fällt und die Tief-Grenze im Extremfall in 20 min erreichbar ist, wird unabhängig von Intervall & Nachtmodus jede Minute abgerufen.",
+            checked = settings.fastPollOnFall,
+            onChange = { on -> vm.updateSettings { it.copy(fastPollOnFall = on) } }
+        )
+        SwitchRow(
+            title = "Nachtmodus für Abruf",
+            description = "Im Zeitfenster seltener abrufen, solange der Wert unkritisch ist.",
+            checked = settings.nightMode,
+            onChange = { on -> vm.updateSettings { it.copy(nightMode = on) } }
+        )
+        if (settings.nightMode) {
+            NightWindow(
+                startHour = settings.nightStartHour,
+                endHour = settings.nightEndHour,
+                intervalMin = settings.nightIntervalMin,
+                onStart = { h -> vm.updateSettings { it.copy(nightStartHour = h) } },
+                onEnd = { h -> vm.updateSettings { it.copy(nightEndHour = h) } },
+                onInterval = { m -> vm.updateSettings { it.copy(nightIntervalMin = m) } }
+            )
+        }
+
+        HorizontalDivider(Modifier.padding(vertical = 8.dp))
+        SectionTitle("Alarme")
         Text(
-            "Alarm am Handy und/oder auf der Uhr, sobald ein Wert die Alarmgrenze erreicht. " +
-                "Unabhängig vom Zielbereich, der nur die Farben bestimmt.",
-            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant
+            "Alarm am Handy und/oder auf der Uhr, sobald ein Wert die Alarmgrenze erreicht (unabhängig vom Zielbereich).",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
         )
         if (!settings.backgroundEnabled && (settings.alarmLowEnabled || settings.alarmHighEnabled)) {
             Spacer(Modifier.height(8.dp))
             Text(
-                "Der Hintergrundbetrieb (Reiter „Allgemein“) ist aus. Alarme kommen dann nur, " +
-                    "solange die App geöffnet ist.",
-                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error
+                "Der Hintergrund-Abruf ist aus – Alarme kommen dann nur bei geöffneter App.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error
             )
+            TextButton(onClick = { vm.updateSettings { it.copy(backgroundEnabled = true) } }) {
+                Text("Hintergrund-Abruf jetzt aktivieren")
+            }
         }
-        Spacer(Modifier.height(16.dp))
+        Spacer(Modifier.height(8.dp))
 
         SwitchRow(
             title = "Unterzucker-Alarm",
-            description = "Am Handy mit der Wecker-Lautstärke, auch wenn der Klingelton stumm ist.",
+            description = "Am Handy mit Wecker-Lautstärke, auch wenn der Klingelton stumm ist.",
             checked = settings.alarmLowEnabled,
             onChange = { on ->
                 vm.updateSettings { it.copy(alarmLowEnabled = on) }
@@ -681,12 +559,10 @@ private fun AlarmTab(vm: GlucoseViewModel, modifier: Modifier = Modifier) {
                 steps = ((120 - 40) / 5) - 1
             )
             OutlinedButton(onClick = { openChannel(GlucoseAlerter.CHANNEL_LOW) }) { Text("Ton & Vibration am Handy ändern") }
-            Spacer(Modifier.height(16.dp))
+            Spacer(Modifier.height(12.dp))
             SwitchRow(
                 title = "Alarm, wenn Werte ausbleiben",
-                description = "Kommen seit 5 Minuten keine Werte mehr (Sensorfehler, keine Verbindung), während " +
-                    "der Wert fiel und die Alarmgrenze in Reichweite war – oder schon im Tief –, wird wie bei " +
-                    "Unterzucker alarmiert. Wiederholt sich wie eingestellt, längstens eine Stunde.",
+                description = "Kommen seit 5 Minuten keine Werte mehr, während der Wert fiel und Tief in Reichweite war, wird wie bei Unterzucker alarmiert.",
                 checked = settings.gapAlarmEnabled,
                 onChange = { on -> vm.updateSettings { it.copy(gapAlarmEnabled = on) } }
             )
@@ -713,35 +589,26 @@ private fun AlarmTab(vm: GlucoseViewModel, modifier: Modifier = Modifier) {
                 steps = ((400 - 140) / 10) - 1
             )
             OutlinedButton(onClick = { openChannel(GlucoseAlerter.CHANNEL_HIGH) }) { Text("Ton & Vibration am Handy ändern") }
-            Spacer(Modifier.height(16.dp))
+            Spacer(Modifier.height(12.dp))
         }
 
-        Spacer(Modifier.height(8.dp))
-        SectionTitle("Verhalten")
         Text("Wiederholen, solange der Wert außerhalb bleibt", style = MaterialTheme.typography.bodyLarge)
         Spacer(Modifier.height(4.dp))
-        Row(modifier = Modifier.horizontalScroll(rememberScrollState())) {
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             ALARM_REPEATS.forEach { m ->
                 FilterChip(
                     selected = settings.alarmRepeatMin == m,
                     onClick = { vm.updateSettings { it.copy(alarmRepeatMin = m) } },
                     label = { Text(if (m == 0) "Nie" else "$m min") }
                 )
-                Spacer(Modifier.width(6.dp))
             }
         }
-        Spacer(Modifier.height(6.dp))
-        Text(
-            "In der Benachrichtigung lässt sich ein laufender Alarm für 30 min stummschalten. " +
-                "Veraltete Werte lösen keinen Alarm aus – außer dem Alarm bei ausbleibenden Werten.",
-            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
-        Spacer(Modifier.height(16.dp))
+        Spacer(Modifier.height(12.dp))
 
         SectionTitle("Wo alarmieren")
         SwitchRow(
             title = "Am Handy",
-            description = "Laute Benachrichtigung am Handy.",
+            description = "Laute Benachrichtigung am Handy (in der Meldung für 30 min stummschaltbar).",
             checked = settings.alarmOnPhone,
             onChange = { on ->
                 vm.updateSettings { it.copy(alarmOnPhone = on) }
@@ -750,44 +617,379 @@ private fun AlarmTab(vm: GlucoseViewModel, modifier: Modifier = Modifier) {
         )
         SwitchRow(
             title = "Auf der Uhr",
-            description = "Die Uhr vibriert selbst und zeigt Art, Wert und Grenze an – auch wenn der " +
-                "Handy-Alarm aus ist. Braucht eine bestehende Verbindung zwischen Handy und Uhr. Für die " +
-                "Anzeige GlucoBridge auf der Uhr einmal öffnen und Benachrichtigungen erlauben.",
+            description = "Die Uhr vibriert selbst und zeigt Art, Wert und Grenze an – braucht aktive Uhr-Verbindung.",
             checked = settings.alarmOnWatch,
             onChange = { on -> vm.updateSettings { it.copy(alarmOnWatch = on) } }
         )
         if (!settings.alarmOnPhone && !settings.alarmOnWatch && (settings.alarmLowEnabled || settings.alarmHighEnabled)) {
             Text(
                 "Weder Handy noch Uhr sind ausgewählt – es wird nirgends alarmiert.",
-                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error
             )
+        }
+
+        HorizontalDivider(Modifier.padding(vertical = 8.dp))
+        SectionTitle("Wecker & Erinnerungen (Basal, SEA & Split)")
+        SwitchRow(
+            title = "Basisinsulin-Erinnerungen",
+            description = "Erinnert täglich zu den geplanten Basal-Zeiten. Wurde Basal bereits eingetragen (bis ±6 h bei 1× täglich bzw. automatisch angepasst bei mehreren Gaben), bleibt der Alarm stumm.",
+            checked = settings.basalReminderEnabled,
+            onChange = { on ->
+                vm.updateSettings { it.copy(basalReminderEnabled = on) }
+                if (on && settings.reminderOnPhone) ensureNotificationPermission()
+            }
+        )
+        val activeBasalSlots = journal?.therapy?.effectiveBasalSchedule()?.filter { it.reminderEnabled && it.units > 0.0 }.orEmpty()
+        val basalSlotSummary = if (activeBasalSlots.isEmpty()) {
+            "Noch keine Basal-Gaben mit aktiver Erinnerung hinterlegt."
+        } else {
+            "Geplante Zeiten: " + activeBasalSlots.joinToString(", ") { s ->
+                val hhmm = "%02d:%02d".format(s.minuteOfDay / 60, s.minuteOfDay % 60)
+                val uStr = if (s.units % 1.0 == 0.0) s.units.toInt().toString() else String.format("%.1f", s.units)
+                "${s.label.ifBlank { "Basal" }} $hhmm ($uStr IE)"
+            }
+        }
+        Text(basalSlotSummary, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        TextButton(onClick = { onSelectCategory(SettingsCategory.THERAPY) }) {
+            Text("Basal-Verteilung & Uhrzeiten bearbeiten ›")
+        }
+        SwitchRow(
+            title = "Wecker-Modus (Alarm-Lautstärke)",
+            description = "Klingelt bei Basal-, SEA- und Split-Erinnerungen auch bei stummem Klingelton laut (mit stärkerer Watch-Vibration).",
+            checked = settings.reminderUseAlarmSound,
+            onChange = { on -> vm.updateSettings { it.copy(reminderUseAlarmSound = on) } }
+        )
+        OutlinedButton(
+            onClick = {
+                openChannel(if (settings.reminderUseAlarmSound) BolusTimerManager.CHANNEL_ALARM_ID else BolusTimerManager.CHANNEL_ID)
+            }
+        ) { Text("Ton & Vibration für Erinnerungen ändern") }
+        Spacer(Modifier.height(8.dp))
+        SwitchRow(
+            title = "Erinnerungen am Handy",
+            description = "Zeigt Basal-, SEA- und Split-Benachrichtigungen auf dem Smartphone.",
+            checked = settings.reminderOnPhone,
+            onChange = { on ->
+                vm.updateSettings { it.copy(reminderOnPhone = on) }
+                if (on) ensureNotificationPermission()
+            }
+        )
+        SwitchRow(
+            title = "Erinnerungen auf der Uhr",
+            description = "Vibriert auf der Pixel Watch mit direkter ✓ Gespritzt-Bestätigung.",
+            checked = settings.reminderOnWatch,
+            onChange = { on -> vm.updateSettings { it.copy(reminderOnWatch = on) } }
+        )
+        if (!settings.reminderOnPhone && !settings.reminderOnWatch) {
+            Text(
+                "Hinweis: Beide Ziele sind aus – Erinnerungen bleiben lautlos.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error
+            )
+        }
+        Spacer(Modifier.height(6.dp))
+        Text("Schlummerzeit für Basisinsulin", style = MaterialTheme.typography.bodyMedium)
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            listOf(5, 10, 15, 30).forEach { m ->
+                FilterChip(
+                    selected = settings.basalReminderSnoozeMin == m,
+                    onClick = { vm.updateSettings { it.copy(basalReminderSnoozeMin = m) } },
+                    label = { Text("$m min") }
+                )
+            }
+        }
+        Spacer(Modifier.height(6.dp))
+        Text("Nach-Erinnern bei offenem Basal (max. 3×)", style = MaterialTheme.typography.bodyMedium)
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            listOf(0, 15, 30, 60).forEach { m ->
+                FilterChip(
+                    selected = settings.basalReminderRepeatMin == m,
+                    onClick = { vm.updateSettings { it.copy(basalReminderRepeatMin = m) } },
+                    label = { Text(if (m == 0) "Nie" else "alle $m min") }
+                )
+            }
+        }
+        Spacer(Modifier.height(6.dp))
+        Text("Schlummerzeit für Split-Bolus", style = MaterialTheme.typography.bodyMedium)
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            listOf(5, 10, 15, 30).forEach { m ->
+                FilterChip(
+                    selected = settings.bolusTimerSnoozeMin == m,
+                    onClick = { vm.updateSettings { it.copy(bolusTimerSnoozeMin = m) } },
+                    label = { Text("$m min") }
+                )
+            }
         }
 
         Spacer(Modifier.height(8.dp))
         SectionTitle("Sensorstörungen und Fehlalarme")
         SwitchRow(
             title = "Sensorstörungen bereinigen",
-            description = "Live-Werte, denen der Server nachträglich widerspricht, und kurze Einbrüche mit " +
-                "sofortiger Erholung (z. B. Druck auf dem Sensor im Liegen) werden für Verlauf, Kennzahlen, " +
-                "Pfeil, Vorschau und Lernen ersetzt. Der aktuelle Wert und die Alarme bleiben unberührt: " +
-                "alarmiert wird immer, ein möglicher Fehlalarm wird nur gekennzeichnet.",
+            description = "Widersprüchliche Live-Werte und kurze Druckeinbrüche werden für Verlauf, Kennzahlen, Pfeil und Vorschau bereinigt (Alarme bleiben unberührt).",
             checked = settings.sensorCleanup,
             onChange = { on -> vm.updateSettings { it.copy(sensorCleanup = on) } }
         )
+        OutlinedButton(onClick = { showLowEvents = true }) { Text("Tief-Ereignisse bearbeiten (14 Tage)") }
+        Spacer(Modifier.height(16.dp))
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun WatchAndAutoSettings(vm: GlucoseViewModel, modifier: Modifier = Modifier) {
+    val settings by vm.settings.collectAsStateWithLifecycle()
+    val ctx = LocalContext.current
+    var showWatchLog by rememberSaveable { mutableStateOf(false) }
+    val sigThreshold = if (settings.unit == GlucoseUnit.MMOL_L) "0,3 mmol/L" else "5 mg/dL"
+
+    Column(modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp)) {
+        SectionTitle("Wear OS Uhr (Push & Anzeige)")
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            FilterChip(
+                selected = settings.wearMode == WearMode.PUSH,
+                onClick = { vm.updateSettings { it.copy(wearMode = WearMode.PUSH) } },
+                label = { Text("Immer aktuell") }
+            )
+            FilterChip(
+                selected = settings.wearMode == WearMode.ON_DEMAND,
+                onClick = { vm.updateSettings { it.copy(wearMode = WearMode.ON_DEMAND) } },
+                label = { Text("Akkusparen (auf Abruf)") }
+            )
+        }
+        Spacer(Modifier.height(4.dp))
         Text(
-            "Nach einem Tief, das vermutlich ein Fehlalarm war, fragt die Hauptansicht nach: Fehlalarm oder echt? " +
-                "Hier lassen sich alle Tiefs der letzten 14 Tage nachträglich bearbeiten – auch solche, die der " +
-                "Server nicht korrigiert hat.",
-            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant
+            if (settings.wearMode == WearMode.PUSH)
+                "Jeder neue Wert wird direkt an die Uhr gesendet."
+            else
+                "Die Uhr holt den Wert erst beim Öffnen von App/Kachel oder Antippen der Complication (Unterzucker wird immer sofort gemeldet).",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        if (settings.wearMode == WearMode.PUSH && !settings.backgroundEnabled) {
+            Spacer(Modifier.height(6.dp))
+            Text("Hinweis: Ohne Hintergrund-Abruf wird nur bei geöffneter App gepusht.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+            TextButton(onClick = { vm.updateSettings { it.copy(backgroundEnabled = true) } }) {
+                Text("Hintergrund-Abruf jetzt aktivieren")
+            }
+        }
+        Spacer(Modifier.height(12.dp))
+
+        SwitchRow(
+            title = "Vorschau auch auf der Uhr",
+            description = "Uhr-App und Kachel zeigen den Fächer zum zuletzt übertragenen Wert.",
+            checked = settings.forecastOnWatch,
+            onChange = { on -> vm.updateSettings { it.copy(forecastOnWatch = on) } }
+        )
+        SwitchRow(
+            title = "Alarme auf der Uhr",
+            description = "Die Uhr vibriert selbst bei Unter-/Überzucker – auch wenn das Handy stumm ist.",
+            checked = settings.alarmOnWatch,
+            onChange = { on -> vm.updateSettings { it.copy(alarmOnWatch = on) } }
+        )
+
+        val pushActive = settings.wearMode == WearMode.PUSH
+        if (!pushActive) {
+            Text(
+                "Die folgenden Push-Feineinstellungen greifen nur im Modus „Immer aktuell“:",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(Modifier.height(6.dp))
+        }
+        Column(Modifier.alpha(if (pushActive) 1f else 0.5f)) {
+            val pushSteps = PUSH_INTERVALS
+            val pushIdx = pushSteps.indexOf(settings.wearPushIntervalMin).coerceAtLeast(0)
+            Text(
+                if (settings.wearPushIntervalMin == 0) "Push-Intervall: jeder neue Wert"
+                else "Push-Intervall: höchstens alle ${settings.wearPushIntervalMin} min",
+                style = MaterialTheme.typography.bodyLarge
+            )
+            Slider(
+                value = pushIdx.toFloat(),
+                onValueChange = { v ->
+                    val i = v.roundToInt().coerceIn(0, pushSteps.size - 1)
+                    vm.updateSettings { it.copy(wearPushIntervalMin = pushSteps[i]) }
+                },
+                valueRange = 0f..(pushSteps.size - 1).toFloat(),
+                steps = pushSteps.size - 2
+            )
+            SwitchRow(
+                title = "Push: adaptiver Abstand",
+                description = "Ruhig im Zielbereich: bis 3× länger (max. 15 min). Kritische Werte gehen immer sofort raus.",
+                checked = settings.wearAdaptive,
+                onChange = { on -> vm.updateSettings { it.copy(wearAdaptive = on) } }
+            )
+            SwitchRow(
+                title = "Push: Nachtmodus",
+                description = "Im Zeitfenster seltener an die Uhr senden, solange unkritisch.",
+                checked = settings.wearNightMode,
+                onChange = { on -> vm.updateSettings { it.copy(wearNightMode = on) } }
+            )
+            if (settings.wearNightMode) {
+                NightWindow(
+                    startHour = settings.wearNightStartHour,
+                    endHour = settings.wearNightEndHour,
+                    intervalMin = settings.wearNightIntervalMin,
+                    onStart = { h -> vm.updateSettings { it.copy(wearNightStartHour = h) } },
+                    onEnd = { h -> vm.updateSettings { it.copy(wearNightEndHour = h) } },
+                    onInterval = { m -> vm.updateSettings { it.copy(wearNightIntervalMin = m) } }
+                )
+            }
+            SwitchRow(
+                title = "Push: nur relevante Änderungen",
+                description = "Sendet erst ab $sigThreshold Unterschied, bei Trend- oder Zonenwechsel (spätestens alle 10 min). Kritische Werte immer sofort.",
+                checked = settings.wearSignificantOnly,
+                onChange = { on -> vm.updateSettings { it.copy(wearSignificantOnly = on) } }
+            )
+            Text("Push: Verlauf an die Uhr", style = MaterialTheme.typography.bodyLarge)
+            Spacer(Modifier.height(4.dp))
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                FilterChip(
+                    selected = settings.wearHistoryMode == WearHistoryMode.FULL,
+                    onClick = { vm.updateSettings { it.copy(wearHistoryMode = WearHistoryMode.FULL) } },
+                    label = { Text("Immer komplett") }
+                )
+                FilterChip(
+                    selected = settings.wearHistoryMode == WearHistoryMode.RECENT,
+                    onClick = { vm.updateSettings { it.copy(wearHistoryMode = WearHistoryMode.RECENT) } },
+                    label = { Text("Nur neue Werte") }
+                )
+            }
+            Spacer(Modifier.height(10.dp))
+            Text("Push: Zustellung", style = MaterialTheme.typography.bodyLarge)
+            Spacer(Modifier.height(4.dp))
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                FilterChip(
+                    selected = settings.wearUrgency == WearUrgency.ALWAYS,
+                    onClick = { vm.updateSettings { it.copy(wearUrgency = WearUrgency.ALWAYS) } },
+                    label = { Text("Immer sofort") }
+                )
+                FilterChip(
+                    selected = settings.wearUrgency == WearUrgency.OUT_OF_RANGE,
+                    onClick = { vm.updateSettings { it.copy(wearUrgency = WearUrgency.OUT_OF_RANGE) } },
+                    label = { Text("Sofort nur wenn nötig") }
+                )
+            }
+            Spacer(Modifier.height(10.dp))
+            SwitchRow(
+                title = "Push: nicht ohne verbundene Uhr",
+                description = "Überspringt Pushes, solange keine Uhr verbunden ist.",
+                checked = settings.wearSkipWhenDisconnected,
+                onChange = { on -> vm.updateSettings { it.copy(wearSkipWhenDisconnected = on) } }
+            )
+        }
+
+        TextButton(onClick = { showWatchLog = !showWatchLog }) {
+            Text(if (showWatchLog) "Erweitert: Uhr-Bewegungsprotokoll ausblenden ▴" else "Erweitert: Uhr-Bewegungsprotokoll anzeigen ▾")
+        }
+        if (showWatchLog) {
+            WatchActivitySection()
+            Spacer(Modifier.height(12.dp))
+        }
+
+        HorizontalDivider(Modifier.padding(vertical = 8.dp))
+        SectionTitle("Android Auto & Widget")
+        Text(
+            "GlucoBridge stellt ein eigenes Startbildschirm-Widget („GlucoBridge Glukose“) sowie eine Android-Auto-Übersicht bereit. Das Widget lässt sich am Handy platzieren und – sobald in deinen Android-Auto-Einstellungen „Car Widgets“ verfügbar ist – direkt neben Maps und Spotify einbinden. Hinweis: Die Auto-Statusleiste neben Uhr/Akku ist für Dritt-Apps gesperrt; bei manueller APK-Installation im Auto-Entwicklermodus „Unbekannte Quellen“ aktivieren.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Spacer(Modifier.height(10.dp))
+        SwitchRow(
+            title = "Stille Status-Karte im Auto-Benachrichtigungscenter",
+            description = "Zeigt den aktuellen Wert samt Trendpfeil direkt im Benachrichtigungstitel unter der Auto-Glocke (still, ohne Popup-Overlay, parallel zu Maps & Spotify).",
+            checked = settings.androidAutoStatusNotification,
+            onChange = { on -> vm.updateSettings { it.copy(androidAutoStatusNotification = on) } }
+        )
+        SwitchRow(
+            title = "Alarm-Banner in Android Auto",
+            description = "Zeigt bei Unter-/Überzucker ein kurzes Hinweis-Banner im Auto-Display neben Maps/Spotify.",
+            checked = settings.androidAutoAlerts,
+            onChange = { on -> vm.updateSettings { it.copy(androidAutoAlerts = on) } }
+        )
+        SwitchRow(
+            title = "Optionale Media-Kachel (Coolwalk Split-Screen)",
+            description = "Zeigt den aktuellen Wert samt 3h-Kurve in der Auto-Media-Kachel (belegt den Media-Slot, nicht gleichzeitig mit Spotify nutzbar).",
+            checked = settings.androidAutoMediaWidget,
+            onChange = { on ->
+                GlucoAutoRenderer.applyMediaWidgetEnabled(ctx, on)
+                vm.updateSettings { it.copy(androidAutoMediaWidget = on) }
+            }
+        )
+        Spacer(Modifier.height(16.dp))
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun QuickAccessSettings(vm: GlucoseViewModel, modifier: Modifier = Modifier) {
+    val settings by vm.settings.collectAsStateWithLifecycle()
+    val ctx = LocalContext.current
+    var assistantHeld by remember { mutableStateOf(isAssistantRoleHeld(ctx)) }
+    val assistantAvailable = remember { isAssistantRoleAvailable(ctx) }
+    val assistantLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { assistantHeld = isAssistantRoleHeld(ctx) }
+
+    Column(modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp)) {
+        SectionTitle("Standardaktion für Schnellzugriff")
+        Text(
+            "Gilt beim langen Drücken der Power-Taste (Assistent), für Pixel Quick Tap und die Schnelleinstellungs-Kachel „GlucoBridge +“:",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
         )
         Spacer(Modifier.height(8.dp))
-        OutlinedButton(onClick = { showLowEvents = true }) { Text("Tief-Ereignisse bearbeiten") }
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            QuickLaunchAction.entries.forEach { action ->
+                FilterChip(
+                    selected = settings.quickTriggerAction == action,
+                    onClick = { vm.updateSettings { it.copy(quickTriggerAction = action) } },
+                    label = { Text(action.label) }
+                )
+            }
+        }
+        Spacer(Modifier.height(16.dp))
+        SwitchRow(
+            title = "Schnellstart-Symbol (z. B. Pixel Quick Tap)",
+            description = "Aktiviert ein eigenes Startsymbol „GlucoBridge Schnellstart“ – ideal für System → Gesten → Quick Tap (Doppeltippen auf Rückseite → App öffnen), ohne Gemini auf der Power-Taste zu ersetzen.",
+            checked = settings.quickTapLauncherEnabled,
+            onChange = { on ->
+                applyQuickTapAliasEnabled(ctx, on)
+                vm.updateSettings { it.copy(quickTapLauncherEnabled = on) }
+            }
+        )
+        if (assistantAvailable) {
+            OutlinedButton(
+                onClick = {
+                    requestAssistantRoleIntent(ctx)?.let { runCatching { assistantLauncher.launch(it) } }
+                },
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    if (assistantHeld) "✓ GlucoBridge ist Standard-Assistent (Power-Taste)"
+                    else "Power-Taste gedrückt halten einrichten (Assistent)"
+                )
+            }
+            Spacer(Modifier.height(6.dp))
+        }
+        Text(
+            "Alternativ stehen immer die App-Shortcuts (App-Icon lange drücken: Foto, Strichcode, Mahlzeit, Bolus) sowie die Android-Schnelleinstellungs-Kachel „GlucoBridge +“ zur Verfügung.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Spacer(Modifier.height(16.dp))
     }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun ExportSettingsTab(vm: GlucoseViewModel, modifier: Modifier = Modifier) {
+private fun DataAndBackupSettings(
+    vm: GlucoseViewModel,
+    journalVm: JournalViewModel,
+    journal: Journal?,
+    modifier: Modifier = Modifier
+) {
     val settings by vm.settings.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val container = remember { (context.applicationContext as GlucoBridgeApp).container }
@@ -797,10 +999,18 @@ private fun ExportSettingsTab(vm: GlucoseViewModel, modifier: Modifier = Modifie
 
     var cfg by remember { mutableStateOf(store.load()) }
     var secret by remember { mutableStateOf(store.nightscoutSecret) }
+    var showSecret by remember { mutableStateOf(false) }
     var fileStatus by remember { mutableStateOf<String?>(null) }
     var hcStatus by remember { mutableStateOf<String?>(null) }
     var nsStatus by remember { mutableStateOf<String?>(null) }
     var historyStatus by remember { mutableStateOf<String?>(null) }
+
+    var aiDownloadBusy by remember { mutableStateOf(false) }
+    var aiProgressText by remember { mutableStateOf<String?>(null) }
+    var aiStatusTick by remember { mutableIntStateOf(0) }
+    val aiStatus by produceState<PhotoStatus?>(null, aiStatusTick) {
+        value = journalVm.photoStatus()
+    }
 
     val hc = remember { container.healthConnectExporter }
     val uploader = remember { container.nightscoutUploader }
@@ -834,7 +1044,6 @@ private fun ExportSettingsTab(vm: GlucoseViewModel, modifier: Modifier = Modifie
 
     fun persist(next: ExportSettings) { cfg = next; store.save(next) }
 
-    // Was gespeichert ist / wie viel im gewaehlten Zeitraum liegt. "reload" stoesst ein Neuzaehlen an.
     var reload by remember { mutableStateOf(0) }
     var stored by remember { mutableStateOf<ExportManager.Stored?>(null) }
     var inRange by remember { mutableStateOf<Int?>(null) }
@@ -857,7 +1066,6 @@ private fun ExportSettingsTab(vm: GlucoseViewModel, modifier: Modifier = Modifie
         }
     }
 
-    /** Datum waehlen (System-Dialog); liefert den Tagesbeginn in lokaler Zeit. */
     fun pickDate(initialMs: Long, onPicked: (Long) -> Unit) {
         val cal = Calendar.getInstance().apply { timeInMillis = if (initialMs > 0L) initialMs else System.currentTimeMillis() }
         runCatching {
@@ -874,8 +1082,50 @@ private fun ExportSettingsTab(vm: GlucoseViewModel, modifier: Modifier = Modifie
         }
     }
 
-    Column(modifier.verticalScroll(rememberScrollState()).padding(20.dp)) {
-        SectionTitle("Gespeicherter Verlauf")
+    Column(modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp)) {
+        SectionTitle("Lokale KI & Texterkennung")
+        Text("ML Kit Texterkennung (Etiketten): Bereit (offline auf dem Gerät).", style = MaterialTheme.typography.bodyMedium)
+        val aiText = when (aiStatus) {
+            PhotoStatus.READY -> "Gemini Nano (Teller- & Etikett-KI): Bereit."
+            PhotoStatus.DOWNLOADABLE -> "Gemini Nano: Noch nicht geladen (WLAN empfohlen)."
+            PhotoStatus.DOWNLOADING -> "Gemini Nano: Modell wird heruntergeladen …"
+            PhotoStatus.UNAVAILABLE -> "Gemini Nano: Auf diesem Gerät nicht unterstützt (Etikett-OCR läuft trotzdem)."
+            null -> journalVm.photoProblem ?: "Gemini Nano: Wird geprüft / im Build nicht aktiv."
+        }
+        Text(aiText, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        if (aiDownloadBusy) {
+            Spacer(Modifier.height(6.dp))
+            LinearProgressIndicator(Modifier.fillMaxWidth())
+        }
+        aiProgressText?.let {
+            Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+        }
+        if (aiStatus == PhotoStatus.DOWNLOADABLE && !aiDownloadBusy) {
+            Spacer(Modifier.height(6.dp))
+            OutlinedButton(onClick = {
+                aiDownloadBusy = true
+                aiProgressText = "Lade Gemini-Nano-Modell …"
+                scope.launch {
+                    runCatching {
+                        journalVm.preparePhoto { bytes ->
+                            val mb = bytes / (1024 * 1024)
+                            aiProgressText = "Heruntergeladen: $mb MB …"
+                        }
+                    }
+                    aiDownloadBusy = false
+                    aiProgressText = "Modell-Prüfung abgeschlossen."
+                    aiStatusTick++
+                }
+            }) { Text("Lokales KI-Modell jetzt laden") }
+        }
+
+        if (journal != null) {
+            Spacer(Modifier.height(16.dp))
+            DataSection(journalVm, journal)
+        }
+
+        HorizontalDivider(Modifier.padding(vertical = 16.dp))
+        SectionTitle("Gespeicherter Glukoseverlauf")
         Text(
             stored?.let { st ->
                 val oldest = st.oldestEpochMillis
@@ -885,8 +1135,7 @@ private fun ExportSettingsTab(vm: GlucoseViewModel, modifier: Modifier = Modifie
             style = MaterialTheme.typography.bodyLarge
         )
         Text(
-            "Jeder abgerufene Wert wird auf dem Handy gespeichert, unabhängig vom 24-h-Diagramm. " +
-                "Beim Abmelden wird der Verlauf gelöscht.",
+            "Jeder abgerufene Glukosewert wird lokal gespeichert. Beim Abmelden wird der Verlauf gelöscht.",
             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant
         )
         Spacer(Modifier.height(12.dp))
@@ -898,7 +1147,6 @@ private fun ExportSettingsTab(vm: GlucoseViewModel, modifier: Modifier = Modifie
                     selected = settings.historyRetentionDays == days,
                     onClick = {
                         val current = settings.historyRetentionDays
-                        // Kuerzer als bisher loescht aeltere Werte -> vorher nachfragen.
                         val shorter = days > 0 && (current == 0 || days < current)
                         if (shorter) pendingRetention = days
                         else vm.updateSettings { it.copy(historyRetentionDays = days) }
@@ -912,7 +1160,7 @@ private fun ExportSettingsTab(vm: GlucoseViewModel, modifier: Modifier = Modifie
         OutlinedButton(
             onClick = { confirmClear = true },
             colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error)
-        ) { Text("Verlauf jetzt löschen") }
+        ) { Text("Glukoseverlauf jetzt löschen") }
         historyStatus?.let {
             Spacer(Modifier.height(6.dp))
             Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -936,34 +1184,28 @@ private fun ExportSettingsTab(vm: GlucoseViewModel, modifier: Modifier = Modifie
         if (confirmClear) {
             AlertDialog(
                 onDismissRequest = { confirmClear = false },
-                title = { Text("Verlauf löschen?") },
+                title = { Text("Glukoseverlauf löschen?") },
                 text = {
-                    Text(
-                        "Alle gespeicherten Werte werden endgültig gelöscht. Anmeldung und Einstellungen " +
-                            "bleiben. Was der Server noch liefert (etwa die letzten 12 h), kommt beim " +
-                            "nächsten Abruf wieder."
-                    )
+                    Text("Alle gespeicherten Glukosewerte werden endgültig gelöscht. Tagebuch, Lebensmittel, Anmeldung und Einstellungen bleiben erhalten.")
                 },
                 confirmButton = {
                     TextButton(onClick = {
                         confirmClear = false
-                        scope.launch { vm.clearHistory().join(); reload++; historyStatus = "Verlauf gelöscht." }
+                        scope.launch { vm.clearHistory().join(); reload++; historyStatus = "Glukoseverlauf gelöscht." }
                     }) { Text("Löschen", color = MaterialTheme.colorScheme.error) }
                 },
                 dismissButton = { TextButton(onClick = { confirmClear = false }) { Text("Abbrechen") } }
             )
         }
 
-        Spacer(Modifier.height(24.dp))
-
-        SectionTitle("Zeitraum für Export")
+        Spacer(Modifier.height(20.dp))
+        SectionTitle("Zeitraum für Glukose-Export & Sync")
         Row(modifier = Modifier.horizontalScroll(rememberScrollState())) {
             EXPORT_RANGES_H.forEach { h ->
                 FilterChip(
                     selected = cfg.rangeHours == h,
                     onClick = {
                         if (h == ExportSettings.RANGE_CUSTOM && cfg.customFromMs <= 0L) {
-                            // Vorbelegung: die letzten 7 Tage
                             val today = startOfToday()
                             persist(cfg.copy(rangeHours = h, customFromMs = today - 6 * 86_400_000L, customToMs = today))
                         } else persist(cfg.copy(rangeHours = h))
@@ -987,28 +1229,26 @@ private fun ExportSettingsTab(vm: GlucoseViewModel, modifier: Modifier = Modifie
         }
         Spacer(Modifier.height(6.dp))
         Text(
-            inRange?.let { "$it Werte im gewählten Zeitraum. Gilt für Datei-Export, Health Connect und Nightscout." } ?: "…",
+            inRange?.let { "$it Werte im gewählten Zeitraum (für Glukose-Export, Health Connect & Nightscout)." } ?: "…",
             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant
         )
 
-        Spacer(Modifier.height(24.dp))
-
-        SectionTitle("Datei-Export (teilen)")
-        Button(onClick = { doExport(ExportManager.Format.CSV) }, modifier = Modifier.fillMaxWidth()) { Text("Als CSV teilen") }
+        Spacer(Modifier.height(16.dp))
+        SectionTitle("Glukoseverlauf teilen")
+        Button(onClick = { doExport(ExportManager.Format.CSV) }, modifier = Modifier.fillMaxWidth()) { Text("Glukose als CSV teilen") }
         Spacer(Modifier.height(8.dp))
-        Button(onClick = { doExport(ExportManager.Format.FHIR) }, modifier = Modifier.fillMaxWidth()) { Text("Als FHIR (JSON) teilen") }
+        Button(onClick = { doExport(ExportManager.Format.FHIR) }, modifier = Modifier.fillMaxWidth()) { Text("Glukose als FHIR (JSON) teilen") }
         Spacer(Modifier.height(8.dp))
-        Button(onClick = { doExport(ExportManager.Format.NIGHTSCOUT) }, modifier = Modifier.fillMaxWidth()) { Text("Als Nightscout-JSON teilen") }
+        Button(onClick = { doExport(ExportManager.Format.NIGHTSCOUT) }, modifier = Modifier.fillMaxWidth()) { Text("Glukose als Nightscout-JSON teilen") }
         fileStatus?.let {
             Spacer(Modifier.height(8.dp))
             Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
 
-        Spacer(Modifier.height(24.dp))
-
+        Spacer(Modifier.height(20.dp))
         SectionTitle("Health Connect (Google Health)")
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-            Text("Neue Werte automatisch schreiben", modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
+            Text("Glukosewerte automatisch schreiben", modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
             Switch(
                 checked = cfg.healthConnectEnabled,
                 onCheckedChange = { on ->
@@ -1020,7 +1260,7 @@ private fun ExportSettingsTab(vm: GlucoseViewModel, modifier: Modifier = Modifie
             )
         }
         Text(
-            "Stellt Glukosewerte anderen Android-Apps bereit. Beim Einschalten fragt Health Connect die Freigabe ab.",
+            "Stellt Glukosewerte anderen Android-Apps bereit.",
             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant
         )
         Spacer(Modifier.height(8.dp))
@@ -1095,8 +1335,7 @@ private fun ExportSettingsTab(vm: GlucoseViewModel, modifier: Modifier = Modifie
             Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
 
-        Spacer(Modifier.height(24.dp))
-
+        Spacer(Modifier.height(20.dp))
         SectionTitle("Nightscout-Upload")
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
             Text("Automatischer Upload", modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
@@ -1116,7 +1355,12 @@ private fun ExportSettingsTab(vm: GlucoseViewModel, modifier: Modifier = Modifie
             onValueChange = { secret = it; store.nightscoutSecret = it },
             label = { Text("API-Secret") },
             singleLine = true,
-            visualTransformation = PasswordVisualTransformation(),
+            visualTransformation = if (showSecret) VisualTransformation.None else PasswordVisualTransformation(),
+            trailingIcon = {
+                TextButton(onClick = { showSecret = !showSecret }) {
+                    Text(if (showSecret) "Verbergen" else "Zeigen")
+                }
+            },
             modifier = Modifier.fillMaxWidth()
         )
         Spacer(Modifier.height(8.dp))
@@ -1141,14 +1385,14 @@ private fun ExportSettingsTab(vm: GlucoseViewModel, modifier: Modifier = Modifie
             "URL/Secret werden verschlüsselt gespeichert. Bei aktivem Schalter werden neue Werte automatisch hochgeladen.",
             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant
         )
-        Spacer(Modifier.height(16.dp))
+        Spacer(Modifier.height(24.dp))
     }
 }
 
 private val EXPORT_RANGES_H = listOf(
     6, 12, 24, 72, 168, 720, 2160, ExportSettings.RANGE_ALL, ExportSettings.RANGE_CUSTOM
 )
-private val RETENTION_DAYS = listOf(30, 90, 365, 0)   // 0 = alles behalten
+private val RETENTION_DAYS = listOf(30, 90, 365, 0)
 
 private fun retentionLabel(days: Int): String = when (days) {
     0 -> "Alles"
@@ -1172,10 +1416,9 @@ private fun rangeLabel(h: Int): String = when {
 }
 
 private val NIGHT_INTERVALS = listOf(5, 10, 15, 20, 30, 45, 60)
-private val ALARM_REPEATS = listOf(0, 5, 10, 15, 30, 60)   // 0 = nicht wiederholen
-private val PUSH_INTERVALS = listOf(0, 1, 2, 3, 5, 10, 15, 20, 30, 45, 60)   // 0 = jeder neue Wert
+private val ALARM_REPEATS = listOf(0, 5, 10, 15, 30, 60)
+private val PUSH_INTERVALS = listOf(0, 1, 2, 3, 5, 10, 15, 20, 30, 45, 60)
 
-/** Zeitfenster (Beginn/Ende, volle Stunden) + Intervall fuer einen Nachtmodus (Abruf oder Push). */
 @Composable
 private fun NightWindow(
     startHour: Int, endHour: Int, intervalMin: Int,
@@ -1207,7 +1450,6 @@ private fun NightWindow(
     Spacer(Modifier.height(16.dp))
 }
 
-/** Schalter mit Titel und erklaerender Zeile darunter. */
 @Composable
 internal fun SwitchRow(title: String, description: String, checked: Boolean, onChange: (Boolean) -> Unit) {
     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {

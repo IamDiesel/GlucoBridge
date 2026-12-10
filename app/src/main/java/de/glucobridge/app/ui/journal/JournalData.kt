@@ -90,13 +90,6 @@ internal fun DataSection(vm: JournalViewModel, j: Journal) {
         }
     }
 
-    SectionTitle("Anzeige im Glukose-Diagramm")
-    Text(
-        "Mahlzeiten, Bolus und Basal lassen sich einzeln unter Glukose → Einstellungen (Zahnrad) → Allgemein ein- und ausschalten.",
-        style = small, color = muted
-    )
-    Spacer(Modifier.height(12.dp))
-
     SectionTitle("Aus anderen Apps übernehmen")
     Text(
         "Importiert Mahlzeiten und Insulin aus Snaq (.xlsx) oder LibreView (.csv) inkl. Auswertungsverlauf ohne Dubletten (für den Verlauf zuerst Snaq, dann LibreView einlesen).",
@@ -167,7 +160,7 @@ internal fun DataSection(vm: JournalViewModel, j: Journal) {
         modifier = Modifier.fillMaxWidth()
     ) { Text("Komplett-Backup aller Datenbanken (.zip) teilen") }
     Text(
-        "Enthält Lebensmittel, Garfaktoren, Gerichte, Tagebuch, Foto-Zuordnungen, Referenzdatenbanken (BLS/Schweiz) & Online-Cache.",
+        "Enthält Lebensmittel, Garfaktoren, Gerichte, Tagebuch, Therapie-Einstellungen, Foto-Zuordnungen, Referenzdatenbanken (BLS/Schweiz) & Online-Cache (ohne Bilddateien und App-Alarme).",
         style = small, color = muted
     )
     Spacer(Modifier.height(8.dp))

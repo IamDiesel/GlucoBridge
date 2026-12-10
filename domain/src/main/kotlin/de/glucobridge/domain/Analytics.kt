@@ -216,6 +216,17 @@ data class DayPartBolusCheck(
 
 data class IsfPoint(val time: Long, val dropPerUnit: Double, val units: Double)
 
+data class SplitComparison(
+    val singleCount: Int,
+    val splitCount: Int,
+    val singleMedianPeak: Int?,
+    val splitMedianPeak: Int?,
+    val singleMedianLateDelta: Int?,
+    val splitMedianLateDelta: Int?,
+    val singleHypoPct: Int?,
+    val splitHypoPct: Int?
+)
+
 data class BolusReport(
     val corrections: List<CorrectionCase>,
     val quietCorrections: List<CorrectionCase>,
@@ -229,7 +240,8 @@ data class BolusReport(
     val referenceIsf1800: Double? = null,
     val isfPoints: List<IsfPoint> = emptyList(),
     val isfRecentMedian: Double? = null,
-    val isfEarlierMedian: Double? = null
+    val isfEarlierMedian: Double? = null,
+    val splitComparison: SplitComparison? = null
 )
 
 object BolusAnalytics {
@@ -379,6 +391,37 @@ object BolusAnalytics {
             null to null
         }
 
+        val singleCases = mealPool.filter { it.split == null }
+        val splitCases = mealPool.filter { it.split != null }
+        val splitComparison = if (singleCases.size >= 2 && splitCases.size >= 2) {
+            fun peakMedian(list: List<MealAnalysis.Case>): Int? {
+                val p = list.mapNotNull { Episodes.outcome(it.episode)?.let { o -> o.peak - o.start } }.sorted()
+                return if (p.isEmpty()) null else MealAnalysis.quantile(p, 0.5)
+            }
+            fun lateMedian(list: List<MealAnalysis.Case>): Int? {
+                val l = list.mapNotNull { c ->
+                    val d3 = c.episode.delta(180) ?: return@mapNotNull null
+                    val d6 = c.episode.delta(360) ?: c.episode.delta(240) ?: return@mapNotNull null
+                    d6 - d3
+                }.sorted()
+                return if (l.isEmpty()) null else MealAnalysis.quantile(l, 0.5)
+            }
+            fun hypoPct(list: List<MealAnalysis.Case>): Int {
+                val hypos = list.count { c -> Episodes.outcome(c.episode)?.let { it.low in 1 until 70 } == true }
+                return (hypos * 100.0 / list.size).roundToInt()
+            }
+            SplitComparison(
+                singleCount = singleCases.size,
+                splitCount = splitCases.size,
+                singleMedianPeak = peakMedian(singleCases),
+                splitMedianPeak = peakMedian(splitCases),
+                singleMedianLateDelta = lateMedian(singleCases),
+                splitMedianLateDelta = lateMedian(splitCases),
+                singleHypoPct = hypoPct(singleCases),
+                splitHypoPct = hypoPct(splitCases)
+            )
+        } else null
+
         return BolusReport(
             corrections = isolated,
             quietCorrections = quietCorr,
@@ -392,7 +435,8 @@ object BolusAnalytics {
             referenceIsf1800 = referenceIsf1800,
             isfPoints = isfPoints,
             isfRecentMedian = isfRecentMedian,
-            isfEarlierMedian = isfEarlierMedian
+            isfEarlierMedian = isfEarlierMedian,
+            splitComparison = splitComparison
         )
     }
 }
@@ -1161,7 +1205,9 @@ data class MealDetailReport(
     val stacked: Boolean,
     val contexts: Set<ContextTag>,
     val recentBasal24h: Double? = null,
-    val recentBasalTime: Long? = null
+    val recentBasalTime: Long? = null,
+    val split: SplitInfo? = null,
+    val timingAssessment: TimingAssessment? = null
 )
 
 object MealDetailAnalytics {
@@ -1352,9 +1398,14 @@ object MealDetailAnalytics {
         }
 
         val markers = ArrayList<MealTimelineMarker>()
-        for (d in linkedDoses) {
+        linkedDoses.forEachIndexed { idx, d ->
             val m = ((d.time - meal.time) / 60_000.0).roundToInt().coerceIn(-45, 360)
-            markers.add(MealTimelineMarker(m, TimelineMarkerKind.BOLUS, "Bolus ${String.format(java.util.Locale.GERMANY, "%.1f", d.units)} IE", d.note))
+            val label = if (linkedDoses.size >= 2) {
+                "Bolus ${idx + 1}/${linkedDoses.size}: ${String.format(java.util.Locale.GERMANY, "%.1f", d.units)} IE"
+            } else {
+                "Bolus ${String.format(java.util.Locale.GERMANY, "%.1f", d.units)} IE"
+            }
+            markers.add(MealTimelineMarker(m, TimelineMarkerKind.BOLUS, label, d.note))
         }
         markers.add(MealTimelineMarker(0, TimelineMarkerKind.MEAL, meal.name.ifBlank { "Mahlzeit" }, "${String.format(java.util.Locale.GERMANY, "%.1f", meal.carbs)} g KH"))
 
@@ -1417,7 +1468,8 @@ object MealDetailAnalytics {
             zone = zone
         )
 
-        return MealDetailReport(
+        val split = MealAnalysis.splitInfo(meal, journal.doses)
+        val report = MealDetailReport(
             meal = meal,
             episode = storedEpisode,
             points = points,
@@ -1458,7 +1510,9 @@ object MealDetailAnalytics {
             stacked = stacked,
             contexts = contexts,
             recentBasal24h = recentBasal24h,
-            recentBasalTime = recentBasalTime
+            recentBasalTime = recentBasalTime,
+            split = split
         )
+        return report.copy(timingAssessment = BolusTimingEvaluator.evaluate(report, lowTarget, highTarget))
     }
 }

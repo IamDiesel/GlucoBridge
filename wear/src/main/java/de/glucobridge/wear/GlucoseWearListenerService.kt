@@ -13,13 +13,35 @@ import de.glucobridge.wear.tile.GlucoseTileService
 class GlucoseWearListenerService : WearableListenerService() {
     /** Alarm vom Handy: Uhr vibriert selbst (unabhaengig von der Handy-Benachrichtigung). */
     override fun onMessageReceived(event: MessageEvent) {
-        if (event.path == WatchAlarm.PATH) WatchAlarm.handle(this, event.data)
+        when (event.path) {
+            WatchAlarm.PATH -> WatchAlarm.handle(this, event.data)
+            WatchBolusTimer.PATH_ALERT -> WatchBolusTimer.handleAlert(this, event.data)
+            WatchEntryStore.PATH_DOSE_REPLY,
+            WatchEntryStore.PATH_VOICE_REPLY,
+            WatchEntryStore.PATH_VOICE_STATE,
+            WatchEntryStore.PATH_WATCH_ENTRY_ACK -> WatchEntryStore.handleMessage(this, event.path, event.data)
+        }
     }
 
     override fun onDataChanged(events: DataEventBuffer) {
         var changed = false
         for (e in events) {
-            if (e.type == DataEvent.TYPE_CHANGED && e.dataItem.uri.path == "/glucose") {
+            if (e.type != DataEvent.TYPE_CHANGED) continue
+            val path = e.dataItem.uri.path
+            if (path == WatchEntryStore.PATH_CATALOG) {
+                WatchEntryStore.saveCatalog(this, DataMapItem.fromDataItem(e.dataItem).dataMap)
+                continue
+            }
+            if (path == WatchEntryStore.PATH_VOICE_STATE) {
+                WatchEntryStore.handleVoiceStateDataMap(this, DataMapItem.fromDataItem(e.dataItem).dataMap)
+                continue
+            }
+            if (path == WatchBolusTimer.PATH_TIMERS) {
+                WatchBolusTimer.saveTimers(this, DataMapItem.fromDataItem(e.dataItem).dataMap)
+                changed = true
+                continue
+            }
+            if (path == "/glucose") {
                 val m = DataMapItem.fromDataItem(e.dataItem).dataMap
                 GlucoseStore(this).save(
                     m.getInt("value"), m.getString("trend") ?: "UNKNOWN", m.getLong("ts"),

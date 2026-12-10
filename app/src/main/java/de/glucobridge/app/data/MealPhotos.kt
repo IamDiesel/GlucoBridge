@@ -6,6 +6,7 @@ import android.graphics.BitmapFactory
 import android.graphics.Matrix
 import android.media.ExifInterface
 import android.net.Uri
+import android.util.LruCache
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -21,8 +22,19 @@ import java.nio.file.StandardCopyOption
  */
 class MealPhotos(private val appContext: Context) {
     private val dir get() = File(File(appContext.filesDir, "journal"), "photos")
+    private val thumbCache = object : LruCache<String, Bitmap>(96) {}
 
     private fun safe(mealId: String): String = mealId.filter { it.isLetterOrDigit() || it == '-' || it == '_' }.take(80)
+    fun foodPhotoId(foodId: String): String = "food_${safe(foodId)}"
+    fun templatePhotoId(templateId: String): String = "tpl_${safe(templateId)}"
+
+    private fun invalidateThumb(fileName: String) {
+        thumbCache.remove(fileName)
+    }
+
+    private fun invalidateEntityThumbs(entityId: String) {
+        for (slot in 1..MAX_PHOTOS) thumbCache.remove(fileForSlot(entityId, slot).name)
+    }
     private fun fileForSlot(mealId: String, slot: Int): File =
         File(dir, if (slot <= 1) "${safe(mealId)}.jpg" else "${safe(mealId)}_$slot.jpg")
 
@@ -44,10 +56,12 @@ class MealPhotos(private val appContext: Context) {
     fun exists(mealId: String): Boolean = files(mealId).isNotEmpty()
 
     fun deleteFile(fileName: String) {
+        invalidateThumb(fileName)
         safeFile(fileName)?.let { runCatching { it.delete() } }
     }
 
     fun delete(mealId: String) {
+        invalidateEntityThumbs(mealId)
         for (f in (1..MAX_PHOTOS).map { fileForSlot(mealId, it) }) {
             runCatching { f.delete() }
         }
@@ -63,10 +77,67 @@ class MealPhotos(private val appContext: Context) {
     fun prepareCaptureFile(mealId: String, append: Boolean = false): Pair<Uri, String> {
         dir.mkdirs()
         val f = targetSlotFile(mealId, append)
+        invalidateThumb(f.name)
         return FileProvider.getUriForFile(appContext, "${appContext.packageName}.fileprovider", f) to f.name
     }
 
+    /** Bereitet eine temporaere Kamera-Datei fuer einen Einmal-Scan (Etikett / Vorderseite) vor. */
+    fun prepareTempScanUri(tag: String): Pair<Uri, String> {
+        dir.mkdirs()
+        val name = "${safe(tag)}_scan.jpg"
+        val f = File(dir, name)
+        runCatching { f.delete() }
+        return FileProvider.getUriForFile(appContext, "${appContext.packageName}.fileprovider", f) to name
+    }
+
+    /** Liest ein temporaeres Scan-Foto als skaliertes JPEG und loescht die Temporaerdatei anschliessend. */
+    suspend fun consumeTempScanJpeg(fileName: String, maxSide: Int = 1600): ByteArray? = withContext(Dispatchers.IO) {
+        val f = safeFile(fileName)?.takeIf { it.exists() && it.length() > 0L } ?: return@withContext null
+        try {
+            decodeScaled(f.path, maxSide)?.let { compressJpeg(it) }
+        } finally {
+            runCatching { f.delete() }
+        }
+    }
+
+    /** Liest eine URI (z. B. Screenshot aus Galerie) direkt als skaliertes JPEG, ohne sie dauerhaft zu speichern. */
+    suspend fun readUriJpeg(uri: Uri, maxSide: Int = 1600): ByteArray? = withContext(Dispatchers.IO) {
+        dir.mkdirs()
+        val tmp = File(dir, "uri_scan_${System.nanoTime()}.tmp")
+        try {
+            val input = appContext.contentResolver.openInputStream(uri) ?: return@withContext null
+            input.use { src ->
+                tmp.outputStream().use { dst ->
+                    val buf = ByteArray(32 * 1024)
+                    var total = 0L
+                    while (true) {
+                        val n = src.read(buf)
+                        if (n < 0) break
+                        total += n
+                        if (total > MAX_IMPORT_BYTES) throw IOException("Foto zu gross")
+                        dst.write(buf, 0, n)
+                    }
+                }
+            }
+            decodeScaled(tmp.path, maxSide)?.let { compressJpeg(it) }
+        } catch (_: Throwable) {
+            null
+        } finally {
+            runCatching { tmp.delete() }
+        }
+    }
+
     fun captureUri(mealId: String): Uri = prepareCaptureFile(mealId, append = false).first
+
+    /** Schnelles gecachtes Thumbnail fuer Listen-Eintraege. */
+    suspend fun loadThumbnail(fileName: String, maxSide: Int = 144): Bitmap? = withContext(Dispatchers.IO) {
+        if (fileName.isBlank()) return@withContext null
+        thumbCache.get(fileName)?.takeIf { !it.isRecycled }?.let { return@withContext it }
+        val f = safeFile(fileName)?.takeIf { it.exists() && it.length() > 0L } ?: return@withContext null
+        val bmp = decodeScaled(f.path, maxSide) ?: return@withContext null
+        thumbCache.put(fileName, bmp)
+        bmp
+    }
 
     /** Verkleinert laden (inkl. EXIF-Drehung): die laengere Seite hoechstens [maxSide] Pixel. null = kein Foto. */
     suspend fun load(mealId: String, maxSide: Int): Bitmap? = withContext(Dispatchers.IO) {
@@ -119,7 +190,10 @@ class MealPhotos(private val appContext: Context) {
             } catch (_: Throwable) {
                 Files.move(outTmp.toPath(), dest.toPath(), StandardCopyOption.REPLACE_EXISTING)
             }
-            if (dest.exists() && dest.length() > 0L) dest.name else null
+            if (dest.exists() && dest.length() > 0L) {
+                invalidateThumb(dest.name)
+                dest.name
+            } else null
         } catch (_: Throwable) {
             null
         } finally {

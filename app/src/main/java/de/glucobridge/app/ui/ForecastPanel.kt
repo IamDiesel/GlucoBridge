@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -118,18 +119,20 @@ internal fun ForecastPanel(
     }
 
     Column(modifier) {
-        if (s == null) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
+        Column(Modifier.fillMaxWidth().heightIn(min = 42.dp)) {
+            if (s == null) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Vorschau ($horizon min)", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                    Text("Tippen/Ziehen = Werte", style = MaterialTheme.typography.bodySmall, color = muted)
+                }
+            } else {
                 Text("Vorschau ($horizon min)", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
-                Text("Tippen/Ziehen = Werte", style = MaterialTheme.typography.bodySmall, color = muted)
+                Text(info, style = MaterialTheme.typography.bodySmall, color = onSurface, maxLines = 2)
             }
-        } else {
-            Text("Vorschau ($horizon min)", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
-            Text(info, style = MaterialTheme.typography.bodySmall, color = onSurface)
         }
         Spacer(Modifier.height(2.dp))
         Canvas(

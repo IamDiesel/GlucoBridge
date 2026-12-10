@@ -11,6 +11,7 @@ import de.glucobridge.domain.FoodSource
 import de.glucobridge.domain.ImportBatch
 import de.glucobridge.domain.ImportResult
 import de.glucobridge.domain.InsulinDose
+import de.glucobridge.domain.InsulinKind
 import de.glucobridge.domain.Journal
 import de.glucobridge.domain.JournalCodec
 import de.glucobridge.domain.JournalImport
@@ -20,6 +21,9 @@ import de.glucobridge.domain.JournalStore
 import de.glucobridge.domain.Meal
 import de.glucobridge.domain.MealItem
 import de.glucobridge.domain.MealTemplate
+import de.glucobridge.domain.PlannedBolus
+import de.glucobridge.domain.PlannedBolusKind
+import de.glucobridge.domain.PlannedBolusStatus
 import de.glucobridge.domain.TherapySettings
 import de.glucobridge.domain.WatchPacket
 import kotlinx.coroutines.CoroutineScope
@@ -66,7 +70,8 @@ class FileJournalStore(private val dir: File) : JournalStore {
             activities = lines(ACTIVITIES).mapNotNull { JournalCodec.parseActivity(it) },
             therapy = JournalCodec.parseTherapy(lines(THERAPY)),
             episodes = lines(EPISODES).mapNotNull { JournalCodec.parseEpisode(it) },
-            notes = lines(NOTES).mapNotNull { JournalCodec.parseNote(it) }
+            notes = lines(NOTES).mapNotNull { JournalCodec.parseNote(it) },
+            plannedBoluses = lines(PLANNED).mapNotNull { JournalCodec.parsePlanned(it) }
         )
     }
 
@@ -80,6 +85,7 @@ class FileJournalStore(private val dir: File) : JournalStore {
             JournalPart.THERAPY -> write(THERAPY, JournalCodec.therapyLines(journal.therapy))
             JournalPart.EPISODES -> write(EPISODES, journal.episodes.map { JournalCodec.episodeLine(it) })
             JournalPart.NOTES -> write(NOTES, journal.notes.map { JournalCodec.noteLine(it) })
+            JournalPart.PLANNED -> write(PLANNED, journal.plannedBoluses.map { JournalCodec.plannedLine(it) })
         }
     }
 
@@ -92,6 +98,7 @@ class FileJournalStore(private val dir: File) : JournalStore {
         const val THERAPY = "therapy.txt"
         const val EPISODES = "episodes.tsv"
         const val NOTES = "notes.tsv"
+        const val PLANNED = "planned.tsv"
     }
 }
 
@@ -176,9 +183,123 @@ class JournalRepository(
         res.removed
     }
 
-    /** Mahlzeit loeschen; zugehoerige Insulin-Eintraege bleiben, verlieren aber den Bezug. */
-    suspend fun deleteMeal(id: String) = change(JournalPart.MEALS, JournalPart.DOSES) { j ->
-        j.copy(meals = j.meals.filter { it.id != id }, doses = j.doses.map { if (it.mealId == id) it.copy(mealId = "") else it })
+    /** Mahlzeit loeschen; zugehoerige Insulin-Eintraege bleiben, verlieren aber den Bezug; offene Timer dazu entfallen. */
+    suspend fun deleteMeal(id: String) = change(JournalPart.MEALS, JournalPart.DOSES, JournalPart.PLANNED) { j ->
+        j.copy(
+            meals = j.meals.filter { it.id != id },
+            doses = j.doses.map { if (it.mealId == id) it.copy(mealId = "") else it },
+            plannedBoluses = j.plannedBoluses.filterNot { it.mealId == id && it.status == PlannedBolusStatus.PENDING }
+        )
+    }
+
+    suspend fun savePlannedBoluses(list: List<PlannedBolus>) = change(JournalPart.PLANNED) { j ->
+        val incomingIds = list.mapTo(HashSet()) { it.id }
+        val cutoff = System.currentTimeMillis() - 7L * 24 * 60 * 60_000L
+        val merged = (j.plannedBoluses.filter { it.id !in incomingIds } + list)
+            .filter { it.status == PlannedBolusStatus.PENDING || it.plannedTime >= cutoff }
+            .sortedBy { it.plannedTime }
+        j.copy(plannedBoluses = merged)
+    }
+
+    suspend fun replacePendingForMeal(mealId: String, nextList: List<PlannedBolus>) = change(JournalPart.PLANNED) { j ->
+        val incomingIds = nextList.mapTo(HashSet()) { it.id }
+        val kept = j.plannedBoluses.filterNot {
+            it.id in incomingIds || (mealId.isNotEmpty() && it.mealId == mealId && it.status == PlannedBolusStatus.PENDING)
+        }
+        j.copy(plannedBoluses = (kept + nextList).sortedBy { it.plannedTime })
+    }
+
+    suspend fun updatePlannedBolus(id: String, transform: (PlannedBolus) -> PlannedBolus): PlannedBolus? {
+        var result: PlannedBolus? = null
+        change(JournalPart.PLANNED) { j ->
+            val updated = j.plannedBoluses.map { p ->
+                if (p.id == id) transform(p).also { result = it } else p
+            }.sortedBy { it.plannedTime }
+            j.copy(plannedBoluses = updated)
+        }
+        return result
+    }
+
+    suspend fun deletePlannedBolus(id: String) = change(JournalPart.PLANNED) { j ->
+        j.copy(plannedBoluses = j.plannedBoluses.filter { it.id != id })
+    }
+
+    /**
+     * Atomar & idempotent: bestaetigt einen offenen [PlannedBolus] einmalig und legt bei [PlannedBolusKind.SPLIT_BOLUS]
+     * eine echte [InsulinDose] (mit Bezug zu [mealId]) an. Liefert null, wenn er nicht mehr PENDING war.
+     */
+    suspend fun confirmPlannedBolus(id: String, actualUnits: Double, atTime: Long): InsulinDose? = mutex.withLock {
+        val current = _journal.value ?: runCatching { store.load() }.getOrDefault(Journal())
+        val item = current.plannedBoluses.firstOrNull { it.id == id } ?: return@withLock null
+        if (item.status != PlannedBolusStatus.PENDING) return@withLock null
+
+        val dose = when {
+            item.kind == PlannedBolusKind.SPLIT_BOLUS && actualUnits > 0.0 -> {
+                val partNote = "Split ${item.partIndex}/${item.partTotal}" +
+                    (item.mealTitle.takeIf { it.isNotBlank() }?.let { " ($it)" } ?: "")
+                InsulinDose(
+                    id = newId(),
+                    time = atTime,
+                    units = actualUnits,
+                    kind = InsulinKind.BOLUS,
+                    mealId = item.mealId,
+                    calculated = null,
+                    note = partNote
+                )
+            }
+            item.kind == PlannedBolusKind.BASAL && actualUnits > 0.0 -> {
+                InsulinDose(
+                    id = newId(),
+                    time = atTime,
+                    units = actualUnits,
+                    kind = InsulinKind.BASAL,
+                    mealId = "",
+                    calculated = null,
+                    note = item.mealTitle
+                )
+            }
+            else -> null
+        }
+
+        val nextPlanned = current.plannedBoluses.map {
+            if (it.id == id) it.copy(
+                status = PlannedBolusStatus.TAKEN,
+                takenDoseId = dose?.id.orEmpty(),
+                units = if (dose != null) actualUnits else it.units
+            ) else it
+        }
+        val nextDoses = if (dose != null) (current.doses + dose).sortedBy { it.time } else current.doses
+        val next = current.copy(plannedBoluses = nextPlanned, doses = nextDoses)
+        val parts = if (dose != null) setOf(JournalPart.PLANNED, JournalPart.DOSES) else setOf(JournalPart.PLANNED)
+        _journal.value = next
+        runCatching { store.save(next, parts) }
+        dose
+    }
+
+    /**
+     * Atomar: markiert einen offenen [PlannedBolus] als erledigt (TAKEN) und verknuepft ihn optional
+     * mit einer bereits vorhandenen [InsulinDose] – ohne einen doppelten Eintrag anzulegen.
+     */
+    suspend fun linkExistingDoseToPlannedBolus(
+        id: String,
+        existingDoseId: String?,
+        actualUnits: Double? = null
+    ): Boolean = mutex.withLock {
+        val current = _journal.value ?: runCatching { store.load() }.getOrDefault(Journal())
+        val item = current.plannedBoluses.firstOrNull { it.id == id } ?: return@withLock false
+        if (item.status != PlannedBolusStatus.PENDING) return@withLock false
+
+        val nextPlanned = current.plannedBoluses.map {
+            if (it.id == id) it.copy(
+                status = PlannedBolusStatus.TAKEN,
+                takenDoseId = existingDoseId.orEmpty(),
+                units = actualUnits ?: it.units
+            ) else it
+        }
+        val next = current.copy(plannedBoluses = nextPlanned)
+        _journal.value = next
+        runCatching { store.save(next, setOf(JournalPart.PLANNED)) }
+        true
     }
 
     suspend fun saveDose(dose: InsulinDose) = change(JournalPart.DOSES) { j ->

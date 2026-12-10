@@ -10,6 +10,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
+import de.glucobridge.app.alarm.BolusTimerManager
 import de.glucobridge.app.quick.parseQuickAction
 import de.glucobridge.app.ui.AppScreen
 import de.glucobridge.app.ui.GlucoseViewModel
@@ -21,6 +22,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 class MainActivity : ComponentActivity() {
     private val quickEvents = MutableStateFlow<Pair<Int, QuickLaunchAction>?>(null)
     private var quickSeq = 0
+    private val plannedConfirmEvents = MutableStateFlow<Pair<Int, String>?>(null)
+    private var plannedSeq = 0
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -35,6 +38,7 @@ class MainActivity : ComponentActivity() {
             )
             val glucoseSettings by vm.settings.collectAsStateWithLifecycle()
             val pendingQuick by quickEvents.collectAsStateWithLifecycle()
+            val pendingPlanned by plannedConfirmEvents.collectAsStateWithLifecycle()
             GlucoBridgeTheme(dynamicColor = glucoseSettings.dynamicColor) {
                 val journalVm: JournalViewModel = viewModel(
                     factory = viewModelFactory {
@@ -42,7 +46,8 @@ class MainActivity : ComponentActivity() {
                             JournalViewModel(
                                 container.journalRepository, container.glucoseRepository, container.doseSuggester, container.journalFiles,
                                 container.foodLookup, container.mealPhotos, container.photoRecognizer,
-                                container.blsStore, container.photoProblem, container.photoAliasStore, container.exportSettingsStore
+                                container.blsStore, container.photoProblem, container.photoAliasStore, container.exportSettingsStore,
+                                container.bolusTimerManager
                             )
                         }
                     }
@@ -53,6 +58,10 @@ class MainActivity : ComponentActivity() {
                     quickEvent = pendingQuick,
                     onConsumeQuickEvent = { consumedSeq ->
                         if (quickEvents.value?.first == consumedSeq) quickEvents.value = null
+                    },
+                    confirmPlannedEvent = pendingPlanned,
+                    onConsumePlannedEvent = { consumedSeq ->
+                        if (plannedConfirmEvents.value?.first == consumedSeq) plannedConfirmEvents.value = null
                     }
                 )
             }
@@ -66,6 +75,10 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun dispatchQuickIntent(intent: Intent?) {
+        val plannedId = intent?.getStringExtra(BolusTimerManager.EXTRA_CONFIRM_PLANNED_ID)
+        if (!plannedId.isNullOrBlank()) {
+            plannedConfirmEvents.value = ++plannedSeq to plannedId
+        }
         val action = parseQuickAction(intent) ?: return
         quickEvents.value = ++quickSeq to action
     }

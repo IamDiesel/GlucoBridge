@@ -124,6 +124,19 @@
             android:name=".auto.AutoAlertActionReceiver"
             android:exported="false" />
 
+        <!-- Startbildschirm- & Android-Auto-"Car Widgets"-Widget -->
+        <receiver
+            android:name=".widget.GlucoAppWidgetProvider"
+            android:exported="true"
+            android:label="@string/widget_glucose_label">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/gluco_widget_info" />
+        </receiver>
+
         <service
             android:name=".service.GlucoseMonitorService"
             android:exported="false"
@@ -139,6 +152,13 @@
         <!-- "30 min stumm" aus der Alarm-Benachrichtigung -->
         <receiver
             android:name=".alarm.AlarmActionReceiver"
+            android:exported="false" />
+        <!-- Geplante SEA- & Split-Bolus-Timer + Notification-Aktionen -->
+        <receiver
+            android:name=".alarm.BolusTimerReceiver"
+            android:exported="false" />
+        <receiver
+            android:name=".alarm.BolusTimerActionReceiver"
             android:exported="false" />
         <!-- Autostart nach Neustart / App-Update -->
         <receiver
@@ -157,10 +177,59 @@
                 <action android:name="com.google.android.gms.wearable.MESSAGE_RECEIVED" />
                 <data android:scheme="wear" android:host="*" android:pathPrefix="/glucose-request" />
             </intent-filter>
+            <intent-filter>
+                <action android:name="com.google.android.gms.wearable.MESSAGE_RECEIVED" />
+                <data android:scheme="wear" android:host="*" android:pathPrefix="/bolus-action" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="com.google.android.gms.wearable.MESSAGE_RECEIVED" />
+                <data android:scheme="wear" android:host="*" android:pathPrefix="/watch-dose-suggest" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="com.google.android.gms.wearable.MESSAGE_RECEIVED" />
+                <data android:scheme="wear" android:host="*" android:pathPrefix="/watch-voice-meal" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="com.google.android.gms.wearable.MESSAGE_RECEIVED" />
+                <data android:scheme="wear" android:host="*" android:pathPrefix="/watch-voice-start" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="com.google.android.gms.wearable.MESSAGE_RECEIVED" />
+                <data android:scheme="wear" android:host="*" android:pathPrefix="/watch-voice-answer" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="com.google.android.gms.wearable.MESSAGE_RECEIVED" />
+                <data android:scheme="wear" android:host="*" android:pathPrefix="/watch-voice-modify" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="com.google.android.gms.wearable.MESSAGE_RECEIVED" />
+                <data android:scheme="wear" android:host="*" android:pathPrefix="/watch-voice-edit" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="com.google.android.gms.wearable.MESSAGE_RECEIVED" />
+                <data android:scheme="wear" android:host="*" android:pathPrefix="/watch-entry" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="com.google.android.gms.wearable.MESSAGE_RECEIVED" />
+                <data android:scheme="wear" android:host="*" android:pathPrefix="/watch-entry-undo" />
+            </intent-filter>
             <!-- Bewegung und Training von der Uhr -->
             <intent-filter>
                 <action android:name="com.google.android.gms.wearable.DATA_CHANGED" />
                 <data android:scheme="wear" android:host="*" android:pathPrefix="/activity" />
+            </intent-filter>
+            <!-- Bolus-Timer-Bestaetigung von der Uhr -->
+            <intent-filter>
+                <action android:name="com.google.android.gms.wearable.DATA_CHANGED" />
+                <data android:scheme="wear" android:host="*" android:pathPrefix="/bolus-action" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="com.google.android.gms.wearable.DATA_CHANGED" />
+                <data android:scheme="wear" android:host="*" android:pathPrefix="/watch-entry" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="com.google.android.gms.wearable.DATA_CHANGED" />
+                <data android:scheme="wear" android:host="*" android:pathPrefix="/watch-entry-undo" />
             </intent-filter>
         </service>
 

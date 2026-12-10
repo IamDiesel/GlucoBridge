@@ -443,7 +443,8 @@ data class FoodReactionSummary(
     val avgProtein: Double?,
     val avgPeakDelta: Int,
     val avgAfter3h: Int?,
-    val lateRiseCount: Int
+    val lateRiseCount: Int,
+    val bestTimingHint: String? = null
 )
 
 /** Auswertung kleiner KH-Korrekturen bei Unterzucker (ohne Bolus). */
@@ -478,7 +479,8 @@ object MealAnalysis {
         val startIob: Double = 0.0,
         val preTrend: Double? = null,
         val fatGrams: Double? = null,
-        val proteinGrams: Double? = null
+        val proteinGrams: Double? = null,
+        val split: SplitInfo? = null
     )
 
     private fun minuteOfDay(ms: Long, zone: ZoneId): Int =
@@ -487,14 +489,34 @@ object MealAnalysis {
     fun dosesForMeal(meal: Meal, doses: List<InsulinDose>): List<InsulinDose> = doses.filter {
         it.kind == InsulinKind.BOLUS &&
             (it.mealId == meal.id || (it.mealId.isEmpty() && abs(it.time - meal.time) <= BOLUS_WINDOW_MS))
-    }
+    }.sortedBy { it.time }
 
     fun bolusFor(meal: Meal, doses: List<InsulinDose>): Double = dosesForMeal(meal, doses).sumOf { it.units }
 
-    /** Spritz-Ess-Abstand (SEA) in Minuten; positiv = vor dem Essen gespritzt. */
+    /** Spritz-Ess-Abstand (SEA) in Minuten zur ersten zugehoerigen Gabe; positiv = vor dem Essen gespritzt. */
     fun bolusLeadMinutes(meal: Meal, doses: List<InsulinDose>): Int? {
-        val d = dosesForMeal(meal, doses).minByOrNull { abs(it.time - meal.time) } ?: return null
+        val d = dosesForMeal(meal, doses).minByOrNull { it.time } ?: return null
         return ((meal.time - d.time) / 60_000L).toInt().coerceIn(-45, 60)
+    }
+
+    /** Split-Aufteilung einer Mahlzeit mit mindestens 2 zugehoerigen Bolusgaben. */
+    fun splitInfo(meal: Meal, doses: List<InsulinDose>): SplitInfo? {
+        val linked = dosesForMeal(meal, doses).filter { it.units > 0.0 }
+        if (linked.size < 2) return null
+        val total = linked.sumOf { it.units }
+        if (total <= 0.0) return null
+        val firstTime = linked.first().time
+        val shares = linked.map { ((it.units / total) * 100.0).roundToInt().coerceIn(1, 99) }
+        val fromMeal = linked.map { ((it.time - meal.time) / 60_000L).toInt() }
+        val fromFirst = linked.map { ((it.time - firstTime) / 60_000L).toInt().coerceAtLeast(0) }
+        return SplitInfo(
+            partCount = linked.size,
+            firstSharePct = shares.first(),
+            partSharesPct = shares,
+            delaysMinFromMeal = fromMeal,
+            delaysMinFromFirst = fromFirst,
+            totalUnits = total
+        )
     }
 
     /** Hauptzutat einer Mahlzeit (>= 50 % der KH oder einzige benannte Zutat) als (Schluessel, Name). */
@@ -536,8 +558,9 @@ object MealAnalysis {
             val stacked = ContextDetector.hasMealStacking(meal, journal.meals, journal.doses)
             val quiet = !hasSport && !stacked && contexts.isEmpty()
             val linkedDoses = dosesForMeal(meal, journal.doses)
-            val leadMin = linkedDoses.minByOrNull { abs(it.time - meal.time) }
+            val leadMin = linkedDoses.minByOrNull { it.time }
                 ?.let { ((meal.time - it.time) / 60_000L).toInt().coerceIn(-45, 60) }
+            val split = splitInfo(meal, journal.doses)
             val linkedIds = linkedDoses.map { it.id }.toSet()
             val startIob = curve.active(journal.doses.filter { it.id !in linkedIds }, meal.time)
             val (fat, prot, _) = ContextDetector.mealMacros(meal, foodsById)
@@ -555,7 +578,8 @@ object MealAnalysis {
                 startIob = startIob,
                 preTrend = out?.preTrendPerMin,
                 fatGrams = fat,
-                proteinGrams = prot
+                proteinGrams = prot,
+                split = split
             )
         }
     }
@@ -815,6 +839,22 @@ object MealAnalysis {
             }
             val fats = evalPool.mapNotNull { it.fatGrams }
             val prots = evalPool.mapNotNull { it.proteinGrams }
+            val bestCase = evalPool
+                .filter { it.leadMin != null || it.split != null }
+                .minByOrNull { c ->
+                    val o = Episodes.outcome(c.episode)
+                    val peakScore = kotlin.math.abs(o?.let { it.peak - it.start } ?: 999)
+                    val lateScore = kotlin.math.abs((c.episode.delta(240) ?: c.episode.delta(180)) ?: 0)
+                    peakScore + lateScore
+                }
+            val timingHint = when {
+                bestCase != null -> buildList {
+                    bestCase.leadMin?.let { sea -> add(if (sea == 0) "SEA 0 min" else if (sea > 0) "SEA $sea min" else "${-sea} min danach") }
+                    bestCase.split?.let { s -> add("Split ${BolusSplitSpec.humanLabel(s.toSpec())}") }
+                }.takeIf { it.isNotEmpty() }?.joinToString(" · ")
+                lateRises >= 2 -> "Häufig Spätanstieg · Split testen"
+                else -> null
+            }
             summaries.add(
                 FoodReactionSummary(
                     key = b.key,
@@ -829,7 +869,8 @@ object MealAnalysis {
                     avgProtein = if (prots.isEmpty()) null else prots.average(),
                     avgPeakDelta = avgPeak,
                     avgAfter3h = if (after3hVals.isEmpty()) null else after3hVals.average().roundToInt(),
-                    lateRiseCount = lateRises
+                    lateRiseCount = lateRises,
+                    bestTimingHint = timingHint
                 )
             )
         }

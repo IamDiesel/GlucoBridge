@@ -119,6 +119,17 @@ internal fun NumberField(
     label: String, value: Double?, onChange: (Double?) -> Unit, modifier: Modifier = Modifier, suffix: String = ""
 ) {
     var text by remember { mutableStateOf(value?.let { num(it) } ?: "") }
+    LaunchedEffect(value) {
+        val parsed = parseNum(text)
+        val diverged = when {
+            value == null && parsed == null -> false
+            value == null || parsed == null -> true
+            else -> kotlin.math.abs(value - parsed) > 1e-9
+        }
+        if (diverged) {
+            text = value?.let { num(it) } ?: ""
+        }
+    }
     OutlinedTextField(
         value = text,
         onValueChange = { text = it; onChange(parseNum(it)) },
@@ -289,6 +300,8 @@ internal fun ItemDialog(
     var userEditedCarbs by remember(initial) { mutableStateOf(false) }
     var committing by remember(initial) { mutableStateOf(false) }
     var showWeighDialog by remember(initial) { mutableStateOf(false) }
+    var templateScanNotice by remember(initial) { mutableStateOf<String?>(null) }
+    val scanUiState = vm?.scanUi?.collectAsStateWithLifecycle()?.value
     val scope = rememberCoroutineScope()
     val g = grams
     val c = c100
@@ -327,6 +340,30 @@ internal fun ItemDialog(
     }
 
     val checkFoodId = pickedId ?: initial.foodId
+    if (vm != null && scanUiState != null) {
+        LaunchedEffect(scanUiState.seq) {
+            if (scanUiState.target == "item_dialog") {
+                val tpl = scanUiState.template
+                if (tpl != null) {
+                    vm.consumeScanResult()
+                    val firstItem = tpl.items.firstOrNull { !it.isPlainCarbs } ?: tpl.items.firstOrNull()
+                    if (firstItem != null) {
+                        val matched = journalState?.foods?.firstOrNull { it.id == firstItem.foodId }
+                        if (matched != null) {
+                            applyFood(matched)
+                        } else {
+                            name = firstItem.name
+                            c100 = firstItem.carbsPer100g
+                            rawBaseCarbs = firstItem.carbsPer100g
+                            pGrams = firstItem.grams
+                            c100Key++
+                        }
+                        templateScanNotice = "Gericht „${tpl.name}“ erkannt – Hauptzutat übernommen."
+                    }
+                }
+            }
+        }
+    }
     if (vm != null && checkFoodId.isNotEmpty() && !plain && !named && !potPortion) {
         LaunchedEffect(checkFoodId) {
             val saved = vm.journal.value?.foods?.firstOrNull { it.id == checkFoodId } ?: return@LaunchedEffect
@@ -637,7 +674,14 @@ internal fun ItemDialog(
                 if (vm != null && !plain && !named && !potPortion) {
                     Spacer(Modifier.height(8.dp))
                     Text("Anders suchen:", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    FoodLookupBar(vm, name, showScan = true, showBls = false, scanTarget = "item_dialog") { food -> applyFood(food) }
+                    FoodLookupBar(vm, name, showScan = true, showBls = false, scanTarget = "item_dialog") { food ->
+                        templateScanNotice = null
+                        applyFood(food)
+                    }
+                    templateScanNotice?.let {
+                        Spacer(Modifier.height(4.dp))
+                        Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+                    }
                 }
                 Spacer(Modifier.height(12.dp))
                 if (onQuickSave != null && quickSaveLabel != null) {
@@ -718,6 +762,21 @@ internal fun ItemDialog(
             onDismiss = { showWeighDialog = false }
         )
     }
+    val itemMissedCode = if (vm != null && scanUiState?.target == "item_dialog" && !scanUiState.busy) scanUiState.missedBarcode else null
+    if (vm != null && itemMissedCode != null && journalState != null) {
+        BarcodeMissSheet(
+            vm = vm,
+            journal = journalState,
+            barcode = itemMissedCode,
+            contextIsMeal = true,
+            onFoodResolved = { resolved ->
+                vm.consumeMissedBarcode()
+                templateScanNotice = null
+                applyFood(resolved)
+            },
+            onDismiss = { vm.consumeMissedBarcode() }
+        )
+    }
 }
 
 /**
@@ -777,10 +836,11 @@ internal fun Set<MealTag>.toggled(tag: MealTag): Set<MealTag> = if (tag in this)
 
 internal fun tagText(tags: Set<MealTag>): String = MealTag.entries.filter { it in tags }.joinToString(", ") { it.label }
 
-/** Zeile einer Liste: Titel links, Wert rechts, antippbar. */
+/** Zeile einer Liste: Titel links, Wert rechts; nur antippbar wenn [onClick] gesetzt ist. */
 @Composable
-internal fun ListRow(title: String, detail: String, value: String, onClick: () -> Unit) {
-    Row(Modifier.fillMaxWidth().clickable(onClick = onClick).padding(vertical = 8.dp)) {
+internal fun ListRow(title: String, detail: String, value: String, onClick: (() -> Unit)? = null) {
+    val rowMod = Modifier.fillMaxWidth().let { if (onClick != null) it.clickable(onClick = onClick) else it }.padding(vertical = 8.dp)
+    Row(rowMod) {
         Column(Modifier.weight(1f)) {
             Text(title, style = MaterialTheme.typography.bodyLarge)
             if (detail.isNotEmpty()) Text(detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)

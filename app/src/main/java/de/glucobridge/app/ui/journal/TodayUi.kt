@@ -1,6 +1,8 @@
 package de.glucobridge.app.ui.journal
 
+import android.app.DatePickerDialog
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculateCentroid
@@ -57,6 +59,7 @@ import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -81,6 +84,9 @@ import de.glucobridge.domain.JournalNote
 import de.glucobridge.domain.Meal
 import de.glucobridge.domain.MealAnalysis
 import de.glucobridge.domain.Outcome
+import de.glucobridge.domain.PlannedBolus
+import de.glucobridge.domain.PlannedBolusKind
+import de.glucobridge.domain.PlannedBolusStatus
 import kotlinx.coroutines.delay
 import java.text.SimpleDateFormat
 import java.util.Calendar
@@ -122,19 +128,29 @@ private fun sameYear(aMs: Long, bMs: Long): Boolean {
 internal fun TodayTab(
     vm: JournalViewModel,
     j: Journal,
+    jumpToDayEpochMs: Long? = null,
+    jumpDaySeq: Int = 0,
     onRepeat: (Meal) -> Unit = {},
     onInspectMeal: (Meal) -> Unit = {},
+    onOpenSettings: (() -> Unit)? = null,
+    onOpenPlannedTimer: (PlannedBolus) -> Unit = {},
     onEdit: (Editing) -> Unit
 ) {
     LaunchedEffect(j.meals.size) { vm.refreshEpisodes() }
     val now by produceState(System.currentTimeMillis()) {
         while (true) { value = System.currentTimeMillis(); delay(30_000L) }
     }
+    val context = LocalContext.current
     val glucoseSettings by vm.glucoseSettings.collectAsStateWithLifecycle()
     val unit = glucoseSettings.unit
     val today = startOfDay(now)
-    // Der gezeigte Tag: 0 = heute, 1 = gestern, ...
+    // Der gezeigte Tag: 0 = heute, 1 = gestern, ... (jeder Kalendertag bis 365 Tage zurueck erreichbar).
     var back by rememberSaveable { mutableStateOf(0) }
+    LaunchedEffect(jumpDaySeq) {
+        if (jumpDaySeq > 0) {
+            back = if (jumpToDayEpochMs != null) daysBack(today, jumpToDayEpochMs).coerceIn(0, 365) else 0
+        }
+    }
     var chart by rememberSaveable { mutableStateOf(true) }
     var activityDialog by remember { mutableStateOf<ActivityEvent?>(null) }
     var noteDialog by remember { mutableStateOf<JournalNote?>(null) }
@@ -145,12 +161,6 @@ internal fun TodayTab(
     val doses = j.doses.filter { it.time in from until to }
     val moves = j.activities.filter { it.start in from until to }
     val notes = j.notes.filter { it.time in from until to }
-    // Blaettern springt zum naechsten Tag mit Eintraegen (uebernommene Daten liegen oft Monate zurueck).
-    val allTimes = remember(j.meals, j.doses, j.activities, j.notes) {
-        (j.meals.map { it.time } + j.doses.map { it.time } + j.activities.map { it.start } + j.notes.map { it.time }).sorted()
-    }
-    val older = allTimes.lastOrNull { it < from }
-    val newer = allTimes.firstOrNull { it >= to && it < today }
 
     val linkedGroups = remember(meals, doses) {
         val mealIds = meals.map { it.id }.toSet()
@@ -175,8 +185,13 @@ internal fun TodayTab(
     }
 
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp)) {
-        // Was noch zu uebertragen ist (nur mit dem privaten Zusatzmodul und eingerichtetem Uebertrag).
-        TransferCard(j)
+        // Kompakte Libre-Status-Pille statt platzraubender Karte ueber dem Tagesdiagramm.
+        TransferStatusPill(j, onOpenSettings = onOpenSettings)
+        if (back == 0 && j.plannedBoluses.any { it.status == PlannedBolusStatus.PENDING }) {
+            Spacer(Modifier.height(4.dp))
+            ActiveBolusTimersBar(j.plannedBoluses, onOpenPlannedTimer)
+            Spacer(Modifier.height(6.dp))
+        }
 
         val locale = LocalConfiguration.current.locales.let { if (!it.isEmpty) it[0] else Locale.GERMANY }
         val midDay = from + DAY_MS / 2
@@ -185,10 +200,42 @@ internal fun TodayTab(
             sameYear(midDay, now) -> dayLabel(midDay, now)
             else -> SimpleDateFormat("EEEE, dd.MM.yyyy", locale).format(Date(midDay))
         }
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            OutlinedButton(enabled = older != null, onClick = { older?.let { back = daysBack(today, it) } }) { Text("‹") }
-            Text(headerDate, style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center, modifier = Modifier.weight(1f))
-            OutlinedButton(enabled = back > 0, onClick = { back = newer?.let { daysBack(today, it) } ?: 0 }) { Text("›") }
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            OutlinedButton(enabled = back < 365, onClick = { back = (back + 1).coerceAtMost(365) }) { Text("‹") }
+            Surface(
+                onClick = {
+                    val cal = Calendar.getInstance().apply { timeInMillis = midDay }
+                    DatePickerDialog(
+                        context,
+                        { _, year, month, dayOfMonth ->
+                            val chosen = Calendar.getInstance().apply {
+                                set(year, month, dayOfMonth, 12, 0, 0)
+                                set(Calendar.MILLISECOND, 0)
+                            }.timeInMillis
+                            back = daysBack(today, chosen).coerceIn(0, 365)
+                        },
+                        cal.get(Calendar.YEAR),
+                        cal.get(Calendar.MONTH),
+                        cal.get(Calendar.DAY_OF_MONTH)
+                    ).apply {
+                        datePicker.maxDate = today + DAY_MS - 1
+                        datePicker.minDate = dayStart(today, 365)
+                    }.show()
+                },
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier.weight(1f)
+            ) {
+                Text(
+                    "$headerDate ▾",
+                    style = MaterialTheme.typography.titleMedium,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp, horizontal = 4.dp)
+                )
+            }
+            if (back > 0) {
+                TextButton(onClick = { back = 0 }) { Text("Heute") }
+            }
+            OutlinedButton(enabled = back > 0, onClick = { back = (back - 1).coerceAtLeast(0) }) { Text("›") }
         }
         Spacer(Modifier.height(4.dp))
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -221,7 +268,20 @@ internal fun TodayTab(
             DayChart(vm, j, unit, from, to, now, meals, doses, linkedGroups, primaryDose, moves, notes, onRepeat = onRepeat, onInspectMeal = onInspectMeal) { open(it) }
             if (empty) Text("An diesem Tag ist nichts eingetragen. Eintragen: Reiter „Neu“.", style = MaterialTheme.typography.bodyMedium, color = muted)
         } else {
-            if (empty) Text("An diesem Tag ist nichts eingetragen. Eintragen: Reiter „Neu“.", style = MaterialTheme.typography.bodyMedium, color = muted)
+            val pendingToday = if (back == 0) {
+                j.plannedBoluses.filter { it.status == PlannedBolusStatus.PENDING }.sortedBy { it.plannedTime }
+            } else emptyList()
+            if (empty && pendingToday.isEmpty()) Text("An diesem Tag ist nichts eingetragen. Eintragen: Reiter „Neu“.", style = MaterialTheme.typography.bodyMedium, color = muted)
+            pendingToday.forEach { p ->
+                val pTitle = when (p.kind) {
+                    PlannedBolusKind.SEA_EAT -> "${clock(p.plannedTime)}  Geplant: Jetzt essen (SEA)"
+                    PlannedBolusKind.BASAL -> "${clock(p.plannedTime)}  Geplant: Basisinsulin"
+                    PlannedBolusKind.SPLIT_BOLUS -> "${clock(p.plannedTime)}  Geplant: Bolus ${p.partIndex}/${p.partTotal}"
+                }
+                val pVal = if (p.kind == PlannedBolusKind.SEA_EAT) "Timer" else "${num(p.units)} IE"
+                ListRow(pTitle, p.mealTitle.ifBlank { "Antippen zum Prüfen / Bestätigen" }, pVal) { onOpenPlannedTimer(p) }
+                HorizontalDivider()
+            }
             val rows: List<Pair<Long, Any>> = meals.map { it.time to it } + looseDoses.map { it.time to it } +
                 moves.map { it.start to it } + notes.map { it.time to it }
             rows.sortedByDescending { it.first }.forEach { (_, entry) ->

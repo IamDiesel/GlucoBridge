@@ -27,6 +27,7 @@ import de.glucobridge.app.GlucoBridgeApp
 import de.glucobridge.app.MainActivity
 import de.glucobridge.app.R
 import de.glucobridge.app.auto.AndroidAutoNotifier
+import de.glucobridge.app.widget.GlucoAppWidgetProvider
 import de.glucobridge.app.ui.formatGlucose
 import de.glucobridge.app.ui.unitLabel
 import de.glucobridge.core.model.GlucoseReading
@@ -115,6 +116,7 @@ class GlucoseMonitorService : Service() {
         }
         val nm = NotificationManagerCompat.from(this)
         runCatching { nm.notify(NOTIF_ID, buildNotification(lastReading, se, lost)) }
+        GlucoAppWidgetProvider.updateAll(this, st, se)
         if (carConnected && se.androidAutoStatusNotification && !lost && st !is GlucoseState.LoggedOut) {
             AndroidAutoNotifier.updateSilentStatus(this, st, se)
         } else {

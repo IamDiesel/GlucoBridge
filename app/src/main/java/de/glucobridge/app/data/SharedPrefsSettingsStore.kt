@@ -103,7 +103,14 @@ class SharedPrefsSettingsStore(context: Context) : SettingsStore {
             quickTapLauncherEnabled = prefs.getBoolean(K_QUICK_TAP_ALIAS, d.quickTapLauncherEnabled),
             androidAutoAlerts = prefs.getBoolean(K_AUTO_ALERTS, d.androidAutoAlerts),
             androidAutoMediaWidget = prefs.getBoolean(K_AUTO_MEDIA, d.androidAutoMediaWidget),
-            androidAutoStatusNotification = prefs.getBoolean(K_AUTO_STATUS, d.androidAutoStatusNotification)
+            androidAutoStatusNotification = prefs.getBoolean(K_AUTO_STATUS, d.androidAutoStatusNotification),
+            basalReminderEnabled = prefs.getBoolean(K_BASAL_REM_ON, d.basalReminderEnabled),
+            reminderOnPhone = prefs.getBoolean(K_REM_PHONE, d.reminderOnPhone),
+            reminderOnWatch = prefs.getBoolean(K_REM_WATCH, d.reminderOnWatch),
+            reminderUseAlarmSound = prefs.getBoolean(K_REM_ALARM_SOUND, d.reminderUseAlarmSound),
+            basalReminderSnoozeMin = prefs.getInt(K_BASAL_SNOOZE, d.basalReminderSnoozeMin).coerceIn(1, 180),
+            basalReminderRepeatMin = prefs.getInt(K_BASAL_REPEAT, d.basalReminderRepeatMin).coerceIn(0, 120),
+            bolusTimerSnoozeMin = prefs.getInt(K_BOLUS_SNOOZE, d.bolusTimerSnoozeMin).coerceIn(1, 180)
         )
     }
 
@@ -172,6 +179,13 @@ class SharedPrefsSettingsStore(context: Context) : SettingsStore {
             .putBoolean(K_AUTO_ALERTS, settings.androidAutoAlerts)
             .putBoolean(K_AUTO_MEDIA, settings.androidAutoMediaWidget)
             .putBoolean(K_AUTO_STATUS, settings.androidAutoStatusNotification)
+            .putBoolean(K_BASAL_REM_ON, settings.basalReminderEnabled)
+            .putBoolean(K_REM_PHONE, settings.reminderOnPhone)
+            .putBoolean(K_REM_WATCH, settings.reminderOnWatch)
+            .putBoolean(K_REM_ALARM_SOUND, settings.reminderUseAlarmSound)
+            .putInt(K_BASAL_SNOOZE, settings.basalReminderSnoozeMin)
+            .putInt(K_BASAL_REPEAT, settings.basalReminderRepeatMin)
+            .putInt(K_BOLUS_SNOOZE, settings.bolusTimerSnoozeMin)
             .apply()
     }
 
@@ -239,5 +253,12 @@ class SharedPrefsSettingsStore(context: Context) : SettingsStore {
         const val K_AUTO_ALERTS = "android_auto_alerts"
         const val K_AUTO_MEDIA = "android_auto_media_widget"
         const val K_AUTO_STATUS = "android_auto_status_notif"
+        const val K_BASAL_REM_ON = "basal_reminder_enabled"
+        const val K_REM_PHONE = "reminder_on_phone"
+        const val K_REM_WATCH = "reminder_on_watch"
+        const val K_REM_ALARM_SOUND = "reminder_use_alarm_sound"
+        const val K_BASAL_SNOOZE = "basal_reminder_snooze_min"
+        const val K_BASAL_REPEAT = "basal_reminder_repeat_min"
+        const val K_BOLUS_SNOOZE = "bolus_timer_snooze_min"
     }
 }

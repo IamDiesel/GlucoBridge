@@ -9,4 +9,6 @@
     <string name="shortcut_bolus_long">Bolus eintragen</string>
     <string name="shortcut_meal">Mahlzeit</string>
     <string name="shortcut_meal_long">Neue Mahlzeit eintragen</string>
+    <string name="widget_glucose_label">GlucoBridge Glukose</string>
+    <string name="widget_glucose_description">Aktueller Glukosewert, Trend und optionale 3h-Kurve für Startbildschirm &amp; Android Auto</string>
 </resources>

@@ -78,8 +78,9 @@ dependencies {
     implementation(libs.androidx.car.app)
     implementation(libs.androidx.media)
 
-    // --- Tagebuch: Strichcode lesen (Code-Scanner der Play-Dienste, ohne Kamera-Berechtigung) ---
+    // --- Tagebuch: Strichcode & Etikett-OCR lesen (On-Device) ---
     implementation(libs.play.services.code.scanner)
+    implementation(libs.mlkit.text.recognition)
 
     // --- Tagebuch: Lebensmittel auf einem Foto erkennen (abschaltbar, siehe oben) ---
     if (photoEnabled) {

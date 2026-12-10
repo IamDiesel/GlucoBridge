@@ -7,10 +7,12 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import de.glucobridge.app.alarm.BolusTimerManager
 import de.glucobridge.app.data.ExportSettingsStore
 import de.glucobridge.app.data.FoodLookup
 import de.glucobridge.app.data.JournalFiles
 import de.glucobridge.app.data.MealPhotos
+import de.glucobridge.app.data.OcrTextReader
 import de.glucobridge.core.model.Trend
 import de.glucobridge.data.repository.BlsStore
 import de.glucobridge.data.repository.JournalRepository
@@ -23,6 +25,8 @@ import de.glucobridge.domain.BasalReport
 import de.glucobridge.domain.BlsParse
 import de.glucobridge.domain.BolusAnalytics
 import de.glucobridge.domain.BolusReport
+import de.glucobridge.domain.BolusSafetyEvaluator
+import de.glucobridge.domain.BolusSafetyStatus
 import de.glucobridge.domain.ContextDetector
 import de.glucobridge.domain.CookFactorSource
 import de.glucobridge.domain.DefaultPortions
@@ -53,11 +57,15 @@ import de.glucobridge.domain.MealDetailReport
 import de.glucobridge.domain.MealItem
 import de.glucobridge.domain.MealTag
 import de.glucobridge.domain.MealTemplate
+import de.glucobridge.domain.NutritionLabelParser
+import de.glucobridge.domain.NutritionScanResult
 import de.glucobridge.domain.OverviewAnalytics
 import de.glucobridge.domain.OverviewReport
 import de.glucobridge.domain.PhotoRecognizer
 import de.glucobridge.domain.PhotoResult
 import de.glucobridge.domain.PhotoStatus
+import de.glucobridge.domain.PlannedBolus
+import de.glucobridge.domain.PlannedBolusStatus
 import de.glucobridge.domain.RecentMeal
 import de.glucobridge.domain.RecognizedFood
 import de.glucobridge.domain.Rise
@@ -85,7 +93,8 @@ internal const val FOOD_FRESHNESS_MAX_AGE_MS = 90L * 24 * 60 * 60_000L
  */
 internal fun isFoodStaleForOnlineCheck(food: Food, nowMs: Long = System.currentTimeMillis()): Boolean {
     if (food.id.isEmpty()) return false
-    val onlineTracked = food.barcode.isNotEmpty() || food.source == FoodSource.BARCODE || food.source == FoodSource.USDA
+    // Selbst gepflegte oder vom Etikett fotografierte Eintraege werden nicht durch Open Food Facts ueberschrieben.
+    val onlineTracked = food.source == FoodSource.BARCODE || food.source == FoodSource.USDA
     if (!onlineTracked) return false
     val ref = if (food.verifiedAt > 0L) food.verifiedAt else food.lastUsed
     return ref <= 0L || nowMs - ref >= FOOD_FRESHNESS_MAX_AGE_MS
@@ -108,10 +117,12 @@ class JournalViewModel(
     /** Warum die Foto-Erkennung fehlt (null, wenn sie da ist). */
     val photoProblem: String? = null,
     private val aliases: PhotoAliasStore? = null,
-    private val exportSettings: ExportSettingsStore? = null
+    private val exportSettings: ExportSettingsStore? = null,
+    private val bolusTimerManager: BolusTimerManager? = null
 ) : ViewModel() {
     val journal = repo.journal
     val glucoseSettings = glucose.settings
+    val glucoseState = glucose.state
 
     /** Entwurf einer neuen / bearbeiteten Mahlzeit liegt im ViewModel (ueberlebt Kamera- und Drehwechsel). */
     internal var freshDraft by mutableStateOf(newDraft(this))
@@ -265,6 +276,67 @@ class JournalViewModel(
     private val _photoVersion = MutableStateFlow(0)
     val photoVersion: StateFlow<Int> = _photoVersion
     private var photoJob: Job? = null
+    private val ocrReader by lazy { OcrTextReader() }
+
+    fun bumpPhotoVersion() { _photoVersion.update { it + 1 } }
+
+    /** Aktualisiert gespeicherte Fotos einer bereits eingetragenen Mahlzeit (nach Kamera/Galerie/Loeschen). */
+    fun updateMealPhotos(mealId: String) = viewModelScope.launch {
+        _photoVersion.update { it + 1 }
+        val existing = journal.value?.meals?.firstOrNull { it.id == mealId } ?: return@launch
+        val names = photos.files(mealId).joinToString(",") { it.name }
+        if (existing.photo != names) repo.saveMeal(existing.copy(photo = names))
+    }
+
+    /** Einmaliges Foto fuer ein Lebensmittel oder Gericht aus der Galerie uebernehmen. */
+    suspend fun importEntityPhoto(entityKey: String, uri: Uri, append: Boolean = false): String? {
+        val name = photos.importPhoto(entityKey, uri, append = append) ?: return null
+        _photoVersion.update { it + 1 }
+        return name
+    }
+
+    fun deleteEntityPhoto(fileName: String) {
+        if (fileName.isBlank()) return
+        photos.deleteFile(fileName)
+        _photoVersion.update { it + 1 }
+    }
+
+    /** Liest Naehrwerte (je 100 g / 100 ml) per On-Device OCR + Gemini Nano aus einem Etikettfoto/Screenshot. */
+    suspend fun scanNutritionLabel(jpeg: ByteArray): NutritionScanResult {
+        val ocr = runCatching { ocrReader.readText(jpeg) }.getOrDefault("")
+        val fallback = NutritionLabelParser.parseFreeText(ocr)
+        val ai = runCatching {
+            if (photoStatus() == PhotoStatus.READY) recognizer?.recognizeNutritionLabel(jpeg, ocr) else null
+        }.getOrElse { e ->
+            if (e is CancellationException) throw e
+            null
+        }
+        return NutritionLabelParser.merge(ai, fallback).copy(rawText = ocr)
+    }
+
+    /** Erkennt Marken- und Produktname auf einer Vorderseite fuer die Onlinesuche. */
+    suspend fun scanProductQuery(jpeg: ByteArray): String {
+        val ocr = runCatching { ocrReader.readText(jpeg) }.getOrDefault("")
+        val ai = runCatching {
+            if (photoStatus() == PhotoStatus.READY) recognizer?.recognizeProductName(jpeg, ocr) else null
+        }.getOrElse { e ->
+            if (e is CancellationException) throw e
+            null
+        }
+        return ai?.takeIf { it.isNotBlank() } ?: NutritionLabelParser.parseProductQuery("", ocr)
+    }
+
+    /** Extrahiert Naehrwerte (je 100 g) aus eingefuegtem Web-/Zwischenablage-Text. */
+    suspend fun parseNutritionFromText(rawText: String): NutritionScanResult {
+        val fallback = NutritionLabelParser.parseFreeText(rawText)
+        val ai = runCatching {
+            if (photoStatus() == PhotoStatus.READY) recognizer?.parseNutritionText(rawText) else null
+        }.getOrElse { e ->
+            if (e is CancellationException) throw e
+            null
+        }
+        return NutritionLabelParser.merge(ai, fallback).copy(rawText = rawText)
+    }
 
     suspend fun photoStatus(): PhotoStatus? = recognizer?.status()
 
@@ -464,10 +536,148 @@ class JournalViewModel(
     }
 
     fun saveDose(dose: InsulinDose) = viewModelScope.launch { repo.saveDose(dose) }
+
+    fun saveDoseWithPlan(dose: InsulinDose, plannedFollowUps: List<PlannedBolus>) = viewModelScope.launch {
+        repo.saveDose(dose)
+        if (plannedFollowUps.isNotEmpty()) repo.savePlannedBoluses(plannedFollowUps)
+        bolusTimerManager?.scheduleAllPending()
+    }
+
+    fun saveMealWithPlan(
+        meal: Meal,
+        dose: InsulinDose?,
+        plannedFollowUps: List<PlannedBolus>,
+        replaceMealPending: Boolean,
+        removeDoseId: String?,
+        templateName: String?,
+        templateTags: Set<MealTag>? = null,
+        updateTemplateId: String? = null
+    ): Job = viewModelScope.launch {
+        saveMeal(meal, dose, removeDoseId, templateName, templateTags, updateTemplateId).join()
+        if (replaceMealPending) repo.replacePendingForMeal(meal.id, plannedFollowUps)
+        else if (plannedFollowUps.isNotEmpty()) repo.savePlannedBoluses(plannedFollowUps)
+        bolusTimerManager?.scheduleAllPending()
+    }
+
+    fun bolusSafetyStatus(now: Long = System.currentTimeMillis()): BolusSafetyStatus =
+        BolusSafetyEvaluator.evaluate(glucose.state.value as? GlucoseState.Content, glucose.settings.value.target.lowMgDl, now)
+
+    suspend fun refreshGlucoseForConfirm() {
+        withTimeoutOrNull(8_000L) { runCatching { glucose.refreshNow() } }
+    }
+
+    fun confirmPlannedBolus(id: String, units: Double) = viewModelScope.launch {
+        val mgr = bolusTimerManager
+        if (mgr != null) mgr.applyAction(id, BolusTimerManager.ACTION_TAKE, units)
+        else repo.confirmPlannedBolus(id, units, System.currentTimeMillis())
+    }
+
+    fun snoozePlannedBolus(id: String, snoozeMin: Int) = viewModelScope.launch {
+        val mgr = bolusTimerManager
+        if (mgr != null) mgr.applyAction(id, BolusTimerManager.ACTION_SNOOZE, snoozeMin = snoozeMin)
+        else repo.updatePlannedBolus(id) { it.copy(plannedTime = System.currentTimeMillis() + snoozeMin * 60_000L) }
+    }
+
+    fun skipPlannedBolus(id: String) = viewModelScope.launch {
+        val mgr = bolusTimerManager
+        if (mgr != null) mgr.applyAction(id, BolusTimerManager.ACTION_SKIP)
+        else repo.updatePlannedBolus(id) { it.copy(status = PlannedBolusStatus.SKIPPED) }
+    }
+
+    fun cancelPlannedBolus(id: String) = viewModelScope.launch {
+        val mgr = bolusTimerManager
+        if (mgr != null) mgr.applyAction(id, BolusTimerManager.ACTION_CANCEL)
+        else repo.deletePlannedBolus(id)
+    }
+
+    fun markBasalAlreadyTaken(
+        id: String,
+        units: Double? = null,
+        takenAtMs: Long? = null,
+        existingDoseId: String? = null,
+        logDose: Boolean = true
+    ) = viewModelScope.launch {
+        val mgr = bolusTimerManager
+        if (mgr != null) {
+            mgr.applyAction(
+                id = id,
+                action = BolusTimerManager.ACTION_ALREADY_TAKEN,
+                units = units,
+                takenAtMs = takenAtMs,
+                existingDoseId = existingDoseId,
+                logDose = logDose
+            )
+        } else if (!existingDoseId.isNullOrBlank()) {
+            repo.linkExistingDoseToPlannedBolus(id, existingDoseId)
+        } else if (!logDose) {
+            repo.linkExistingDoseToPlannedBolus(id, null)
+        } else {
+            repo.confirmPlannedBolus(id, units ?: 0.0, takenAtMs ?: System.currentTimeMillis())
+        }
+    }
+
     fun deleteDose(id: String) = viewModelScope.launch { repo.deleteDose(id) }
-    fun saveFood(food: Food) = viewModelScope.launch { repo.saveFood(food) }
-    fun deleteFood(id: String) = viewModelScope.launch { repo.deleteFood(id) }
-    fun saveTemplate(template: MealTemplate) = viewModelScope.launch { repo.saveTemplate(template) }
+    fun saveFood(food: Food) = viewModelScope.launch {
+        val resolved = if (food.id.isEmpty()) food.copy(id = repo.newId()) else food
+        stripConflictingBarcodes(resolved.allBarcodes(), excludeFoodId = resolved.id)
+        repo.saveFood(resolved)
+    }
+    suspend fun saveFoodBlocking(food: Food): Food {
+        val resolved = if (food.id.isEmpty()) food.copy(id = repo.newId()) else food
+        stripConflictingBarcodes(resolved.allBarcodes(), excludeFoodId = resolved.id)
+        repo.saveFood(resolved)
+        return resolved
+    }
+    fun deleteFood(id: String) = viewModelScope.launch {
+        journal.value?.foods?.firstOrNull { it.id == id }?.photo?.takeIf { it.isNotBlank() }?.let { photos.deleteFile(it) }
+        repo.deleteFood(id)
+    }
+    fun saveTemplate(template: MealTemplate) = viewModelScope.launch {
+        val resolved = if (template.id.isEmpty()) template.copy(id = repo.newId()) else template
+        if (resolved.barcode.isNotBlank()) {
+            stripConflictingBarcodes(listOf(resolved.barcode), excludeTemplateId = resolved.id)
+        }
+        repo.saveTemplate(resolved)
+    }
+
+    private suspend fun stripConflictingBarcodes(
+        codes: List<String>,
+        excludeFoodId: String = "",
+        excludeTemplateId: String = ""
+    ) {
+        val normalized = codes.map { it.filter(Char::isDigit) }.filter { it.isNotEmpty() }.distinct()
+        if (normalized.isEmpty()) return
+        val j = journal.value ?: return
+        j.foods.forEach { other ->
+            if (other.id != excludeFoodId && normalized.any { other.matchesBarcode(it) }) {
+                var updated = other
+                normalized.forEach { updated = updated.withoutBarcode(it) }
+                if (updated != other) repo.saveFood(updated)
+            }
+        }
+        j.templates.forEach { other ->
+            if (other.id != excludeTemplateId && normalized.any { other.matchesBarcode(it) }) {
+                repo.saveTemplate(other.copy(barcode = ""))
+            }
+        }
+    }
+
+    fun findBarcodeConflict(code: String, excludeFoodId: String = "", excludeTemplateId: String = ""): String? {
+        val digits = code.filter(Char::isDigit)
+        if (digits.isEmpty()) return null
+        val j = journal.value ?: return null
+        j.foods.firstOrNull { it.id != excludeFoodId && it.matchesBarcode(digits) }?.let { return it.name }
+        j.templates.firstOrNull { it.id != excludeTemplateId && it.matchesBarcode(digits) }?.let { return "Gericht „${it.name}“" }
+        return null
+    }
+
+    suspend fun linkBarcodeToFood(food: Food, code: String): Food {
+        val base = if (food.id.isEmpty()) adoptFood(food) else (journal.value?.foods?.firstOrNull { it.id == food.id } ?: food)
+        stripConflictingBarcodes(listOf(code), excludeFoodId = base.id)
+        val updated = base.withAddedBarcode(code)
+        if (updated != base) repo.saveFood(updated)
+        return updated
+    }
 
     /** Speichert ein Topf-Rezept und gibt es mit fester ID zurueck (fuer direkte Referenz in Positionen). */
     suspend fun savePotTemplate(template: MealTemplate): MealTemplate {
@@ -595,7 +805,10 @@ class JournalViewModel(
     suspend fun blsCount(): Int = bls.foods().size
     /** Treffer aus BLS und Schweizer DB als noch nicht gespeicherte Lebensmittel. */
     suspend fun searchBls(query: String): List<Food> = bls.search(query).map { it.toFood() }
-    fun deleteTemplate(id: String) = viewModelScope.launch { repo.deleteTemplate(id) }
+    fun deleteTemplate(id: String) = viewModelScope.launch {
+        journal.value?.templates?.firstOrNull { it.id == id }?.photo?.takeIf { it.isNotBlank() }?.let { photos.deleteFile(it) }
+        repo.deleteTemplate(id)
+    }
     fun updateTherapy(transform: (TherapySettings) -> TherapySettings) = viewModelScope.launch { repo.updateTherapy(transform) }
 
     // --- Auswertung der Mahlzeiten & erweiterte Analytics ---
@@ -727,6 +940,8 @@ class JournalViewModel(
         val message: String? = null,
         val info: String? = null,
         val food: Food? = null,
+        val template: MealTemplate? = null,
+        val missedBarcode: String? = null,
         val target: String = "",
         val seq: Int = 0
     )
@@ -810,30 +1025,49 @@ class JournalViewModel(
         val digits = code.filter { it.isDigit() }
         if (digits.isEmpty()) return
         viewModelScope.launch {
-            _scanUi.update { it.copy(busy = true, message = null, info = null, food = null, target = target) }
+            _scanUi.update {
+                it.copy(busy = true, message = null, info = null, food = null, template = null, missedBarcode = null, target = target)
+            }
+            var foundTemplate: MealTemplate? = null
             runCatching {
-                val local = journal.value?.foods?.firstOrNull { FoodDedupe.sameBarcode(it.barcode, digits) }
-                if (local != null) {
-                    when (val res = refreshFoodIfStale(local)) {
+                val localFood = journal.value?.foods?.firstOrNull { it.matchesBarcode(digits) }
+                if (localFood != null) {
+                    when (val res = refreshFoodIfStale(localFood)) {
                         is FreshnessResult.Updated -> res.updated to
                             "Online aktualisiert (älter als 3 Monate): ${String.format(Locale.GERMANY, "%.1f", res.old.carbsPer100g)} → ${String.format(Locale.GERMANY, "%.1f", res.updated.carbsPer100g)} g KH/100 g."
                         is FreshnessResult.Offline -> res.food to "Offline – gespeicherte Werte verwendet."
                         is FreshnessResult.Unchanged -> res.food to null
-                        FreshnessResult.Fresh -> local to null
+                        FreshnessResult.Fresh -> localFood to null
                     }
                 } else {
-                    lookup.byBarcode(digits) to null
+                    val localTpl = journal.value?.templates?.firstOrNull { it.matchesBarcode(digits) }
+                    if (localTpl != null) {
+                        foundTemplate = localTpl
+                        null to null
+                    } else {
+                        lookup.byBarcode(digits) to null
+                    }
                 }
             }.onSuccess { (food, info) ->
                 if (food != null) {
-                    _scanUi.update { s -> s.copy(busy = false, message = null, info = info, food = food, target = target, seq = s.seq + 1) }
+                    _scanUi.update { s ->
+                        s.copy(busy = false, message = null, info = info, food = food, template = null, missedBarcode = null, target = target, seq = s.seq + 1)
+                    }
+                } else if (foundTemplate != null) {
+                    _scanUi.update { s ->
+                        s.copy(busy = false, message = null, info = null, food = null, template = foundTemplate, missedBarcode = null, target = target, seq = s.seq + 1)
+                    }
                 } else {
-                    _scanUi.update {
-                        it.copy(
+                    _scanUi.update { s ->
+                        s.copy(
                             busy = false,
-                            info = null,
-                            message = "Zum Strichcode $digits steht bei Open Food Facts nichts oder die Kohlenhydrate fehlen dort. Bitte von Hand anlegen.",
-                            target = target
+                            info = "Strichcode $digits nicht gefunden – jetzt anlegen oder verknüpfen.",
+                            message = null,
+                            food = null,
+                            template = null,
+                            missedBarcode = digits,
+                            target = target,
+                            seq = s.seq + 1
                         )
                     }
                 }
@@ -845,8 +1079,9 @@ class JournalViewModel(
         }
     }
 
-    fun consumeScanResult() = _scanUi.update { it.copy(food = null) }
-    fun setScanMessage(msg: String, target: String) = _scanUi.update { it.copy(busy = false, message = msg, info = null, food = null, target = target) }
+    fun consumeScanResult() = _scanUi.update { it.copy(food = null, template = null) }
+    fun consumeMissedBarcode() = _scanUi.update { it.copy(missedBarcode = null, info = null) }
+    fun setScanMessage(msg: String, target: String) = _scanUi.update { it.copy(busy = false, message = msg, info = null, food = null, template = null, missedBarcode = null, target = target) }
     fun clearScanMessage() = _scanUi.update { it.copy(message = null, info = null) }
 
     /**
@@ -856,7 +1091,7 @@ class JournalViewModel(
     suspend fun foodByBarcode(code: String): Food? {
         val digits = code.filter { it.isDigit() }
         if (digits.isEmpty()) return null
-        journal.value?.foods?.firstOrNull { FoodDedupe.sameBarcode(it.barcode, digits) }?.let { local ->
+        journal.value?.foods?.firstOrNull { it.matchesBarcode(digits) }?.let { local ->
             return when (val res = refreshFoodIfStale(local)) {
                 is FreshnessResult.Updated -> res.updated
                 is FreshnessResult.Unchanged -> res.food
@@ -891,7 +1126,7 @@ class JournalViewModel(
         }
         val existing = journal.value?.foods.orEmpty()
         if (found.barcode.isNotEmpty()) {
-            existing.firstOrNull { FoodDedupe.sameBarcode(it.barcode, found.barcode) }?.let { return it }
+            existing.firstOrNull { it.matchesBarcode(found.barcode) }?.let { return it }
         }
         if (found.source == FoodSource.BLS || found.source == FoodSource.SWISS) {
             existing.firstOrNull {

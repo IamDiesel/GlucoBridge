@@ -1,5 +1,7 @@
 package de.glucobridge.app.ui.journal
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -49,11 +51,14 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import de.glucobridge.app.ui.SectionTitle
 import de.glucobridge.domain.ActivityEvent
+import de.glucobridge.domain.BolusSplitSpec
+import de.glucobridge.domain.BolusTimingAdvisor
 import de.glucobridge.domain.ContextDetector
 import de.glucobridge.domain.Episodes
 import de.glucobridge.domain.Favorites
 import de.glucobridge.domain.Food
 import de.glucobridge.domain.FoodSearch
+import de.glucobridge.domain.GlucoseState
 import de.glucobridge.domain.InsulinDose
 import de.glucobridge.domain.InsulinKind
 import de.glucobridge.domain.Journal
@@ -64,10 +69,14 @@ import de.glucobridge.domain.MealItem
 import de.glucobridge.domain.MealNutrition
 import de.glucobridge.domain.MealTag
 import de.glucobridge.domain.MealTemplate
+import de.glucobridge.domain.PlannedBolus
+import de.glucobridge.domain.PlannedBolusKind
+import de.glucobridge.domain.PlannedBolusStatus
 import de.glucobridge.domain.PotYieldNutrition
 import de.glucobridge.domain.RecognizedFood
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
 
 /*
  * REITER "NEU" - der eine Einstieg fuer alles, was eingetragen wird.
@@ -92,6 +101,11 @@ internal class MealDraft(val edit: Editing.MealEdit) {
     var unitsKey by mutableStateOf(0)
     /** Abstand Spritzen -> Essen in Minuten (0 = zum Essen, negativ = erst danach gespritzt). */
     var lead by mutableStateOf(edit.dose?.let { ((edit.meal.time - it.time) / 60_000L).toInt().coerceIn(-180, 240) } ?: 0)
+    /** true = jetzt spritzen und in [lead] min essen (optional mit Ess-Timer). */
+    var seaForwardMode by mutableStateOf(false)
+    var seaTimerEnabled by mutableStateOf(true)
+    var splitEnabled by mutableStateOf(false)
+    var splitFollowUps by mutableStateOf<List<SplitDraftPart>>(emptyList())
     var mealName by mutableStateOf(edit.meal.name)
     var templateId by mutableStateOf(edit.meal.templateId)
     var templateName by mutableStateOf("")
@@ -263,10 +277,23 @@ internal fun NewTab(
     }
 
     LaunchedEffect(scanUi.seq) {
-        val food = scanUi.food
-        if (food != null && scanUi.target == "new") {
+        val tpl = scanUi.template
+        if (tpl != null && scanUi.target == "new") {
             vm.consumeScanResult()
-            pick(food)
+            handlePicked(
+                PickedEntry(
+                    items = tpl.items,
+                    name = tpl.name,
+                    templateId = tpl.id,
+                    potTemplate = tpl.takeIf { it.isPotRecipe }
+                )
+            )
+        } else {
+            val food = scanUi.food
+            if (food != null && scanUi.target == "new") {
+                vm.consumeScanResult()
+                pick(food)
+            }
         }
     }
 
@@ -277,12 +304,12 @@ internal fun NewTab(
         }
     }
 
-    fun commitPending(saved: MealItem, openSheet: Boolean, nextStep: Int) {
+    fun commitPending(saved: MealItem, openSheet: Boolean, nextStep: Int, keepSearch: Boolean = false) {
         val ext = pendingFood?.takeIf { it.id.isEmpty() }
         pending = null
         pendingFood = null
         pendingIsNew = false
-        searching = false
+        if (!keepSearch) searching = false
         if (ext != null && saved.foodId.isEmpty() && ext.name.equals(saved.name, ignoreCase = true)) {
             scope.launch {
                 val adopted = vm.adoptFood(
@@ -471,10 +498,43 @@ internal fun NewTab(
     }
 
     pickerMode?.let { favOnly ->
-        FavoritePicker(journal, initialOnlyFavorites = favOnly, onPick = { picked ->
+        FavoritePicker(journal, initialOnlyFavorites = favOnly, vm = vm, onPick = { picked ->
             pickerMode = null
             handlePicked(picked)
         }, onDismiss = { pickerMode = null })
+    }
+
+    val missedCode = if (scanUi.target == "new" && !scanUi.busy) scanUi.missedBarcode else null
+    if (missedCode != null) {
+        BarcodeMissSheet(
+            vm = vm,
+            journal = journal,
+            barcode = missedCode,
+            contextIsMeal = true,
+            onFoodResolved = { resolved ->
+                vm.consumeMissedBarcode()
+                pick(resolved)
+            },
+            onFoodResolvedWithGrams = { resolved, grams ->
+                vm.consumeMissedBarcode()
+                if (grams != null && grams > 0.0) {
+                    val useCooked = resolved.hasCookConversion() && resolved.defaultCooked
+                    val item = MealItem(
+                        resolved.name,
+                        grams,
+                        resolved.effectiveCarbsPer100g(useCooked),
+                        resolved.id,
+                        cooked = useCooked
+                    )
+                    draft.add(listOf(item))
+                    draft.step = 0
+                    draft.sheet = true
+                } else {
+                    pick(resolved)
+                }
+            },
+            onDismiss = { vm.consumeMissedBarcode() }
+        )
     }
 
     potPickTemplate?.let { tpl ->
@@ -507,8 +567,13 @@ internal fun NewTab(
             isNewFood = pendingIsNew,
             quickSaveLabel = if (item.isPlainCarbs) "Zur Mahlzeit / Bolus" else "Zur Mahlzeit",
             onQuickSave = { saved -> commitPending(saved, openSheet = true, nextStep = if (saved.isPlainCarbs) 1 else 0) },
-            onSave = { saved -> commitPending(saved, openSheet = false, nextStep = 0) },
-            onDismiss = { pending = null; pendingFood = null; pendingIsNew = false }
+            onSave = { saved -> commitPending(saved, openSheet = false, nextStep = 0, keepSearch = !saved.isPlainCarbs) },
+            onDismiss = {
+                if (pendingFood?.pendingRawGrams != null || (pendingFood?.id?.isNotEmpty() == true && journal.foods.any { (it.pendingRawGrams ?: 0.0) > 0.0 })) {
+                    searching = false
+                }
+                pending = null; pendingFood = null; pendingIsNew = false
+            }
         )
     }
 
@@ -617,6 +682,10 @@ private fun MealList(vm: JournalViewModel, journal: Journal, draft: MealDraft, o
     var weightDialog by remember { mutableStateOf(false) }
     var potDialog by remember { mutableStateOf(false) }
     var confirmDelete by remember { mutableStateOf(false) }
+    var confirmDiscard by remember { mutableStateOf(false) }
+    val sheetCameraLauncher = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { saved ->
+        if (saved) vm.onPhotoCaptured(edit.meal.id)
+    }
     var showName by remember { mutableStateOf(draft.mealName.isNotBlank()) }
     var showNote by remember { mutableStateOf(draft.note.isNotBlank()) }
     var showTime by remember { mutableStateOf(false) }
@@ -691,7 +760,13 @@ private fun MealList(vm: JournalViewModel, journal: Journal, draft: MealDraft, o
             Spacer(Modifier.height(6.dp))
         }
         Column(Modifier.weight(1f, fill = false).nestedScroll(scrollBlocker).verticalScroll(rememberScrollState())) {
-            MealPhotoPreview(vm, edit.meal.id)
+            MealPhotoPreview(
+                vm = vm,
+                mealId = edit.meal.id,
+                onAddCamera = {
+                    runCatching { sheetCameraLauncher.launch(vm.prepareCameraCapture(edit.meal.id, addAnother = true)) }
+                }
+            )
             if (showName) {
                 Spacer(Modifier.height(4.dp))
                 OutlinedTextField(
@@ -783,23 +858,23 @@ private fun MealList(vm: JournalViewModel, journal: Journal, draft: MealDraft, o
                     }
                     val weight = Favorites.totalWeight(scaled)
                     if (weight > 0.0) OutlinedButton(onClick = { weightDialog = true }) { Text("Gesamt ${num(weight)} g ändern") }
-                    val canSharePot = items.any { !it.carbsOnly } || draft.potSourceItems != null
-                    if (canSharePot) {
-                        OutlinedButton(onClick = { potDialog = true }) {
-                            Text(if (draft.potSourceItems != null) "Topf anpassen" else "Topf teilen")
-                        }
-                    }
                 }
             }
 
             Spacer(Modifier.height(8.dp))
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 // Zuklappen und weitersuchen - die Mahlzeit bleibt in der Leiste.
                 OutlinedButton(onClick = { draft.sheet = false }, modifier = Modifier.weight(1f)) { Text("+ Zutat") }
                 val hasPotOnly = items.isNotEmpty() && items.all { it.isPotPortion }
+                val canSharePot = items.isNotEmpty() && (items.any { !it.carbsOnly } || draft.potSourceItems != null)
+                if (canSharePot) {
+                    OutlinedButton(onClick = { potDialog = true }, modifier = Modifier.weight(1f)) {
+                        Text(if (draft.potSourceItems != null) "Topf anpassen" else "Topf teilen", maxLines = 1)
+                    }
+                }
                 if (!hasPotOnly && items.isNotEmpty() && (draft.templateId.isEmpty() || draft.scale != 1f || items != edit.meal.items)) {
                     OutlinedButton(onClick = { nameDialog = true }, modifier = Modifier.weight(1f)) {
-                        Text(if (draft.templateName.isBlank()) "Als Gericht merken" else "Gericht: ${draft.templateName}", maxLines = 1)
+                        Text(if (draft.templateName.isBlank()) "Als Gericht" else draft.templateName, maxLines = 1)
                     }
                 }
             }
@@ -845,9 +920,13 @@ private fun MealList(vm: JournalViewModel, journal: Journal, draft: MealDraft, o
                 if (estimated > 0.0) Text("davon ${num(estimated)} g geschätzt", style = small, color = MaterialTheme.colorScheme.error)
             }
             OutlinedButton(onClick = {
-                if (edit.isNew) vm.deletePhoto(edit.meal.id)
-                draft.sheet = false
-                onDiscard()
+                if (draft.items.isNotEmpty() || edit.meal.photo.isNotBlank() || draft.photoItemsByFile.isNotEmpty()) {
+                    confirmDiscard = true
+                } else {
+                    if (edit.isNew) vm.deletePhoto(edit.meal.id)
+                    draft.sheet = false
+                    onDiscard()
+                }
             }) { Text("Verwerfen") }
             Button(enabled = scaled.isNotEmpty(), onClick = { draft.step = 1 }) { Text("Weiter") }
         }
@@ -879,6 +958,23 @@ private fun MealList(vm: JournalViewModel, journal: Journal, draft: MealDraft, o
                 onDismiss = { editIndex = null }
             )
         }
+    }
+
+    if (confirmDiscard) {
+        AlertDialog(
+            onDismissRequest = { confirmDiscard = false },
+            title = { Text("Entwurf verwerfen?") },
+            text = { Text("Aktuelle Zutaten und Fotos dieser noch nicht gespeicherten Eingabe verwerfen?") },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmDiscard = false
+                    if (edit.isNew) vm.deletePhoto(edit.meal.id)
+                    draft.sheet = false
+                    onDiscard()
+                }) { Text("Verwerfen", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = { TextButton(onClick = { confirmDiscard = false }) { Text("Zurück") } }
+        )
     }
 
     if (confirmDelete) {
@@ -1026,6 +1122,7 @@ private fun MealList(vm: JournalViewModel, journal: Journal, draft: MealDraft, o
 private fun MealFinish(vm: JournalViewModel, journal: Journal, draft: MealDraft, onSaved: () -> Unit) {
     val edit = draft.edit
     val glucoseSettings by vm.glucoseSettings.collectAsStateWithLifecycle()
+    val glucoseState by vm.glucoseState.collectAsStateWithLifecycle()
     val unit = glucoseSettings.unit
     val muted = MaterialTheme.colorScheme.onSurfaceVariant
     val small = MaterialTheme.typography.bodySmall
@@ -1035,7 +1132,9 @@ private fun MealFinish(vm: JournalViewModel, journal: Journal, draft: MealDraft,
     val doseId = remember { edit.dose?.id ?: vm.newId() }
     val suggestion = if (carbs > 0.0) vm.suggestion(carbs, time, doseId) else null
     val units = draft.units
-    val hasDose = units != null && units > 0.0
+    val followUpSum = if (draft.splitEnabled) draft.splitFollowUps.sumOf { it.units ?: 0.0 } else 0.0
+    val totalPlannedUnits = (units ?: 0.0) + followUpSum
+    val hasDose = (units != null && units > 0.0) || followUpSum > 0.0
     val resolvedName = draft.mealName.trim().ifBlank { draft.templateName.trim() }.ifBlank { draft.dishName }
     val foodsById = remember(journal.foods) { journal.foods.associateBy { it.id } }
     val templatesById = remember(journal.templates) { journal.templates.associateBy { it.id } }
@@ -1043,24 +1142,113 @@ private fun MealFinish(vm: JournalViewModel, journal: Journal, draft: MealDraft,
         draft.resolveNutrition(scaled, foodsById, templatesById, edit.meal)
     }
 
+    LaunchedEffect(edit.meal.id) {
+        if (!edit.isNew && draft.splitFollowUps.isEmpty()) {
+            val existingPending = journal.plannedBoluses
+                .filter { it.mealId == edit.meal.id && it.status == PlannedBolusStatus.PENDING && it.kind == PlannedBolusKind.SPLIT_BOLUS }
+                .sortedBy { it.plannedTime }
+            if (existingPending.isNotEmpty()) {
+                draft.splitEnabled = true
+                draft.splitFollowUps = existingPending.map { p ->
+                    SplitDraftPart(
+                        id = p.id,
+                        units = p.units.takeIf { it > 0.0 },
+                        delayMin = ((p.plannedTime - edit.meal.time) / 60_000L).toInt().coerceIn(15, 480),
+                        reminder = true
+                    )
+                }
+            }
+        }
+    }
+
     var showTime by remember { mutableStateOf(false) }
     val scrollBlocker = rememberSheetScrollBlocker()
 
     fun save(withDose: Boolean) {
-        val at = draft.time
+        val now = System.currentTimeMillis()
+        val validFollowUps = if (withDose && draft.splitEnabled) {
+            draft.splitFollowUps.filter { (it.units ?: 0.0) > 0.0 }
+        } else emptyList()
+        val seaMinutes = draft.lead
+        val mealTime = if (withDose && draft.seaForwardMode && seaMinutes > 0) {
+            now + seaMinutes * 60_000L
+        } else {
+            draft.time
+        }
+        val firstDoseTime = if (withDose && draft.seaForwardMode && seaMinutes > 0) {
+            now
+        } else {
+            mealTime - seaMinutes * 60_000L
+        }
         val same = scaled == edit.meal.items
         val photoNames = vm.photos.files(edit.meal.id).joinToString(",") { it.name }.ifBlank { if (same) edit.meal.photo else "" }
         val meal = edit.meal.copy(
-            time = at, items = scaled, note = draft.note.trim(), name = resolvedName,
+            time = mealTime, items = scaled, note = draft.note.trim(), name = resolvedName,
             templateId = draft.templateId,
             photo = photoNames,
             fat = nut.fat, protein = nut.protein, kcal = nut.kcal, sugar = nut.sugar, fiber = nut.fiber
         )
         val u = draft.units
-        val dose = if (withDose && u != null && u > 0.0) InsulinDose(
-            doseId, at - draft.lead * 60_000L, u, InsulinKind.BOLUS, meal.id, suggestion?.total, edit.dose?.note ?: ""
-        ) else null
-        vm.saveMeal(meal, dose, edit.dose?.id, draft.templateName, draft.templateTags, draft.updateTemplateId)
+        val dose = if (withDose && u != null && u > 0.0) {
+            val baseNote = edit.dose?.note.orEmpty()
+            val noteTxt = if (validFollowUps.isNotEmpty()) {
+                val clean = if (baseNote.startsWith("Split ")) "" else baseNote
+                "Split 1/${1 + validFollowUps.size}" + (if (clean.isNotBlank()) " · $clean" else "")
+            } else {
+                baseNote
+            }
+            InsulinDose(
+                doseId, firstDoseTime, u, InsulinKind.BOLUS, meal.id, suggestion?.total, noteTxt
+            )
+        } else null
+
+        val planned = ArrayList<PlannedBolus>()
+        if (withDose && draft.seaForwardMode && seaMinutes > 0 && draft.seaTimerEnabled) {
+            planned.add(
+                PlannedBolus(
+                    id = vm.newId(),
+                    mealId = meal.id,
+                    mealTitle = resolvedName.ifBlank { "Mahlzeit" },
+                    kind = PlannedBolusKind.SEA_EAT,
+                    plannedTime = mealTime,
+                    units = 0.0,
+                    partIndex = 1,
+                    partTotal = 1,
+                    createdAt = now,
+                    penStep = journal.therapy.penStep
+                )
+            )
+        }
+        val totalParts = (if (dose != null) 1 else 0) + validFollowUps.size
+        validFollowUps.forEachIndexed { idx, part ->
+            val partUnits = part.units ?: return@forEachIndexed
+            if (part.reminder && partUnits > 0.0) {
+                planned.add(
+                    PlannedBolus(
+                        id = part.id.ifEmpty { vm.newId() },
+                        mealId = meal.id,
+                        mealTitle = resolvedName.ifBlank { "Mahlzeit" },
+                        kind = PlannedBolusKind.SPLIT_BOLUS,
+                        plannedTime = mealTime + part.delayMin * 60_000L,
+                        units = partUnits,
+                        partIndex = (if (dose != null) 2 else 1) + idx,
+                        partTotal = totalParts.coerceAtLeast(1),
+                        createdAt = now,
+                        penStep = journal.therapy.penStep
+                    )
+                )
+            }
+        }
+        vm.saveMealWithPlan(
+            meal = meal,
+            dose = dose,
+            plannedFollowUps = planned,
+            replaceMealPending = !edit.isNew,
+            removeDoseId = edit.dose?.id,
+            templateName = draft.templateName,
+            templateTags = draft.templateTags,
+            updateTemplateId = draft.updateTemplateId
+        )
         draft.sheet = false
         onSaved()
     }
@@ -1132,19 +1320,118 @@ private fun MealFinish(vm: JournalViewModel, journal: Journal, draft: MealDraft,
             }
 
             Spacer(Modifier.height(12.dp))
-            Text("Bolus dazu eintragen?", style = MaterialTheme.typography.titleSmall)
-            androidx.compose.runtime.key(draft.unitsKey) {
-                NumberField("Gespritzt", draft.units, { draft.units = it }, Modifier.fillMaxWidth(), "IE")
+            val safetyNow = remember(glucoseState, glucoseSettings.target.lowMgDl, time / 60_000L) {
+                vm.bolusSafetyStatus()
             }
-            if (hasDose) {
-                Spacer(Modifier.height(4.dp))
-                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    (listOf(0, 10, 15, 20, 30) + draft.lead).distinct().sorted().forEach { m ->
-                        FilterChip(selected = draft.lead == m, onClick = { draft.lead = m }, label = {
-                            Text(if (m == 0) "zum Essen" else if (m > 0) "$m min davor" else "${-m} min danach")
-                        })
+            val timingRec = remember(
+                journal.episodes, journal.doses, journal.templates,
+                draft.templateId, resolvedName, scaled, nut, time / 600_000L, safetyNow,
+                glucoseSettings.target
+            ) {
+                if (edit.isNew && carbs > 0.0) {
+                    BolusTimingAdvisor.recommend(
+                        journal = journal,
+                        templateId = draft.templateId,
+                        name = resolvedName,
+                        items = scaled,
+                        nutrition = nut,
+                        lowTarget = glucoseSettings.target.lowMgDl,
+                        highTarget = glucoseSettings.target.highMgDl,
+                        safety = safetyNow,
+                        now = time
+                    )
+                } else null
+            }
+            if (timingRec != null) {
+                Surface(
+                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(timingRec.title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                        Text(timingRec.detail, style = small, color = MaterialTheme.colorScheme.onSecondaryContainer)
+                        timingRec.guardrailWarning?.let { w ->
+                            Text("⚠️ $w", style = small, color = MaterialTheme.colorScheme.error)
+                        }
+                        if (timingRec.recommendedSeaMin != null || timingRec.recommendedSplit != null) {
+                            OutlinedButton(onClick = {
+                                timingRec.recommendedSeaMin?.let { sea ->
+                                    draft.lead = sea
+                                    draft.seaForwardMode = sea > 0 && draft.timeIsNow
+                                }
+                                timingRec.recommendedSplit?.takeIf { it.size >= 2 }?.let { specs ->
+                                    val step = journal.therapy.penStep.takeIf { it > 0.0 } ?: 1.0
+                                    val baseTotal = totalPlannedUnits.takeIf { it > 0.0 }
+                                        ?: suggestion?.total?.let { ((it / step).roundToInt() * step).coerceAtLeast(step) }
+                                    if (baseTotal != null && baseTotal > 0.0) {
+                                        val splitAmounts = BolusSplitSpec.splitUnits(baseTotal, specs.map { it.sharePct }, step)
+                                        draft.units = splitAmounts.firstOrNull()
+                                        draft.unitsKey++
+                                        draft.splitFollowUps = specs.drop(1).mapIndexed { idx, spec ->
+                                            SplitDraftPart(
+                                                id = vm.newId(),
+                                                units = splitAmounts.getOrNull(idx + 1)?.takeIf { it > 0.0 } ?: step,
+                                                delayMin = spec.delayMin,
+                                                reminder = true
+                                            )
+                                        }
+                                        draft.splitEnabled = true
+                                    } else {
+                                        draft.splitFollowUps = specs.drop(1).map { spec ->
+                                            SplitDraftPart(id = vm.newId(), units = null, delayMin = spec.delayMin, reminder = true)
+                                        }
+                                        draft.splitEnabled = true
+                                    }
+                                }
+                            }) { Text("Empfehlung übernehmen") }
+                        }
                     }
                 }
+                Spacer(Modifier.height(10.dp))
+            }
+
+            Text("Bolus dazu eintragen?", style = MaterialTheme.typography.titleSmall)
+            androidx.compose.runtime.key(draft.unitsKey) {
+                NumberField(
+                    if (draft.splitEnabled) "Teil 1 (jetzt)" else "Gespritzt",
+                    draft.units,
+                    { draft.units = it },
+                    Modifier.fillMaxWidth(),
+                    "IE"
+                )
+            }
+            if (hasDose || draft.splitEnabled) {
+                Spacer(Modifier.height(6.dp))
+                SeaTimingSelector(
+                    leadMin = draft.lead,
+                    forwardMode = draft.seaForwardMode,
+                    seaTimerEnabled = draft.seaTimerEnabled,
+                    mealBaseTimeMs = time,
+                    onLeadChange = { m ->
+                        draft.lead = m
+                        if (m > 0 && edit.isNew && draft.timeIsNow) draft.seaForwardMode = true
+                        if (m <= 0) draft.seaForwardMode = false
+                    },
+                    onForwardModeChange = { draft.seaForwardMode = it },
+                    onSeaTimerChange = { draft.seaTimerEnabled = it }
+                )
+                Spacer(Modifier.height(6.dp))
+                val cal = java.util.Calendar.getInstance().apply { timeInMillis = time }
+                val minuteOfDay = cal.get(java.util.Calendar.HOUR_OF_DAY) * 60 + cal.get(java.util.Calendar.MINUTE)
+                SplitBolusEditorSection(
+                    splitEnabled = draft.splitEnabled,
+                    onSplitEnabledChange = { draft.splitEnabled = it },
+                    part1Units = draft.units,
+                    onPart1Change = { draft.units = it; draft.unitsKey++ },
+                    followUps = draft.splitFollowUps,
+                    onFollowUpsChange = { draft.splitFollowUps = it },
+                    penStep = journal.therapy.penStep,
+                    mealTimeMs = if (draft.seaForwardMode && draft.lead > 0) System.currentTimeMillis() + draft.lead * 60_000L else time,
+                    fpe = nut.fpe,
+                    carbFactor = journal.therapy.carbFactorAt(minuteOfDay),
+                    newPartId = { vm.newId() }
+                )
                 val seaHint = remember(journal.episodes, journal.doses, journal.therapy.minQuietCases, time / 3_600_000L) {
                     val cases = MealAnalysis.cases(journal).filter { it.quiet && it.leadMin != null }
                     val atMeal = cases.filter { it.leadMin in -2..4 }.mapNotNull { Episodes.outcome(it.episode)?.let { o -> o.peak - o.start } }
@@ -1207,8 +1494,14 @@ private fun MealFinish(vm: JournalViewModel, journal: Journal, draft: MealDraft,
             Spacer(Modifier.height(12.dp))
         }
 
-        Button(enabled = hasDose, onClick = { save(true) }, modifier = Modifier.fillMaxWidth()) {
-            Text(if (hasDose) "Mit ${num(units ?: 0.0)} IE speichern" else "Mit Bolus speichern – erst Menge wählen")
+        val activeSaveText = when {
+            !hasDose -> "Mit Bolus speichern – erst Menge wählen"
+            draft.splitEnabled && draft.splitFollowUps.any { (it.units ?: 0.0) > 0.0 } ->
+                "Mit ${num(units ?: 0.0)} + ${num(followUpSum)} IE speichern"
+            else -> "Mit ${num(units ?: 0.0)} IE speichern"
+        }
+        Button(enabled = hasDose && (units ?: 0.0) > 0.0, onClick = { save(true) }, modifier = Modifier.fillMaxWidth()) {
+            Text(activeSaveText)
         }
         OutlinedButton(onClick = { save(false) }, modifier = Modifier.fillMaxWidth()) {
             Text(if (edit.dose != null) "Bolus entfernen und speichern" else "Ohne Bolus speichern")

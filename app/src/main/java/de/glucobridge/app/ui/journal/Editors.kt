@@ -1,12 +1,18 @@
 package de.glucobridge.app.ui.journal
 
+import android.net.Uri
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -59,8 +65,10 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import de.glucobridge.app.data.FoodLookup
 import de.glucobridge.app.ui.SectionTitle
 import de.glucobridge.core.model.GlucoseUnit
+import de.glucobridge.domain.BolusSplitSpec
 import de.glucobridge.domain.CatalogEntryKind
 import de.glucobridge.domain.Favorites
 import de.glucobridge.domain.Food
@@ -72,7 +80,10 @@ import de.glucobridge.domain.Meal
 import de.glucobridge.domain.MealItem
 import de.glucobridge.domain.MealTag
 import de.glucobridge.domain.MealTemplate
+import de.glucobridge.domain.PlannedBolus
+import de.glucobridge.domain.PlannedBolusKind
 import de.glucobridge.domain.PotCalculator
+import de.glucobridge.domain.SplitPartSpec
 import de.glucobridge.domain.label
 import kotlinx.coroutines.launch
 import java.util.Locale
@@ -222,6 +233,7 @@ internal fun SlimTile(icon: Int, title: String, modifier: Modifier, selected: Bo
 internal fun FavoritePicker(
     journal: Journal,
     initialOnlyFavorites: Boolean = false,
+    vm: JournalViewModel? = null,
     onPick: (PickedEntry) -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -291,15 +303,20 @@ internal fun FavoritePicker(
                             "${num(entry.potTemplate!!.carbsPer100gYield ?: 0.0)} /100 g"
                         else -> "${num(entry.carbs)} g KH"
                     }
-                    ListRow(entry.name, entry.detail, valueText) {
-                        onPick(
-                            PickedEntry(
-                                items = entry.items,
-                                name = if (entry.kind == CatalogEntryKind.FOOD) "" else entry.name,
-                                templateId = entry.templateId,
-                                potTemplate = entry.potTemplate
-                            )
-                        )
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        if (vm != null) EntityThumbnail(vm, entry.photo, size = 38.dp)
+                        Column(Modifier.weight(1f)) {
+                            ListRow(entry.name, entry.detail, valueText) {
+                                onPick(
+                                    PickedEntry(
+                                        items = entry.items,
+                                        name = if (entry.kind == CatalogEntryKind.FOOD) "" else entry.name,
+                                        templateId = entry.templateId,
+                                        potTemplate = entry.potTemplate
+                                    )
+                                )
+                            }
+                        }
                     }
                     HorizontalDivider()
                 }
@@ -377,8 +394,14 @@ internal fun StartFavorites(vm: JournalViewModel, journal: Journal, time: Long, 
                         pot != null -> "${num(pot.carbsPer100gYield ?: 0.0)} /100 g"
                         else -> "${num(f.carbs)} g KH"
                     }
-                    ListRow(f.name, detail, valueText) {
-                        add(PickedEntry(f.items, f.dish?.name ?: "", f.dish?.id ?: "", potTemplate = pot))
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        val favPhoto = f.dish?.photo?.takeIf { it.isNotBlank() } ?: f.food?.photo.orEmpty()
+                        EntityThumbnail(vm, favPhoto, size = 38.dp)
+                        Column(Modifier.weight(1f)) {
+                            ListRow(f.name, detail, valueText) {
+                                add(PickedEntry(f.items, f.dish?.name ?: "", f.dish?.id ?: "", potTemplate = pot))
+                            }
+                        }
                     }
                     HorizontalDivider()
                 }
@@ -393,6 +416,8 @@ internal fun StartFavorites(vm: JournalViewModel, journal: Journal, time: Long, 
                 val recent = remember(journal.meals, journal.templates) { Favorites.recent(journal) }
                 recent.forEach { r ->
                     Row(verticalAlignment = Alignment.CenterVertically) {
+                        val recentPhoto = r.dish?.photo?.takeIf { it.isNotBlank() } ?: r.meal.photo.substringBefore(',').trim()
+                        EntityThumbnail(vm, recentPhoto, size = 38.dp)
                         Column(Modifier.weight(1f)) {
                             ListRow(
                                 r.name,
@@ -430,17 +455,30 @@ private fun ItemsEditor(vm: JournalViewModel, journal: Journal, items: List<Meal
     val muted = MaterialTheme.colorScheme.onSurfaceVariant
 
     fun pick(food: Food) {
+        val useCooked = food.hasCookConversion() && food.defaultCooked
         pendingFood = food
         isNewFood = false
-        draft = MealItem(food.name, if (food.portionGrams > 0.0) food.portionGrams else 100.0, food.carbsPer100g, food.id)
+        draft = MealItem(
+            food.name,
+            if (food.portionGrams > 0.0) food.portionGrams else 100.0,
+            food.effectiveCarbsPer100g(useCooked),
+            food.id,
+            cooked = useCooked
+        )
         editIndex = -1
     }
 
     LaunchedEffect(scanUi.seq) {
-        val food = scanUi.food
-        if (food != null && scanUi.target == "template_editor") {
+        val tpl = scanUi.template
+        if (tpl != null && scanUi.target == "template_editor") {
             vm.consumeScanResult()
-            pick(food)
+            onChange(mergeItems(items, tpl.items))
+        } else {
+            val food = scanUi.food
+            if (food != null && scanUi.target == "template_editor") {
+                vm.consumeScanResult()
+                pick(food)
+            }
         }
     }
 
@@ -477,7 +515,31 @@ private fun ItemsEditor(vm: JournalViewModel, journal: Journal, items: List<Meal
         pendingFood = null; isNewFood = true; draft = MealItem(it, 0.0, 0.0); editIndex = -1
     })
 
-    if (picking) FavoritePicker(journal, onPick = { picked -> onChange(mergeItems(items, picked.items)); picking = false }, onDismiss = { picking = false })
+    if (picking) FavoritePicker(journal, vm = vm, onPick = { picked -> onChange(mergeItems(items, picked.items)); picking = false }, onDismiss = { picking = false })
+
+    val missedCode = if (scanUi.target == "template_editor" && !scanUi.busy) scanUi.missedBarcode else null
+    if (missedCode != null) {
+        BarcodeMissSheet(
+            vm = vm,
+            journal = journal,
+            barcode = missedCode,
+            contextIsMeal = true,
+            onFoodResolved = { resolved ->
+                vm.consumeMissedBarcode()
+                pick(resolved)
+            },
+            onFoodResolvedWithGrams = { resolved, grams ->
+                vm.consumeMissedBarcode()
+                if (grams != null && grams > 0.0) {
+                    val useCooked = resolved.hasCookConversion() && resolved.defaultCooked
+                    onChange(items + MealItem(resolved.name, grams, resolved.effectiveCarbsPer100g(useCooked), resolved.id, cooked = useCooked))
+                } else {
+                    pick(resolved)
+                }
+            },
+            onDismiss = { vm.consumeMissedBarcode() }
+        )
+    }
 
     val index = editIndex
     val current = draft
@@ -485,6 +547,7 @@ private fun ItemsEditor(vm: JournalViewModel, journal: Journal, items: List<Meal
         val food = journal.foods.firstOrNull { it.id == current.foodId } ?: pendingFood
         ItemDialog(
             initial = current, portionName = food?.portionName ?: "", portionGrams = food?.portionGrams ?: 0.0, vm = vm,
+            initialFood = food,
             isNewFood = isNewFood,
             onDelete = if (index >= 0) ({ onChange(items.filterIndexed { k, _ -> k != index }); editIndex = null; draft = null; pendingFood = null }) else null,
             onSave = { saved ->
@@ -566,6 +629,11 @@ internal fun DoseSheet(vm: JournalViewModel, journal: Journal, edit: Editing.Dos
     var unitsKey by remember(edit.dose.id) { mutableStateOf(0) }
     var note by remember(edit.dose.id) { mutableStateOf(edit.dose.note) }
     var confirmDelete by remember(edit.dose.id) { mutableStateOf(false) }
+    var leadMin by remember(edit.dose.id) { mutableIntStateOf(0) }
+    var seaForwardMode by remember(edit.dose.id) { mutableStateOf(true) }
+    var seaTimerEnabled by remember(edit.dose.id) { mutableStateOf(true) }
+    var splitEnabled by remember(edit.dose.id) { mutableStateOf(false) }
+    var splitFollowUps by remember(edit.dose.id) { mutableStateOf<List<SplitDraftPart>>(emptyList()) }
     val t = journal.therapy
     val suggestion = if (!basal && edit.dose.mealId.isEmpty()) vm.suggestion(null, time, edit.dose.id) else null
 
@@ -579,17 +647,61 @@ internal fun DoseSheet(vm: JournalViewModel, journal: Journal, edit: Editing.Dos
             TimeRow(time) { time = it }
             Spacer(Modifier.height(12.dp))
             if (basal) {
-                // Uebliche Dosen als Schnellwahl.
-                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    t.basalMorning?.let { d -> FilterChip(selected = units == d, onClick = { units = d; unitsKey++ }, label = { Text("morgens ${num(d)} IE") }) }
-                    t.basalEvening?.let { d -> FilterChip(selected = units == d, onClick = { units = d; unitsKey++ }, label = { Text("abends ${num(d)} IE") }) }
+                // Konfigurierte Basal-Verteilung als Schnellwahl.
+                val basalSlots = t.effectiveBasalSchedule().filter { it.units > 0.0 }
+                if (basalSlots.isNotEmpty()) {
+                    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        basalSlots.forEach { slot ->
+                            val hhmmTxt = "%02d:%02d".format(slot.minuteOfDay / 60, slot.minuteOfDay % 60)
+                            FilterChip(
+                                selected = units == slot.units,
+                                onClick = {
+                                    units = slot.units
+                                    unitsKey++
+                                    if (note.isBlank()) note = slot.label
+                                },
+                                label = { Text("${slot.label} ($hhmmTxt) · ${num(slot.units)} IE") }
+                            )
+                        }
+                    }
                 }
             } else if (suggestion != null && suggestion.lines.isNotEmpty()) {
                 SuggestionBlock(suggestion, t.penStep) { units = it; unitsKey++ }
                 Spacer(Modifier.height(8.dp))
             }
             androidx.compose.runtime.key(unitsKey) {
-                NumberField("Gespritzt", units, { units = it }, Modifier.fillMaxWidth(), "IE")
+                NumberField(if (splitEnabled) "Teil 1 (jetzt)" else "Gespritzt", units, { units = it }, Modifier.fillMaxWidth(), "IE")
+            }
+            if (!basal && edit.isNew && edit.dose.mealId.isEmpty()) {
+                Spacer(Modifier.height(6.dp))
+                SeaTimingSelector(
+                    leadMin = leadMin,
+                    forwardMode = seaForwardMode,
+                    seaTimerEnabled = seaTimerEnabled,
+                    mealBaseTimeMs = time,
+                    onLeadChange = { m ->
+                        leadMin = m
+                        if (m <= 0) seaForwardMode = false
+                    },
+                    onForwardModeChange = { seaForwardMode = it },
+                    onSeaTimerChange = { seaTimerEnabled = it }
+                )
+                Spacer(Modifier.height(6.dp))
+                val cal = java.util.Calendar.getInstance().apply { timeInMillis = time }
+                val minuteOfDay = cal.get(java.util.Calendar.HOUR_OF_DAY) * 60 + cal.get(java.util.Calendar.MINUTE)
+                SplitBolusEditorSection(
+                    splitEnabled = splitEnabled,
+                    onSplitEnabledChange = { splitEnabled = it },
+                    part1Units = units,
+                    onPart1Change = { units = it; unitsKey++ },
+                    followUps = splitFollowUps,
+                    onFollowUpsChange = { splitFollowUps = it },
+                    penStep = t.penStep,
+                    mealTimeMs = time + (if (leadMin > 0) leadMin * 60_000L else 0L),
+                    fpe = null,
+                    carbFactor = t.carbFactorAt(minuteOfDay),
+                    newPartId = { vm.newId() }
+                )
             }
             if (!basal) {
                 val active = t.bolusCurve().active(journal.doses.filter { it.id != edit.dose.id }, time)
@@ -620,7 +732,54 @@ internal fun DoseSheet(vm: JournalViewModel, journal: Journal, edit: Editing.Dos
             Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 val u = units
                 Button(enabled = u != null && u > 0.0, onClick = {
-                    if (u != null) vm.saveDose(edit.dose.copy(time = time, units = u, note = note, calculated = suggestion?.total ?: edit.dose.calculated))
+                    if (u != null) {
+                        val now = System.currentTimeMillis()
+                        val validFollowUps = if (!basal && edit.isNew && splitEnabled) {
+                            splitFollowUps.filter { (it.units ?: 0.0) > 0.0 }
+                        } else emptyList()
+                        val effectiveNote = if (validFollowUps.isNotEmpty()) {
+                            "Split 1/${1 + validFollowUps.size}" + (if (note.isNotBlank()) " · $note" else "")
+                        } else note
+                        val primary = edit.dose.copy(time = time, units = u, note = effectiveNote, calculated = suggestion?.total ?: edit.dose.calculated)
+                        val planned = ArrayList<PlannedBolus>()
+                        if (!basal && edit.isNew && seaForwardMode && leadMin > 0 && seaTimerEnabled) {
+                            planned.add(
+                                PlannedBolus(
+                                    id = vm.newId(),
+                                    mealId = "",
+                                    mealTitle = note.ifBlank { "Freier Bolus (${num(u)} IE)" },
+                                    kind = PlannedBolusKind.SEA_EAT,
+                                    plannedTime = time + leadMin * 60_000L,
+                                    units = 0.0,
+                                    partIndex = 1,
+                                    partTotal = 1,
+                                    createdAt = now,
+                                    penStep = t.penStep
+                                )
+                            )
+                        }
+                        val mealBaseMs = time + (if (seaForwardMode && leadMin > 0) leadMin * 60_000L else 0L)
+                        validFollowUps.forEachIndexed { idx, part ->
+                            val partU = part.units ?: return@forEachIndexed
+                            if (part.reminder && partU > 0.0) {
+                                planned.add(
+                                    PlannedBolus(
+                                        id = part.id.ifEmpty { vm.newId() },
+                                        mealId = "",
+                                        mealTitle = note.ifBlank { "Split-Bolus" },
+                                        kind = PlannedBolusKind.SPLIT_BOLUS,
+                                        plannedTime = mealBaseMs + part.delayMin * 60_000L,
+                                        units = partU,
+                                        partIndex = idx + 2,
+                                        partTotal = 1 + validFollowUps.size,
+                                        createdAt = now,
+                                        penStep = t.penStep
+                                    )
+                                )
+                            }
+                        }
+                        if (planned.isNotEmpty()) vm.saveDoseWithPlan(primary, planned) else vm.saveDose(primary)
+                    }
                     onDone(true)
                 }) { Text("Speichern") }
                 OutlinedButton(onClick = { onDone(false) }) { Text("Abbrechen") }
@@ -647,25 +806,91 @@ internal fun DoseSheet(vm: JournalViewModel, journal: Journal, edit: Editing.Dos
 }
 
 /** Gespeicherte Mahlzeit (Vorlage) oder Topf-Rezept anlegen oder bearbeiten: Name, Positionen und optionales Fertiggewicht. */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun TemplateEditor(vm: JournalViewModel, journal: Journal, edit: Editing.TemplateEdit, onDone: () -> Unit) {
-    BackHandler(onBack = onDone)
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val effectiveId = remember(edit.template.id) { edit.template.id.ifBlank { vm.newId() } }
     var name by remember(edit.template.id) { mutableStateOf(edit.template.name) }
     var items by remember(edit.template.id) { mutableStateOf(edit.template.items) }
     var tags by remember(edit.template.id) { mutableStateOf(edit.template.tags) }
     var favorite by remember(edit.template.id) { mutableStateOf(edit.template.favorite) }
+    var photoFile by remember(edit.template.id) { mutableStateOf(edit.template.photo) }
+    val pendingRemovePhotos = remember(edit.template.id) { androidx.compose.runtime.mutableStateListOf<String>() }
+    val addedSessionPhotos = remember(edit.template.id) { androidx.compose.runtime.mutableStateListOf<String>() }
+    var barcode by remember(edit.template.id) { mutableStateOf(edit.template.barcode) }
+    var barcodeConflict by remember(edit.template.id) { mutableStateOf<String?>(null) }
+    var zoomPhoto by remember { mutableStateOf<String?>(null) }
+    var pendingPhotoFile by remember { mutableStateOf<String?>(null) }
+    var confirmDiscard by remember(edit.template.id) { mutableStateOf(false) }
+
+    val cameraLauncher = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { ok ->
+        val file = pendingPhotoFile
+        pendingPhotoFile = null
+        if (ok && file != null) {
+            val old = photoFile
+            if (old.isNotBlank() && old != file && old !in pendingRemovePhotos) pendingRemovePhotos.add(old)
+            if (file !in addedSessionPhotos) addedSessionPhotos.add(file)
+            photoFile = file
+            vm.bumpPhotoVersion()
+        }
+    }
+    val galleryLauncher = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri: Uri? ->
+        if (uri != null) {
+            scope.launch {
+                val imported = vm.importEntityPhoto(vm.photos.templatePhotoId(effectiveId), uri)
+                if (imported != null) {
+                    val old = photoFile
+                    if (old.isNotBlank() && old != imported && old !in pendingRemovePhotos) pendingRemovePhotos.add(old)
+                    if (imported !in addedSessionPhotos) addedSessionPhotos.add(imported)
+                    photoFile = imported
+                }
+            }
+        }
+    }
+
     var isPotRecipe by remember(edit.template.id) { mutableStateOf(edit.template.isPotRecipe) }
     var yieldGrams by remember(edit.template.id) { mutableStateOf(edit.template.yieldGrams) }
     var yieldKey by remember(edit.template.id) { mutableIntStateOf(0) }
     var defaultPortionGrams by remember(edit.template.id) { mutableStateOf(edit.template.defaultPortionGrams) }
     var potTareGrams by remember(edit.template.id) { mutableStateOf(edit.template.potTareGrams) }
     var showTare by remember(edit.template.id) { mutableStateOf(edit.template.potTareGrams != null) }
+    var defaultSeaMin by remember(edit.template.id) { mutableStateOf(edit.template.defaultSeaMin) }
+    var defaultSplitSpec by remember(edit.template.id) { mutableStateOf(edit.template.defaultSplitSpec) }
     var fullGrams by remember(edit.template.id) {
         val y = edit.template.yieldGrams
         val t = edit.template.potTareGrams
         mutableStateOf<Double?>(if (y != null && t != null) y + t else null)
     }
     var confirmDelete by remember(edit.template.id) { mutableStateOf(false) }
+
+    val isDirty = name.trim() != edit.template.name ||
+        items != edit.template.items ||
+        tags != edit.template.tags ||
+        favorite != edit.template.favorite ||
+        photoFile != edit.template.photo ||
+        barcode.trim() != edit.template.barcode ||
+        isPotRecipe != edit.template.isPotRecipe ||
+        yieldGrams != edit.template.yieldGrams ||
+        defaultPortionGrams != edit.template.defaultPortionGrams ||
+        potTareGrams != edit.template.potTareGrams ||
+        defaultSeaMin != edit.template.defaultSeaMin ||
+        defaultSplitSpec != edit.template.defaultSplitSpec
+
+    fun discardAndClose() {
+        addedSessionPhotos.forEach { file ->
+            if (file != edit.template.photo) vm.deleteEntityPhoto(file)
+        }
+        onDone()
+    }
+
+    fun requestClose() {
+        if (isDirty) confirmDiscard = true else discardAndClose()
+    }
+
+    BackHandler { requestClose() }
+
     val validYield = !isPotRecipe || (yieldGrams ?: 0.0) > 0.0
     val canSave = name.isNotBlank() && items.isNotEmpty() && validYield
     val foodsById = remember(journal.foods) { journal.foods.associateBy { it.id } }
@@ -675,15 +900,23 @@ internal fun TemplateEditor(vm: JournalViewModel, journal: Journal, edit: Editin
     }
     fun saveAndClose() {
         if (!canSave) return
+        pendingRemovePhotos.forEach { file ->
+            if (file != photoFile) vm.deleteEntityPhoto(file)
+        }
         vm.saveTemplate(
             edit.template.copy(
+                id = effectiveId,
                 name = name.trim(),
                 items = items,
                 tags = tags,
                 favorite = favorite,
+                barcode = barcode.trim(),
+                photo = photoFile,
                 yieldGrams = if (isPotRecipe) yieldGrams?.takeIf { it > 0.0 } else null,
                 defaultPortionGrams = if (isPotRecipe) defaultPortionGrams?.takeIf { it > 0.0 } else null,
-                potTareGrams = if (isPotRecipe) potTareGrams?.takeIf { it >= 0.0 } else null
+                potTareGrams = if (isPotRecipe) potTareGrams?.takeIf { it >= 0.0 } else null,
+                defaultSeaMin = defaultSeaMin,
+                defaultSplitSpec = defaultSplitSpec
             )
         )
         onDone()
@@ -694,7 +927,7 @@ internal fun TemplateEditor(vm: JournalViewModel, journal: Journal, edit: Editin
             Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            TextButton(onClick = onDone) { Text("‹ Zurück") }
+            TextButton(onClick = { requestClose() }) { Text("‹ Zurück") }
             Text(
                 if (edit.isNew) "Neues Gericht" else "Gericht bearbeiten",
                 style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold,
@@ -708,6 +941,58 @@ internal fun TemplateEditor(vm: JournalViewModel, journal: Journal, edit: Editin
             SectionTitle("Passt zu (mehrere möglich)")
             TagChips(tags) { tags = tags.toggled(it) }
             FilterChip(selected = favorite, onClick = { favorite = !favorite }, label = { Text(if (favorite) "★ Favorit – steht auf dem Start" else "☆ Kein Favorit – steht nicht auf dem Start") })
+            SectionTitle("Foto & Strichcode")
+            if (photoFile.isNotBlank()) {
+                Row(Modifier.fillMaxWidth().padding(bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    EntityThumbnail(vm = vm, fileName = photoFile, size = 56.dp) { zoomPhoto = photoFile }
+                    Text("Antippen zum Vergrößern", style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+                    TextButton(onClick = {
+                        val old = photoFile
+                        photoFile = ""
+                        if (old.isNotBlank() && old != edit.template.photo) {
+                            vm.deleteEntityPhoto(old)
+                        } else if (old.isNotBlank() && old !in pendingRemovePhotos) {
+                            pendingRemovePhotos.add(old)
+                        }
+                    }) { Text("Entfernen", color = MaterialTheme.colorScheme.error) }
+                }
+            }
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                OutlinedButton(onClick = {
+                    val (uri, file) = vm.photos.prepareCaptureFile(vm.photos.templatePhotoId(effectiveId), append = false)
+                    pendingPhotoFile = file
+                    cameraLauncher.launch(uri)
+                }) { Text("Foto aufnehmen") }
+                OutlinedButton(onClick = {
+                    galleryLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                }) { Text("Galerie") }
+                OutlinedButton(onClick = {
+                    FoodLookup.scan(
+                        context,
+                        onCode = { scanned ->
+                            barcodeConflict = vm.findBarcodeConflict(scanned, excludeTemplateId = effectiveId)
+                            barcode = scanned
+                        },
+                        onError = { barcodeConflict = it }
+                    )
+                }) { Text("Strichcode scannen") }
+            }
+            if (barcode.isNotBlank()) {
+                Spacer(Modifier.height(6.dp))
+                FilterChip(
+                    selected = true,
+                    onClick = { barcode = ""; barcodeConflict = null },
+                    label = { Text("$barcode ✕") }
+                )
+            }
+            barcodeConflict?.let { msg ->
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    if (msg.startsWith("Kein") || msg.contains("fehl")) msg else "Hinweis: Strichcode war bisher verknüpft mit: $msg (wird übernommen).",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error
+                )
+            }
             SectionTitle("Positionen (Standardmengen)")
             ItemsEditor(vm, journal, items) { items = it }
             Spacer(Modifier.height(8.dp))
@@ -764,6 +1049,35 @@ internal fun TemplateEditor(vm: JournalViewModel, journal: Journal, edit: Editin
                     )
                 }
             }
+            SectionTitle("Bevorzugtes Bolus-Timing (optional)")
+            Text("Wird beim Eintragen als Vorschlag zum Übernehmen angeboten.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Spacer(Modifier.height(6.dp))
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                FilterChip(selected = defaultSeaMin == null, onClick = { defaultSeaMin = null }, label = { Text("Kein SEA") })
+                listOf(0, 10, 15, 20, 30).forEach { m ->
+                    FilterChip(
+                        selected = defaultSeaMin == m,
+                        onClick = { defaultSeaMin = m },
+                        label = { Text(if (m == 0) "zum Essen" else "$m min SEA") }
+                    )
+                }
+            }
+            Spacer(Modifier.height(6.dp))
+            val splitPresets = listOf(
+                "" to "Kein Split",
+                "60:0,40:120" to "60/40 (+2 h)",
+                "70:0,30:120" to "70/30 (+2 h)",
+                "50:0,50:120" to "50/50 (+2 h)"
+            )
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                splitPresets.forEach { (spec, label) ->
+                    FilterChip(
+                        selected = defaultSplitSpec == spec,
+                        onClick = { defaultSplitSpec = spec },
+                        label = { Text(label) }
+                    )
+                }
+            }
             if (!edit.isNew) {
                 Spacer(Modifier.height(12.dp))
                 TextButton(onClick = { confirmDelete = true }) {
@@ -784,6 +1098,23 @@ internal fun TemplateEditor(vm: JournalViewModel, journal: Journal, edit: Editin
                 }
             },
             dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text("Abbrechen") } }
+        )
+    }
+    zoomPhoto?.let { fileName ->
+        PhotoLightboxDialog(vm, fileName) { zoomPhoto = null }
+    }
+    if (confirmDiscard) {
+        AlertDialog(
+            onDismissRequest = { confirmDiscard = false },
+            title = { Text("Änderungen verwerfen?") },
+            text = { Text("Ungespeicherte Änderungen am Gericht verwerfen?") },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmDiscard = false
+                    discardAndClose()
+                }) { Text("Verwerfen", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = { TextButton(onClick = { confirmDiscard = false }) { Text("Weiter bearbeiten") } }
         )
     }
 }

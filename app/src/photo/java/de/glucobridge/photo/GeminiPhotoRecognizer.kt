@@ -8,6 +8,8 @@ import com.google.mlkit.genai.prompt.ImagePart
 import com.google.mlkit.genai.prompt.TextPart
 import com.google.mlkit.genai.prompt.generateContentRequest
 import de.glucobridge.domain.CookingEstimator
+import de.glucobridge.domain.NutritionLabelParser
+import de.glucobridge.domain.NutritionScanResult
 import de.glucobridge.domain.PhotoAnswer
 import de.glucobridge.domain.PhotoRecognizer
 import de.glucobridge.domain.PhotoResult
@@ -106,6 +108,123 @@ class GeminiPhotoRecognizer : PhotoRecognizer {
             CookingEstimator.parseAiFactor(response.candidates.firstOrNull()?.text.orEmpty())
         }.getOrElse { e ->
             if (e is CancellationException) throw e
+            null
+        }
+    }
+
+    override suspend fun recognizeNutritionLabel(jpeg: ByteArray, ocrText: String): NutritionScanResult? {
+        if (model.checkStatus() != FeatureStatus.AVAILABLE) return null
+        val bitmap = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size) ?: return null
+        val ocrFallback = NutritionLabelParser.parseFreeText(ocrText)
+        val prompt = buildString {
+            append(NutritionLabelParser.LABEL_PROMPT)
+            if (ocrText.isNotBlank()) {
+                append("\n\nOCR text from label:\n")
+                append(ocrText.take(1500))
+            }
+        }
+        return try {
+            val response = withTimeout(30_000L) {
+                model.generateContent(
+                    generateContentRequest(ImagePart(bitmap), TextPart(prompt)) {
+                        temperature = 0.1f
+                        topK = 5
+                        maxOutputTokens = 200
+                    }
+                )
+            }
+            val rawAi = response.candidates.firstOrNull()?.text.orEmpty()
+            val parsed = NutritionLabelParser.parseStructured(rawAi, rawFallback = ocrText, usedAi = true)
+            NutritionLabelParser.merge(parsed, ocrFallback).copy(usedAi = true, rawText = ocrText)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            null
+        } finally {
+            bitmap.recycle()
+        }
+    }
+
+    override suspend fun recognizeProductName(jpeg: ByteArray, ocrText: String): String? {
+        if (model.checkStatus() != FeatureStatus.AVAILABLE) return null
+        val bitmap = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size) ?: return null
+        val prompt = buildString {
+            append(NutritionLabelParser.PRODUCT_PROMPT)
+            if (ocrText.isNotBlank()) {
+                append("\n\nVisible package text (OCR):\n")
+                append(ocrText.take(800))
+            }
+        }
+        return try {
+            val response = withTimeout(25_000L) {
+                model.generateContent(
+                    generateContentRequest(ImagePart(bitmap), TextPart(prompt)) {
+                        temperature = 0.1f
+                        topK = 5
+                        maxOutputTokens = 64
+                    }
+                )
+            }
+            val rawAi = response.candidates.firstOrNull()?.text.orEmpty()
+            NutritionLabelParser.parseProductQuery(rawAi, ocrFallback = ocrText).ifBlank { null }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            null
+        } finally {
+            bitmap.recycle()
+        }
+    }
+
+    override suspend fun parseNutritionText(rawText: String): NutritionScanResult? {
+        if (rawText.isBlank()) return null
+        if (model.checkStatus() != FeatureStatus.AVAILABLE) return null
+        val fallback = NutritionLabelParser.parseFreeText(rawText)
+        val prompt = NutritionLabelParser.TEXT_PROMPT + "\n\nText:\n" + rawText.take(2500)
+        return try {
+            val response = withTimeout(18_000L) {
+                model.generateContent(
+                    generateContentRequest(TextPart(prompt)) {
+                        temperature = 0.1f
+                        topK = 5
+                        maxOutputTokens = 180
+                    }
+                )
+            }
+            val rawAi = response.candidates.firstOrNull()?.text.orEmpty()
+            val parsed = NutritionLabelParser.parseStructured(rawAi, rawFallback = rawText, usedAi = true)
+            NutritionLabelParser.merge(parsed, fallback).copy(usedAi = true, rawText = rawText)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    override suspend fun parseSpokenMeal(spokenText: String): PhotoResult? {
+        if (spokenText.isBlank()) return null
+        if (model.checkStatus() != FeatureStatus.AVAILABLE) return null
+        val prompt =
+            "A German person spoke what they ate: \"${spokenText.take(300)}\". " +
+                "List each food item with estimated grams (g) and carbs per 100g. " +
+                "Reply ONLY using lines in this exact format:\n" +
+                "Gericht: <short dish name or ->\n" +
+                "<German food name>; <grams>g; <gegart or roh>; <carbs per 100g>"
+        return try {
+            val response = withTimeout(8_000L) {
+                model.generateContent(
+                    generateContentRequest(TextPart(prompt)) {
+                        temperature = 0.1f
+                        topK = 5
+                        maxOutputTokens = 160
+                    }
+                )
+            }
+            val raw = response.candidates.firstOrNull()?.text.orEmpty()
+            PhotoAnswer.result(raw).takeIf { it.foods.isNotEmpty() }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
             null
         }
     }

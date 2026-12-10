@@ -3,7 +3,10 @@ package de.glucobridge.app.ui
 import android.graphics.Paint
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
@@ -78,6 +81,7 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import de.glucobridge.app.ui.journal.ActiveBolusTimersBar
 import de.glucobridge.app.ui.journal.EntryIcon
 import de.glucobridge.core.model.GlucoseReading
 import de.glucobridge.core.model.GlucoseUnit
@@ -94,6 +98,7 @@ import de.glucobridge.domain.InsulinChartData
 import de.glucobridge.domain.InsulinKind
 import de.glucobridge.domain.Journal
 import de.glucobridge.domain.JournalMarks
+import de.glucobridge.domain.PlannedBolus
 import de.glucobridge.domain.PollPolicy
 import de.glucobridge.domain.QuickLaunchAction
 import de.glucobridge.domain.bandAt
@@ -116,7 +121,10 @@ fun GlucoseScreen(
     vm: GlucoseViewModel,
     modifier: Modifier = Modifier,
     journal: Journal? = null,
-    onQuickAction: ((QuickLaunchAction) -> Unit)? = null
+    plannedBoluses: List<PlannedBolus> = emptyList(),
+    onOpenPlannedTimer: ((PlannedBolus) -> Unit)? = null,
+    onQuickAction: ((QuickLaunchAction) -> Unit)? = null,
+    onOpenAnalytics: (() -> Unit)? = null
 ) {
     val state by vm.state.collectAsStateWithLifecycle()
     val settings by vm.settings.collectAsStateWithLifecycle()
@@ -139,12 +147,12 @@ fun GlucoseScreen(
             when {
                 // Nur ein fehlgeschlagener Login gehoert ins Login-Formular.
                 s.duringLogin -> CenteredForm(modifier) { LoginForm(vm, s.message) }
-                last != null -> ValueView(last, settings, vm, modifier, errorMessage = s.message, journal = journal, onQuickAction = onQuickAction)
+                last != null -> ValueView(last, settings, vm, modifier, errorMessage = s.message, journal = journal, plannedBoluses = plannedBoluses, onOpenPlannedTimer = onOpenPlannedTimer, onQuickAction = onQuickAction, onOpenAnalytics = onOpenAnalytics)
                 else -> CenteredForm(modifier) { FetchError(vm, s.message) }
             }
         }
         GlucoseState.Loading -> CenteredForm(modifier) { CircularProgressIndicator() }
-        is GlucoseState.Content -> ValueView(s, settings, vm, modifier, journal = journal, onQuickAction = onQuickAction)
+        is GlucoseState.Content -> ValueView(s, settings, vm, modifier, journal = journal, plannedBoluses = plannedBoluses, onOpenPlannedTimer = onOpenPlannedTimer, onQuickAction = onQuickAction, onOpenAnalytics = onOpenAnalytics)
     }
 }
 
@@ -315,7 +323,10 @@ private fun rateText(ratePerMin: Double, unit: GlucoseUnit): String {
 private fun ValueView(
     s: GlucoseState.Content, settings: Settings, vm: GlucoseViewModel, modifier: Modifier,
     errorMessage: String? = null, journal: Journal? = null,
-    onQuickAction: ((QuickLaunchAction) -> Unit)? = null
+    plannedBoluses: List<PlannedBolus> = emptyList(),
+    onOpenPlannedTimer: ((PlannedBolus) -> Unit)? = null,
+    onQuickAction: ((QuickLaunchAction) -> Unit)? = null,
+    onOpenAnalytics: (() -> Unit)? = null
 ) {
     val zone = settings.target.zoneFor(s.reading.valueMgDl)
     // Die Uhrzeit laeuft mit: bleiben Werte aus, muessen Alter und Ueberbrueckung von selbst weiterzaehlen.
@@ -331,8 +342,9 @@ private fun ValueView(
     // liefert sonst jede Minute). Das blosse Alter genuegt nicht - zwischen zwei Abrufen altert jeder Wert.
     val gapMs = (now - s.reading.timestampEpochMillis).coerceAtLeast(0L)
     val inGap = GapPolicy.active(s.sensor.gap, s.reading) && gapMs >= GapPolicy.NOTICE_MS
-    // Die Vorschau bleibt waehrend einer Luecke stehen, solange sie reicht (15 min) - als Ueberbrueckung.
-    val fcVisible = if (inGap) gapMs <= FORECAST_VISIBLE_MS else !stale
+    val forecastWindowMs = (settings.forecastHorizonMinutes.coerceIn(15, 60) + 2) * 60_000L
+    // Die Vorschau bleibt waehrend einer Luecke stehen, solange sie reicht - als Ueberbrueckung.
+    val fcVisible = if (inGap) gapMs <= forecastWindowMs else !stale
     val color = when {
         stale -> MaterialTheme.colorScheme.onSurfaceVariant
         inGap -> zoneColor(zone).copy(alpha = 0.6f)
@@ -474,7 +486,8 @@ private fun ValueView(
                             listOf(
                                 Triple("Foto", 0, QuickLaunchAction.PHOTO),
                                 Triple("Strichcode", 2, QuickLaunchAction.BARCODE),
-                                Triple("Suchen", 3, QuickLaunchAction.FAVORITE),
+                                Triple("Suchen / Favoriten", 3, QuickLaunchAction.FAVORITE),
+                                Triple("Mahlzeit eintragen", 1, QuickLaunchAction.MEAL),
                                 Triple("Bolus", 4, QuickLaunchAction.BOLUS),
                                 Triple("Basal", 5, QuickLaunchAction.BASAL)
                             ).forEach { (label, iconKind, action) ->
@@ -525,7 +538,7 @@ private fun ValueView(
                         )
                     }
                     Text(
-                        "Schätzung aus dem Verlauf vor der Lücke, reicht bis 15 min.",
+                        "Schätzung aus dem Verlauf vor der Lücke, reicht bis ${settings.forecastHorizonMinutes} min.",
                         style = MaterialTheme.typography.bodySmall, color = muted
                     )
                 } else {
@@ -604,6 +617,14 @@ private fun ValueView(
                 LowEventCard(event, settings, onVerdict = { vm.setLowVerdict(event, it) })
             }
 
+            if (onOpenPlannedTimer != null && plannedBoluses.isNotEmpty()) {
+                ActiveBolusTimersBar(
+                    plannedBoluses = plannedBoluses,
+                    onOpen = onOpenPlannedTimer,
+                    modifier = Modifier.padding(top = 8.dp)
+                )
+            }
+
             Spacer(Modifier.height(8.dp))
             Row(
                 modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
@@ -654,16 +675,13 @@ private fun ValueView(
                         windowEndMs = if (nextEnd >= now - 30_000L) null else nextEnd
                     },
                     onJumpToLive = { windowEndMs = null },
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp).height(212.dp)
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp)
                 )
             }
 
-            // Hochformat: eigener, gut lesbarer Ausschnitt fuer die Vorschau - im grossen Diagramm ist
-            // sie vor allem bei langen Zeitraeumen zu klein. Im Querformat bleibt es beim Diagramm.
+            // Vorschau-Ausschnitt sowohl im Hoch- als auch im Querformat scrollbar sichtbar.
             val panelForecast = s.trend?.forecast?.takeIf { fcVisible }
-            if (panelForecast != null &&
-                LocalConfiguration.current.orientation == Configuration.ORIENTATION_PORTRAIT
-            ) {
+            if (panelForecast != null) {
                 Spacer(Modifier.height(8.dp))
                 ForecastPanel(
                     history = s.history, fc = panelForecast, settings = settings,
@@ -674,7 +692,7 @@ private fun ValueView(
             }
 
             Spacer(Modifier.height(16.dp))
-            StatsRow(visible, settings)
+            StatsRow(visible, settings, onOpenAnalytics = onOpenAnalytics)
 
             Spacer(Modifier.height(8.dp))
             TextButton(onClick = { showLowEvents = true }) { Text("Tief-Ereignisse bearbeiten") }
@@ -699,14 +717,28 @@ private const val FORECAST_VISIBLE_MS = 17L * 60_000L
  * liegen (minuetliche Abrufe neben 15-min-Punkten aus dem Server-Verlauf).
  */
 @Composable
-private fun StatsRow(readings: List<GlucoseReading>, settings: Settings) {
+private fun StatsRow(
+    readings: List<GlucoseReading>,
+    settings: Settings,
+    onOpenAnalytics: (() -> Unit)? = null
+) {
     // Nur neu rechnen, wenn sich Daten oder Zielbereich aendern (bei vielen Tagen zehntausende Werte).
     val stats = remember(readings, settings.target) { computeStats(readings, settings.target) } ?: return
-    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
-        Stat("Im Ziel", "${stats.inRangePct} %")
-        Stat("Ø", formatGlucose(stats.avg, settings.unit))
-        Stat("Min", formatGlucose(stats.min, settings.unit))
-        Stat("Max", formatGlucose(stats.max, settings.unit))
+    val rowMod = Modifier.fillMaxWidth().let { if (onOpenAnalytics != null) it.clickable(onClick = onOpenAnalytics) else it }
+    Column(rowMod, horizontalAlignment = Alignment.CenterHorizontally) {
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+            Stat("Im Ziel", "${stats.inRangePct} %")
+            Stat("Ø", formatGlucose(stats.avg, settings.unit))
+            Stat("Min", formatGlucose(stats.min, settings.unit))
+            Stat("Max", formatGlucose(stats.max, settings.unit))
+        }
+        if (onOpenAnalytics != null) {
+            Text(
+                "Auswertung & AGP öffnen ›",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.primary
+            )
+        }
     }
 }
 
@@ -909,7 +941,7 @@ private fun GlucoseChart(
 
     Column(modifier) {
         Canvas(
-            modifier = Modifier.fillMaxWidth().weight(1f).pointerInput(Unit) {
+            modifier = Modifier.fillMaxWidth().height(228.dp).pointerInput(Unit) {
                 val slop = viewConfiguration.touchSlop
                 val longPressTimeout = viewConfiguration.longPressTimeoutMillis
                 val cursorDismissRadius = 20.dp.toPx()
@@ -1577,13 +1609,13 @@ private fun GlucoseChart(
             }, contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 12.dp, vertical = 6.dp)) { Text("+") }
             OutlinedButton(onClick = {
                 scale = 1f; offsetX = 0f; cursorIndex = null
-                if (isLive) yLocked = false
+                yLocked = false
                 onJumpToLive()
             }, contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 12.dp, vertical = 6.dp)) {
                 Text(if (isLive) "Reset" else "Jetzt")
             }
             Text(
-                "${"%.1f".format(scale)}× · Wischen = Zeit · Tipp = Cursor",
+                "${"%.1f".format(scale)}× · Wischen = Zeit · Tipp/Halten = Cursor",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 2,
@@ -1598,7 +1630,11 @@ private fun GlucoseChart(
                 shape = RoundedCornerShape(10.dp),
                 color = if (yLocked) accent.copy(alpha = 0.18f) else Color.Transparent,
                 contentColor = if (yLocked) accent else MaterialTheme.colorScheme.onSurfaceVariant,
-                border = BorderStroke(1.dp, if (yLocked) accent else MaterialTheme.colorScheme.outline)
+                border = BorderStroke(1.dp, if (yLocked) accent else MaterialTheme.colorScheme.outline),
+                modifier = Modifier.semantics {
+                    contentDescription =
+                        if (yLocked) "Y-Achse entsperren" else "Y-Achse sperren"
+                }
             ) {
                 Row(
                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 7.dp),

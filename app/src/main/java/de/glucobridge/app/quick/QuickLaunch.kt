@@ -8,6 +8,7 @@ import android.content.pm.PackageManager
 import android.os.Build
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -22,10 +23,12 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import de.glucobridge.app.MainActivity
+import de.glucobridge.app.ui.journal.EntryIcon
 import de.glucobridge.domain.QuickLaunchAction
 
 const val EXTRA_QUICK_ACTION = "de.glucobridge.app.extra.QUICK_ACTION"
@@ -86,12 +89,12 @@ fun requestAssistantRoleIntent(context: Context): Intent? =
 @Composable
 fun QuickActionSheet(onSelect: (QuickLaunchAction) -> Unit, onDismiss: () -> Unit) {
     val actions = listOf(
-        QuickLaunchAction.PHOTO to "Teller oder Zutat direkt abfotografieren",
-        QuickLaunchAction.BARCODE to "Verpacktes Produkt scannen",
-        QuickLaunchAction.MEAL to "Neue Mahlzeit im Tagebuch öffnen",
-        QuickLaunchAction.FAVORITE to "Aus allen Favoriten, Gerichten & Lebensmitteln wählen",
-        QuickLaunchAction.BOLUS to "Korrektur- oder Einzelbolus eintragen",
-        QuickLaunchAction.BASAL to "Basaldosis eintragen"
+        Triple(QuickLaunchAction.PHOTO, 0, "Teller oder Zutat direkt abfotografieren"),
+        Triple(QuickLaunchAction.BARCODE, 2, "Verpacktes Produkt scannen"),
+        Triple(QuickLaunchAction.FAVORITE, 3, "Aus Favoriten, Gerichten & Lebensmitteln wählen"),
+        Triple(QuickLaunchAction.MEAL, 1, "Neue Mahlzeit im Tagebuch öffnen"),
+        Triple(QuickLaunchAction.BOLUS, 4, "Korrektur- oder Einzelbolus eintragen"),
+        Triple(QuickLaunchAction.BASAL, 5, "Basaldosis eintragen")
     )
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -99,16 +102,23 @@ fun QuickActionSheet(onSelect: (QuickLaunchAction) -> Unit, onDismiss: () -> Uni
     ) {
         Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text("Schnelleingabe", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
-            actions.forEachIndexed { idx, (action, hint) ->
+            actions.forEachIndexed { idx, (action, iconKind, hint) ->
                 if (idx > 0) HorizontalDivider()
                 Surface(
                     onClick = { onSelect(action) },
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Column(Modifier.padding(vertical = 8.dp, horizontal = 4.dp)) {
-                        Text(action.label, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.SemiBold)
-                        Text(hint, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Row(
+                        Modifier.padding(vertical = 8.dp, horizontal = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        EntryIcon(iconKind, 22.dp)
+                        Column(Modifier.weight(1f)) {
+                            Text(action.label, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.SemiBold)
+                            Text(hint, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
                     }
                 }
             }

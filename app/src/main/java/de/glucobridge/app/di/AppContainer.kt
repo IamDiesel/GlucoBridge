@@ -16,6 +16,9 @@ import de.glucobridge.data.repository.GlucoseRepositoryImpl
 import de.glucobridge.data.repository.SourceSelector
 import de.glucobridge.data.rest.LibreLinkUpRestSource
 import de.glucobridge.app.wear.WearSyncer
+import de.glucobridge.app.wear.WatchEntryBridge
+import de.glucobridge.app.widget.GlucoWidgetSyncer
+import de.glucobridge.app.alarm.BolusTimerManager
 import de.glucobridge.app.alarm.GlucoseAlerter
 import de.glucobridge.domain.GlucoseRepository
 
@@ -88,7 +91,19 @@ class AppContainer(context: Context) {
             as de.glucobridge.domain.DoseSuggester
     }.getOrNull()
     val wearSyncer = WearSyncer(context.applicationContext, glucoseRepository)
+    @Suppress("unused")
+    private val widgetSyncer = GlucoWidgetSyncer(context.applicationContext, glucoseRepository)
     val glucoseAlerter = GlucoseAlerter(context.applicationContext, glucoseRepository)
+    val bolusTimerManager = BolusTimerManager(context.applicationContext, journalRepository, glucoseRepository)
+    val watchEntryBridge = WatchEntryBridge(
+        context = context.applicationContext,
+        journalRepo = journalRepository,
+        glucoseRepo = glucoseRepository,
+        doseSuggester = doseSuggester,
+        blsStore = blsStore,
+        photoRecognizer = photoRecognizer,
+        bolusTimerManager = bolusTimerManager
+    )
 
     // --- Export (Teil 2) ---
     val exportSettingsStore = ExportSettingsStore(context.applicationContext)

@@ -6,13 +6,17 @@ import android.view.HapticFeedbackConstants
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.compose.setContent
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -71,6 +75,8 @@ class MainActivity : ComponentActivity(), DataClient.OnDataChangedListener {
     private var glucose by mutableStateOf<GlucoseData?>(null)
     // Letzter Alarm (warum die Uhr vibriert hat) + Hinweis, falls die Uhr ihn nicht anzeigen darf.
     private var alarm by mutableStateOf<WatchAlarm.Info?>(null)
+    private var bolusTimers by mutableStateOf<List<WatchTimerItem>>(emptyList())
+    private var nextBasal by mutableStateOf<WatchTimerItem?>(null)
     private var notificationsOff by mutableStateOf(false)
     // Aktuelle Zeit als Zustand: laesst "vor X min" und "veraltet" weiterlaufen, solange die App offen ist.
     private var nowMs by mutableStateOf(System.currentTimeMillis())
@@ -107,7 +113,28 @@ class MainActivity : ComponentActivity(), DataClient.OnDataChangedListener {
                 if (!moveTaskToBack(true)) finish()
             }
         })
-        setContent { WearApp(glucose, alarm, notificationsOff, nowMs) }
+        setContent {
+            WearApp(
+                data = glucose,
+                alarm = alarm,
+                timers = bolusTimers,
+                nextBasal = nextBasal,
+                notificationsOff = notificationsOff,
+                nowMs = nowMs,
+                onOpenTimer = { id ->
+                    startActivity(
+                        android.content.Intent(this@MainActivity, BolusTimerActivity::class.java)
+                            .putExtra(WatchBolusTimer.EXTRA_TIMER_ID, id)
+                    )
+                },
+                onOpenEntry = {
+                    startActivity(
+                        android.content.Intent(this@MainActivity, WatchEntryActivity::class.java)
+                            .putExtra(WatchEntryActivity.EXTRA_MODE, WatchEntryActivity.MODE_MENU)
+                    )
+                }
+            )
+        }
     }
 
     // In diesem App-Start schon erfragte Erlaubnisse - jede hoechstens einmal.
@@ -136,6 +163,8 @@ class MainActivity : ComponentActivity(), DataClient.OnDataChangedListener {
         tick.run()
         runCatching { ActivityMonitor.ensureRegistered(this) }
         alarm = runCatching { WatchAlarm.last(this) }.getOrNull()
+        bolusTimers = runCatching { WatchBolusTimer.loadTimers(this) }.getOrDefault(emptyList())
+        nextBasal = runCatching { WatchBolusTimer.loadNextBasal(this) }.getOrNull()
         notificationsOff = runCatching {
             !getSystemService(android.app.NotificationManager::class.java).areNotificationsEnabled()
         }.getOrDefault(false)
@@ -143,7 +172,18 @@ class MainActivity : ComponentActivity(), DataClient.OnDataChangedListener {
         dc.addListener(this)
         dc.dataItems.addOnSuccessListener { buffer ->
             for (item in buffer) {
-                if (item.uri.path == PATH) onData(DataMapItem.fromDataItem(item).dataMap)
+                when (item.uri.path) {
+                    PATH -> onData(DataMapItem.fromDataItem(item).dataMap)
+                    WatchBolusTimer.PATH_TIMERS -> {
+                        val dm = DataMapItem.fromDataItem(item).dataMap
+                        WatchBolusTimer.saveTimers(this, dm)
+                        bolusTimers = WatchBolusTimer.loadTimers(this)
+                        nextBasal = WatchBolusTimer.loadNextBasal(this)
+                    }
+                    WatchEntryStore.PATH_CATALOG -> {
+                        WatchEntryStore.saveCatalog(this, DataMapItem.fromDataItem(item).dataMap)
+                    }
+                }
             }
             buffer.release()
         }
@@ -159,8 +199,17 @@ class MainActivity : ComponentActivity(), DataClient.OnDataChangedListener {
 
     override fun onDataChanged(events: DataEventBuffer) {
         for (e in events) {
-            if (e.type == DataEvent.TYPE_CHANGED && e.dataItem.uri.path == PATH) {
-                onData(DataMapItem.fromDataItem(e.dataItem).dataMap)
+            if (e.type != DataEvent.TYPE_CHANGED) continue
+            when (e.dataItem.uri.path) {
+                PATH -> onData(DataMapItem.fromDataItem(e.dataItem).dataMap)
+                WatchBolusTimer.PATH_TIMERS -> {
+                    WatchBolusTimer.saveTimers(this, DataMapItem.fromDataItem(e.dataItem).dataMap)
+                    bolusTimers = WatchBolusTimer.loadTimers(this)
+                    nextBasal = WatchBolusTimer.loadNextBasal(this)
+                }
+                WatchEntryStore.PATH_CATALOG -> {
+                    WatchEntryStore.saveCatalog(this, DataMapItem.fromDataItem(e.dataItem).dataMap)
+                }
             }
         }
     }
@@ -231,8 +280,12 @@ private fun lastHours(ts: LongArray, values: IntArray, hours: Int): Pair<LongArr
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
 private fun WearApp(
-    data: GlucoseData?, alarm: WatchAlarm.Info? = null, notificationsOff: Boolean = false,
-    nowMs: Long = System.currentTimeMillis()
+    data: GlucoseData?, alarm: WatchAlarm.Info? = null, timers: List<WatchTimerItem> = emptyList(),
+    nextBasal: WatchTimerItem? = null,
+    notificationsOff: Boolean = false,
+    nowMs: Long = System.currentTimeMillis(),
+    onOpenTimer: (String) -> Unit = {},
+    onOpenEntry: () -> Unit = {}
 ) {
     // Angezeigter Zeitraum (Tipp auf die Zeile unter der Kurve schaltet um) und Cursor.
     var rangeHours by remember { mutableStateOf(6) }
@@ -326,13 +379,27 @@ private fun WearApp(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp)
                     ) {
-                        Text(
-                            text = if (stale) formatVal(data.value, data.unit)
-                            else "${formatVal(data.value, data.unit)} ${arrow(data.trend)}",
-                            color = valueColor,
-                            fontSize = if (hasHistory) 38.sp else 44.sp,
-                            fontWeight = FontWeight.Bold
-                        )
+                        Box(Modifier.fillMaxWidth()) {
+                            Text(
+                                text = if (stale) formatVal(data.value, data.unit)
+                                else "${formatVal(data.value, data.unit)} ${arrow(data.trend)}",
+                                color = valueColor,
+                                fontSize = if (hasHistory) 38.sp else 44.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.align(Alignment.Center)
+                            )
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .align(Alignment.CenterEnd)
+                                    .size(40.dp)
+                                    .background(Color(0xFF1E3A5F), CircleShape)
+                                    .border(BorderStroke(1.2.dp, Color(0xFF64B5F6)), CircleShape)
+                                    .clickable(onClick = onOpenEntry)
+                            ) {
+                                Text("+", color = Color.White, fontSize = 22.sp, fontWeight = FontWeight.Bold)
+                            }
+                        }
                         Text(
                             text = if (stale) "veraltet · ${age(data.ts, nowMs)}" else "${unitLabel(data.unit)} · ${age(data.ts, nowMs)}",
                             color = if (stale) Color(0xFFFFCA28) else Color.White,
@@ -362,6 +429,35 @@ private fun WearApp(
                                 text = "Alarm ${hhmm(alarm.at)} · $what",
                                 color = if (alarm.isLow) Color(0xFFEF5350) else Color(0xFFFFCA28),
                                 fontSize = 12.sp
+                            )
+                        }
+                        val nextTimer = timers.firstOrNull() ?: nextBasal
+                        if (nextTimer != null) {
+                            val remMin = ((nextTimer.plannedTime - nowMs) / 60_000L).toInt()
+                            val due = remMin <= 0
+                            val remText = when {
+                                remMin >= 60 -> "${remMin / 60} h ${remMin % 60} min"
+                                else -> "$remMin min"
+                            }
+                            val timerLabel = when (nextTimer.kind) {
+                                "SEA_EAT" -> if (due) "⏱ Jetzt essen!" else "⏱ Essen in $remText"
+                                "BASAL" -> {
+                                    val uStr = if (nextTimer.units % 1.0 == 0.0) String.format("%.0f", nextTimer.units) else String.format("%.1f", nextTimer.units)
+                                    if (due) "🕒 Basal $uStr IE fällig!" else "🕒 Basal $uStr IE (${hhmm(nextTimer.plannedTime)})"
+                                }
+                                else -> {
+                                    val uStr = if (nextTimer.units % 1.0 == 0.0) String.format("%.0f", nextTimer.units) else String.format("%.1f", nextTimer.units)
+                                    if (due) "💉 $uStr IE fällig!" else "💉 $uStr IE in $remText"
+                                }
+                            }
+                            Text(
+                                text = timerLabel,
+                                color = if (due) Color(0xFFFFCA28) else Color(0xFF8AB4F8),
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium,
+                                modifier = Modifier
+                                    .clickable { onOpenTimer(nextTimer.id) }
+                                    .padding(horizontal = 8.dp, vertical = 1.dp)
                             )
                         }
                         if (notificationsOff) {

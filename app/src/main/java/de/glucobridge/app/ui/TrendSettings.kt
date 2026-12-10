@@ -1,5 +1,6 @@
 package de.glucobridge.app.ui
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -26,6 +27,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import de.glucobridge.core.model.GlucoseUnit
 import de.glucobridge.domain.ExtremeMode
 import de.glucobridge.domain.TrendConfig
 import de.glucobridge.domain.TrendModelStatus
@@ -40,8 +42,10 @@ import kotlin.math.roundToInt
 @Composable
 internal fun TrendTab(vm: GlucoseViewModel, modifier: Modifier = Modifier) {
     val settings by vm.settings.collectAsStateWithLifecycle()
+    val unit = settings.unit
     val th = TrendConfig.thresholds(settings)
     var advanced by rememberSaveable { mutableStateOf(settings.trendSensitivity == TrendSensitivity.CUSTOM) }
+    var showDiagnostics by rememberSaveable { mutableStateOf(false) }
     val muted = MaterialTheme.colorScheme.onSurfaceVariant
     val small = MaterialTheme.typography.bodySmall
 
@@ -121,13 +125,13 @@ internal fun TrendTab(vm: GlucoseViewModel, modifier: Modifier = Modifier) {
                 Spacer(Modifier.height(8.dp))
             }
             Text(
-                "Steigt: ↗ ab ${num(th.riseSlight)}, ↑ ab ${num(th.riseStrong)} mg/dL pro Minute " +
-                    "(etwa ${per15(th.riseSlight)} bzw. ${per15(th.riseStrong)} in 15 min)",
+                "Steigt: ↗ ab ${formatRate(th.riseSlight, unit)}, ↑ ab ${formatRate(th.riseStrong, unit)} ${unitLabel(unit)}/min " +
+                    "(etwa ${per15(th.riseSlight, unit)} bzw. ${per15(th.riseStrong, unit)} ${unitLabel(unit)} in 15 min)",
                 style = MaterialTheme.typography.bodyMedium
             )
             Text(
-                "Fällt: ↘ ab ${num(th.fallSlight)}, ↓ ab ${num(th.fallStrong)} mg/dL pro Minute " +
-                    "(etwa ${per15(th.fallSlight)} bzw. ${per15(th.fallStrong)} in 15 min)",
+                "Fällt: ↘ ab ${formatRate(th.fallSlight, unit)}, ↓ ab ${formatRate(th.fallStrong, unit)} ${unitLabel(unit)}/min " +
+                    "(etwa ${per15(th.fallSlight, unit)} bzw. ${per15(th.fallStrong, unit)} ${unitLabel(unit)} in 15 min)",
                 style = MaterialTheme.typography.bodyMedium
             )
             TextButton(onClick = { advanced = !advanced }) {
@@ -169,8 +173,7 @@ internal fun TrendTab(vm: GlucoseViewModel, modifier: Modifier = Modifier) {
                 style = small, color = muted
             )
             Text(
-                "Für Abruf und Push gilt unabhängig davon ein festes Tempo von ${num(TrendConfig.QUICK_RATE)} mg/dL " +
-                    "pro Minute als „schneller Trend“.",
+                "Für Abruf und Push gilt unabhängig davon ein festes Tempo von ${formatRate(TrendConfig.QUICK_RATE, unit)} ${unitLabel(unit)}/min als „schneller Trend“.",
                 style = small, color = muted
             )
             Spacer(Modifier.height(24.dp))
@@ -196,19 +199,24 @@ internal fun TrendTab(vm: GlucoseViewModel, modifier: Modifier = Modifier) {
                 verticalArrangement = Arrangement.spacedBy(2.dp)
             ) {
                 de.glucobridge.domain.ForecastAlgorithm.entries.forEach { algo ->
+                    val algoLabel = when (algo) {
+                        de.glucobridge.domain.ForecastAlgorithm.HYBRID -> "Standard (bewährt)"
+                        de.glucobridge.domain.ForecastAlgorithm.IMM_SLDS -> "Phasen-Modell (Zustand & Trendwechsel)"
+                        de.glucobridge.domain.ForecastAlgorithm.ENSEMBLE -> "Kombiniert (Empfohlen)"
+                    }
                     FilterChip(
                         selected = settings.forecastAlgorithm == algo,
                         onClick = { vm.updateSettings { it.copy(forecastAlgorithm = algo) } },
-                        label = { Text(algo.label) }
+                        label = { Text(algoLabel) }
                     )
                 }
                 val algoDesc = when (settings.forecastAlgorithm) {
                     de.glucobridge.domain.ForecastAlgorithm.HYBRID ->
-                        "2-Stufen-Ridge-Regression plus Kontext-k-NN aus den letzten 90 Tagen (bewährt, sehr präzise für 5–15 min)."
+                        "Nutzt ähnliche Verläufe der letzten 90 Tage und Kontextwerte – besonders ruhig und verlässlich im Kurzbereich (5–15 min)."
                     de.glucobridge.domain.ForecastAlgorithm.IMM_SLDS ->
-                        "Probabilistisches 5-Regime-Zustandsraummodell (Kalman / Switching LMS) für Mahlzeit, Insulin, Sport & Sensor-Artefakte inkl. 60-min-Ausblick."
+                        "Erkennt laufende Stoffwechselphasen (Mahlzeit, Insulinwirkung, Bewegung, ruhiger Verlauf) und liefert einen stabilen 60-min-Ausblick."
                     de.glucobridge.domain.ForecastAlgorithm.ENSEMBLE ->
-                        "Kombiniert statistisches Hybrid-Modell mit dem physikalischen IMM-Zustandsraumfilter und zeigt Stoffwechsel-Regime + 60-min-Ausblick."
+                        "Verbindet die Lernwerte deiner letzten 90 Tage mit dem Phasen-Modell samt Regime-Anzeige und 60-min-Ausblick."
                 }
                 Text(
                     algoDesc,
@@ -321,7 +329,7 @@ internal fun TrendTab(vm: GlucoseViewModel, modifier: Modifier = Modifier) {
                     )
                 } else {
                     Text(
-                        "Tempo: ${num(settings.extremeManualRate.toDouble())} mg/dL pro Minute",
+                        "Tempo: ${formatRate(settings.extremeManualRate.toDouble(), unit)} ${unitLabel(unit)}/min",
                         style = MaterialTheme.typography.bodyLarge
                     )
                     Slider(
@@ -342,7 +350,7 @@ internal fun TrendTab(vm: GlucoseViewModel, modifier: Modifier = Modifier) {
                         else -> "Startwert, noch zu wenig eigene Daten"
                     }
                     Text(
-                        "Aktuell: ${d[0]} / ${d[1]} / ${d[2]} mg/dL nach 5 / 10 / 15 Minuten ($origin).",
+                        "Aktuell: ${formatGlucose(d[0], unit)} / ${formatGlucose(d[1], unit)} / ${formatGlucose(d[2], unit)} ${unitLabel(unit)} nach 5 / 10 / 15 Minuten ($origin).",
                         style = MaterialTheme.typography.bodyMedium
                     )
                 }
@@ -352,8 +360,13 @@ internal fun TrendTab(vm: GlucoseViewModel, modifier: Modifier = Modifier) {
                 )
             }
         }
-        Spacer(Modifier.height(24.dp))
-        SensorTrendSection(vm)
+        Spacer(Modifier.height(20.dp))
+        TextButton(onClick = { showDiagnostics = !showDiagnostics }) {
+            Text(if (showDiagnostics) "Erweitert / Sensor-Pfeil-Diagnose ausblenden ▴" else "Erweitert: Diagnose für Sensor-Pfeil anzeigen ▾")
+        }
+        if (showDiagnostics) {
+            SensorTrendSection(vm)
+        }
         Spacer(Modifier.height(16.dp))
     }
 }
@@ -381,7 +394,11 @@ private fun round1(x: Float): Double = (x * 10f).roundToInt() / 10.0
 /** Zahl ohne ueberfluessige Nullen: 2 statt 2,00; 0,56 bleibt. */
 private fun num(x: Double): String = String.format("%.2f", x).trimEnd('0').trimEnd(',', '.')
 
-private fun per15(ratePerMin: Double): String = (ratePerMin * 15).roundToInt().toString()
+private fun formatRate(rateMgDlPerMin: Double, unit: GlucoseUnit): String =
+    if (unit == GlucoseUnit.MMOL_L) num(rateMgDlPerMin / MG_DL_PER_MMOL_L) else num(rateMgDlPerMin)
+
+private fun per15(ratePerMin: Double, unit: GlucoseUnit): String =
+    if (unit == GlucoseUnit.MMOL_L) num(ratePerMin * 15.0 / MG_DL_PER_MMOL_L) else (ratePerMin * 15).roundToInt().toString()
 
 private fun perDay(x: Double): String = when {
     x >= 1.5 -> "${x.roundToInt()}-mal am Tag"

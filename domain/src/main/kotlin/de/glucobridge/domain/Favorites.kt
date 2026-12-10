@@ -48,7 +48,8 @@ data class CatalogEntry(
     val uses: Int,
     val lastUsed: Long,
     val templateId: String = "",
-    val potTemplate: MealTemplate? = null
+    val potTemplate: MealTemplate? = null,
+    val photo: String = ""
 )
 
 /** Ein gespeichertes Gericht, das dem aehnelt, was in der Liste steht: [common] von [of] Positionen gleich, [missing] fehlt in der Liste. */
@@ -146,7 +147,8 @@ object Favorites {
                         uses = t.uses,
                         lastUsed = t.lastUsed,
                         templateId = t.id,
-                        potTemplate = pot
+                        potTemplate = pot,
+                        photo = t.photo
                     )
                 )
             }
@@ -174,7 +176,8 @@ object Favorites {
                         tags = f.tags,
                         favorite = f.favorite,
                         uses = f.uses,
-                        lastUsed = f.lastUsed
+                        lastUsed = f.lastUsed,
+                        photo = f.photo
                     )
                 )
             }
@@ -205,7 +208,8 @@ object Favorites {
                         favorite = false,
                         uses = group.size,
                         lastUsed = last.time,
-                        templateId = last.templateId
+                        templateId = last.templateId,
+                        photo = last.photo.substringBefore(',').trim()
                     )
                 )
             }

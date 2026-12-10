@@ -130,7 +130,11 @@ internal fun PhotoBar(
 
 /** Vorschau und Aktionen zu bereits vorhandenen Mahlzeit-Fotos (z. B. im Mahlzeit-Blatt). */
 @Composable
-internal fun MealPhotoPreview(vm: JournalViewModel, mealId: String) {
+internal fun MealPhotoPreview(
+    vm: JournalViewModel,
+    mealId: String,
+    onAddCamera: (() -> Unit)? = null
+) {
     val ui by vm.photoUi.collectAsStateWithLifecycle()
     val photoVersion by vm.photoVersion.collectAsStateWithLifecycle()
     var zoomFile by remember { mutableStateOf<String?>(null) }
@@ -149,6 +153,7 @@ internal fun MealPhotoPreview(vm: JournalViewModel, mealId: String) {
         busy = busy,
         canAddMore = pictures.size < MealPhotos.MAX_PHOTOS,
         onZoom = { zoomFile = it },
+        onAddCamera = onAddCamera,
         onAddGallery = { gallery.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }
     )
     PhotoStatusFeedback(ui, mealId, null, vm)
@@ -163,6 +168,7 @@ private fun PhotoGalleryStrip(
     busy: Boolean,
     canAddMore: Boolean,
     onZoom: (String) -> Unit,
+    onAddCamera: (() -> Unit)? = null,
     onAddGallery: () -> Unit
 ) {
     Column(Modifier.fillMaxWidth()) {
@@ -205,8 +211,11 @@ private fun PhotoGalleryStrip(
             }
         }
         Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            if (canAddMore && onAddCamera != null) {
+                TextButton(enabled = !busy, onClick = onAddCamera) { Text("+ Kamera") }
+            }
             if (canAddMore) {
-                TextButton(enabled = !busy, onClick = onAddGallery) { Text("+ Foto aus Galerie") }
+                TextButton(enabled = !busy, onClick = onAddGallery) { Text("+ Galerie") }
             }
             if (pictures.size > 1) {
                 TextButton(enabled = !busy, onClick = { vm.deletePhoto(mealId) }) { Text("Alle Fotos löschen") }

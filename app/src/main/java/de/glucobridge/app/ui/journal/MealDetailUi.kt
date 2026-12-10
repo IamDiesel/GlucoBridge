@@ -1,6 +1,10 @@
 package de.glucobridge.app.ui.journal
 
 import android.graphics.Paint
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
@@ -25,6 +29,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -41,6 +46,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -77,16 +83,20 @@ import de.glucobridge.app.ui.zoneColor
 import de.glucobridge.core.model.GlucoseUnit
 import de.glucobridge.core.model.Zone
 import de.glucobridge.domain.AbsorptionSpeed
+import de.glucobridge.domain.BolusSplitSpec
 import de.glucobridge.domain.Journal
 import de.glucobridge.domain.Meal
 import de.glucobridge.domain.MealAnalysis
 import de.glucobridge.domain.MealDetailReport
 import de.glucobridge.domain.MealTimelineMarker
+import de.glucobridge.domain.TimingAssessment
+import de.glucobridge.domain.TimingVerdict
 import de.glucobridge.domain.TimelineMarkerKind
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.roundToInt
+import kotlinx.coroutines.launch
 
 /**
  * Detailauswertung einer einzelnen Mahlzeit (Verlauf -45..+360 min, SEA, Resorptionstempo / Quasi-GI,
@@ -100,6 +110,7 @@ internal fun MealDetailSheet(
     meal: Meal,
     onEdit: (Editing) -> Unit,
     onRepeat: (Meal) -> Unit,
+    onOpenMeal: ((Meal) -> Unit)? = null,
     onDismiss: () -> Unit
 ) {
     val glucoseSettings by vm.glucoseSettings.collectAsStateWithLifecycle()
@@ -117,6 +128,26 @@ internal fun MealDetailSheet(
     var showComparison by remember { mutableStateOf(true) }
     var zoomFile by remember { mutableStateOf<String?>(null) }
     var chartSelection by remember(meal.id) { mutableStateOf<MealChartSelection?>(null) }
+    var pendingCaptureFile by remember { mutableStateOf<String?>(null) }
+    var confirmDeleteMeal by remember(meal.id) { mutableStateOf(false) }
+    var confirmDeletePhoto by remember { mutableStateOf<String?>(null) }
+    val scope = rememberCoroutineScope()
+
+    val cameraLauncher = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { ok ->
+        val file = pendingCaptureFile
+        pendingCaptureFile = null
+        if (ok && file != null) {
+            vm.updateMealPhotos(meal.id)
+        }
+    }
+    val galleryLauncher = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri: Uri? ->
+        if (uri != null) {
+            scope.launch {
+                val imported = vm.importEntityPhoto(meal.id, uri, append = true)
+                if (imported != null) vm.updateMealPhotos(meal.id)
+            }
+        }
+    }
 
     val primaryDose = remember(meal.id, journal.doses) {
         MealAnalysis.dosesForMeal(meal, journal.doses).minByOrNull { abs(it.time - meal.time) }
@@ -143,6 +174,21 @@ internal fun MealDetailSheet(
                 TextButton(onClick = onDismiss) { Text("✕") }
             }
             Spacer(Modifier.height(4.dp))
+            Row(
+                Modifier.fillMaxWidth().padding(bottom = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedButton(onClick = { onEdit(Editing.MealEdit(meal, primaryDose, false)) }) {
+                    Text("Bearbeiten")
+                }
+                OutlinedButton(onClick = { onRepeat(meal) }) {
+                    Text("Nochmal")
+                }
+                Spacer(Modifier.weight(1f))
+                TextButton(onClick = { confirmDeleteMeal = true }) {
+                    Text("Löschen", color = MaterialTheme.colorScheme.error)
+                }
+            }
             HorizontalDivider()
 
             val scrollBlocker = rememberSheetScrollBlocker()
@@ -153,17 +199,6 @@ internal fun MealDetailSheet(
                     .nestedScroll(scrollBlocker)
                     .verticalScroll(rememberScrollState())
             ) {
-                Row(
-                    Modifier.fillMaxWidth().padding(top = 4.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    OutlinedButton(onClick = { onEdit(Editing.MealEdit(meal, primaryDose, false)) }) {
-                        Text("Bearbeiten")
-                    }
-                    OutlinedButton(onClick = { onRepeat(meal) }) {
-                        Text("Nochmal")
-                    }
-                }
 
                 val report = reportState
                 if (report == null) {
@@ -272,6 +307,16 @@ internal fun MealDetailSheet(
                                 color = if (isExtraMeal || isSelected) MaterialTheme.colorScheme.onSurface else muted,
                                 modifier = Modifier.weight(1f)
                             )
+                            val followUpMeal = if (isExtraMeal && onOpenMeal != null) {
+                                val targetMs = meal.time + mk.minuteOffset * 60_000L
+                                journal.meals.filter { it.id != meal.id }.minByOrNull { abs(it.time - targetMs) }
+                                    ?.takeIf { abs(it.time - targetMs) <= 120_000L }
+                            } else null
+                            if (followUpMeal != null) {
+                                TextButton(onClick = { onOpenMeal?.invoke(followUpMeal) }) {
+                                    Text("Öffnen ›")
+                                }
+                            }
                         }
                     }
                 }
@@ -279,6 +324,10 @@ internal fun MealDetailSheet(
 
             Spacer(Modifier.height(12.dp))
             AbsorptionAnalysisCard(report, unit)
+            report.timingAssessment?.let { ta ->
+                Spacer(Modifier.height(8.dp))
+                BolusTimingCard(ta, report)
+            }
 
             SectionTitle("Keywerte")
             KeyMetricsGrid(report, unit)
@@ -324,26 +373,14 @@ internal fun MealDetailSheet(
                 HorizontalDivider()
             }
 
+            SectionTitle("Fotos (${pictures.size})")
             if (pictures.isNotEmpty()) {
-                SectionTitle("Fotos (${pictures.size})")
-                if (pictures.size == 1) {
-                    val (fileName, bmp) = pictures.first()
-                    Image(
-                        bitmap = bmp.asImageBitmap(),
-                        contentDescription = "Foto der Mahlzeit",
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(180.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .clickable { zoomFile = fileName }
-                    )
-                } else {
-                    Row(
-                        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        pictures.forEachIndexed { i, (fileName, bmp) ->
+                Row(
+                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    pictures.forEachIndexed { i, (fileName, bmp) ->
+                        Box(Modifier.size(120.dp)) {
                             Image(
                                 bitmap = bmp.asImageBitmap(),
                                 contentDescription = "Foto ${i + 1} der Mahlzeit",
@@ -353,10 +390,38 @@ internal fun MealDetailSheet(
                                     .clip(RoundedCornerShape(12.dp))
                                     .clickable { zoomFile = fileName }
                             )
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.85f),
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .padding(4.dp)
+                                    .clickable { confirmDeletePhoto = fileName }
+                            ) {
+                                Text(
+                                    "✕",
+                                    style = small,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                )
+                            }
                         }
                     }
                 }
                 Text("Antippen zum Vergrößern", style = small, color = muted, modifier = Modifier.padding(top = 4.dp))
+            } else {
+                Text("Noch kein Foto gespeichert.", style = small, color = muted)
+            }
+            Spacer(Modifier.height(6.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(onClick = {
+                    val (uri, file) = vm.photos.prepareCaptureFile(meal.id, append = true)
+                    pendingCaptureFile = file
+                    cameraLauncher.launch(uri)
+                }) { Text("+ Foto (Kamera)") }
+                OutlinedButton(onClick = {
+                    galleryLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                }) { Text("+ Galerie") }
             }
 
             Spacer(Modifier.height(28.dp))
@@ -366,6 +431,36 @@ internal fun MealDetailSheet(
 
     zoomFile?.let { fileName ->
         PhotoLightboxDialog(vm, fileName) { zoomFile = null }
+    }
+    if (confirmDeleteMeal) {
+        AlertDialog(
+            onDismissRequest = { confirmDeleteMeal = false },
+            title = { Text("Mahlzeit löschen?") },
+            text = { Text("„${mealTitle(meal)}“ (${num(meal.carbs)} g KH) und verknüpften Bolus endgültig entfernen?") },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmDeleteMeal = false
+                    vm.deleteMeal(meal.id, primaryDose?.id)
+                    onDismiss()
+                }) { Text("Löschen", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = { TextButton(onClick = { confirmDeleteMeal = false }) { Text("Abbrechen") } }
+        )
+    }
+    confirmDeletePhoto?.let { fileName ->
+        AlertDialog(
+            onDismissRequest = { confirmDeletePhoto = null },
+            title = { Text("Foto entfernen?") },
+            text = { Text("Dieses Foto der Mahlzeit endgültig löschen?") },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmDeletePhoto = null
+                    vm.deleteEntityPhoto(fileName)
+                    vm.updateMealPhotos(meal.id)
+                }) { Text("Löschen", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = { TextButton(onClick = { confirmDeletePhoto = null }) { Text("Abbrechen") } }
+        )
     }
 }
 
@@ -1644,7 +1739,10 @@ private fun KeyMetricsGrid(report: MealDetailReport, unit: GlucoseUnit) {
     ).joinToString(" · ").ifEmpty { "—" }
 
     val bolusTxt = if (report.totalBolus > 0.0) {
-        "${num(report.totalBolus)} IE" + (calc?.let { " (Vorschlag ${num(it)})" } ?: "")
+        val parts = if (report.doses.size >= 2) {
+            " (" + report.doses.joinToString(" + ") { num(it.units) } + " IE)"
+        } else ""
+        "${num(report.totalBolus)} IE$parts" + (calc?.let { " · Vorschlag ${num(it)}" } ?: "")
     } else "ohne Bolus"
 
     val basalTxt = report.recentBasal24h?.let { b ->
@@ -1717,6 +1815,59 @@ private fun NutritionSummaryBlock(report: MealDetailReport) {
         pills.forEach { p ->
             Surface(color = MaterialTheme.colorScheme.surfaceVariant, shape = RoundedCornerShape(8.dp)) {
                 Text(p, style = MaterialTheme.typography.labelMedium, modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp))
+            }
+        }
+    }
+}
+
+@Composable
+private fun BolusTimingCard(assessment: TimingAssessment, report: MealDetailReport) {
+    val muted = MaterialTheme.colorScheme.onSurfaceVariant
+    val small = MaterialTheme.typography.bodySmall
+    val badgeColor = when (assessment.verdict) {
+        TimingVerdict.ON_TARGET -> zoneColor(Zone.IN_RANGE)
+        TimingVerdict.SEA_TOO_SHORT, TimingVerdict.LATE_RISE_NEEDS_SPLIT -> zoneColor(Zone.HIGH)
+        TimingVerdict.SEA_TOO_LONG_OR_FIRST_TOO_BIG, TimingVerdict.CHECK_TOTAL_DOSE -> MaterialTheme.colorScheme.error
+        TimingVerdict.PENDING, TimingVerdict.DISTURBED -> muted
+    }
+    val seaLabel = assessment.seaMin?.let { sea ->
+        when {
+            sea > 0 -> "SEA $sea min"
+            sea == 0 -> "SEA 0 min"
+            else -> "${-sea} min danach"
+        }
+    }
+    val splitLabel = assessment.split?.let { s ->
+        val amounts = if (report.doses.size >= 2) report.doses.joinToString(" + ") { "${num(it.units)} IE" } else ""
+        "Split ${BolusSplitSpec.humanLabel(s.toSpec())}" + (if (amounts.isNotEmpty()) " ($amounts)" else "")
+    }
+    val timingMeta = listOfNotNull(seaLabel, splitLabel).joinToString(" · ")
+
+    Surface(color = MaterialTheme.colorScheme.surfaceVariant, shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    "Bolus-Timing & Split-Bewertung",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.weight(1f)
+                )
+                Text(
+                    assessment.verdict.label,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = badgeColor,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+            if (timingMeta.isNotEmpty()) {
+                Text(timingMeta, style = small, color = MaterialTheme.colorScheme.primary)
+            }
+            Text(assessment.headline, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+            if (assessment.detail.isNotBlank()) {
+                Text(assessment.detail, style = small, color = muted)
+            }
+            assessment.suggestion?.let { tip ->
+                Text("Tipp: $tip", style = small, color = MaterialTheme.colorScheme.onSurface)
             }
         }
     }
