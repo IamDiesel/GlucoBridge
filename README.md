@@ -1,6 +1,10 @@
 # GlucoBridge
 
-Schlanke **Android- & Wear-OS-App**, die den **eigenen** Glukosewert anzeigt und auf die Pixel Watch bringt.
+**Android-, Wear-OS- und Android-Auto-App** rund um den **eigenen** Glukosewert: Anzeige, Vorschau und
+Alarme, ein Tagebuch für Mahlzeiten, Insulin und Bewegung, Auswertung und Export.
+
+*In English: an Android, Wear OS and Android Auto app built around my own CGM data, with forecast, alarms,
+a meal and insulin diary, analytics and export. Private research project, not a medical device.*
 
 > Forschungs- & Lernprojekt zu Interoperabilität und Kryptographie. **Kein Medizinprodukt.**
 > Nutzung nur mit **eigenen** Daten. Weder dieses Repo noch der Forschungsbericht liefern eine
@@ -17,6 +21,11 @@ Als reiner **Cloud-Follower** greift die App **weder den Sensor noch die Origina
 klinische LibreLinkUp-/LibreView-Fluss (z. B. für die behandelnde Ärztin/den Arzt) bleibt intakt.
 Genau diese Lücke — Interoperabilität **ohne** Entkopplung von der offiziellen App — schließt das Projekt.
 
+GlucoBridge begann als schlanke App, die den Wert auf die Uhr bringt. Sie ist mit dem eigenen Bedarf
+gewachsen: Andere Apps passten nicht oder sind kostenpflichtig, und dieselben Daten mussten in mehreren
+Apps von Hand gepflegt werden. Deshalb bündelt GlucoBridge heute Anzeige, Vorschau, Tagebuch und Auswertung
+an einer Stelle und gibt die Daten über offene Formate weiter.
+
 ## Hinweise (bitte lesen)
 
 - **Kein Medizinprodukt** — nicht für Diagnose, Therapie oder Dosierung. Maßgeblich sind das
@@ -25,15 +34,31 @@ Genau diese Lücke — Interoperabilität **ohne** Entkopplung von der offiziell
   kein Upload; keine Passwörter/Token in Logs).
 - **Keine herstellerspezifischen Artefakte im Repo** (git-ignoriert), **keine** Reproduktions-Anleitung.
 - **Der öffentliche Stand berechnet keine Insulindosen.** Das Tagebuch dokumentiert Mahlzeiten und
-  Insulin; eine Dosis-Rechnung ist hier nicht enthalten (nur eine leere Schnittstelle).
+  Insulin. Eine Dosis-Rechnung gibt es nur mit einem privaten Zusatzmodul, das nicht Teil dieses Repos ist
+  (siehe „Private Zusatzmodule"); hier liegt nur die Schnittstelle.
 - **Marken** gehören ihren Inhabern; keine Verbindung/Billigung. Nutzung „wie besehen" (as-is), auf eigenes Risiko.
+
+## Private Zusatzmodule
+
+Drei Teile liegen bewusst **nicht** im Repo. Sie sind git-ignoriert und werden nur eingebunden, wenn sie
+lokal vorhanden sind. Ohne sie baut und läuft die App unverändert.
+
+| Modul | Was es tut | Im öffentlichen Stand |
+|---|---|---|
+| `:data:source-ale` | Verschlüsselte Datenquelle (ALE) | Abruf über die offene REST-Quelle |
+| `:feature:dosing` | Zeigt beim Eintragen eine Rechnung nach den **eigenen** Vorgaben als Vorschlag an. Der Wert wird nie selbsttätig übernommen, sondern von Hand bestätigt oder geändert. | Nur die Schnittstelle `DoseSuggester`; die App zeigt den Hinweis, dass nichts berechnet wird |
+| `:feature:transfer` | Überträgt Tagebuch-Einträge nach Bestätigung in eine andere Glukose-App, damit sie nicht doppelt gepflegt werden müssen | Nur die Schnittstelle `JournalTransfer` und eine neutrale Karte im Tagebuch |
+
+Auch mit den Modulen gilt: kein Medizinprodukt, keine Therapieempfehlung. Ein Vorschlag ist eine
+Rechenhilfe nach selbst eingetragenen Werten und ersetzt weder das eigene Urteil noch ärztlichen Rat.
 
 ## Funktionen
 
 - Login (verschlüsselt & persistent), aktueller Wert + Trendpfeil + Zonenfarbe + Alter.
 - **Eigener Trendpfeil** aus den Live-Werten, Empfindlichkeit einstellbar (getrennt für Anstieg und Abfall).
-- **Vorschau für 5, 10 und 15 Minuten** als Fächer, gelernt aus dem eigenen gespeicherten Verlauf,
-  dazu eine **Extremlinie** bei fallendem Pfeil (siehe „Trend, Vorschau und Extremlinie").
+- **Vorschau** als Fächer, wählbar bis 15, 30 oder 60 Minuten, gelernt aus dem eigenen Verlauf und dem
+  Tagebuch (Mahlzeiten, Insulin, Bewegung), dazu eine **Extremlinie** bei fallendem Pfeil
+  (siehe „Trend, Vorschau und Extremlinie").
 - Interaktiver Verlaufsgraph (Cursor, Verschieben, Zoom, Grid, Zielband, mehrere Tage); im Hochformat
   zusätzlich ein eigener Vorschau-Ausschnitt mit beschrifteten Punkten.
 - Persistenter Verlauf (Room) mit einstellbarer Aufbewahrung und Löschknopf.
@@ -48,6 +73,18 @@ Genau diese Lücke — Interoperabilität **ohne** Entkopplung von der offiziell
 - Pixel Watch: App mit Verlaufskurve (Cursor per Tippen oder Krone, auch auf die Vorschau mit dezentem haptischen Tick auf Vorhersagewerten, Zeitraum
   6/3/1 h, Start- und Endzeit), Tile (Kachel) mit Mini-Kurve, Complication (Zifferblatt) – via
   Wearable Data Layer; Tile & Complication öffnen beim Antippen die Watch-App.
+- **Eintragen an der Uhr:** Mahlzeit, Kochen (Topf) und Bolus schrittweise an der Uhr, mit der Krone oder
+  per Sprache. Gesprochene Angaben werden mit Favoriten und der eigenen Lebensmittel-Datenbank abgeglichen;
+  bei Unklarheit fragt die Uhr nach (Favorit, Lebensmittel, Menge). Der Entwurf wird laufend mit dem Handy
+  abgeglichen und bleibt erhalten; Alarme erscheinen währenddessen als Banner, ohne die Eingabe abzubrechen.
+- **Erinnerungen für Insulin:** Spritz-Ess-Abstand, Split-Bolus (Teile mit Zeitversatz) und Basisinsulin auf
+  Handy und Uhr, wahlweise als Benachrichtigung oder Wecker. Vor einem Split-Teil prüft die App den aktuellen
+  Wert auf Plausibilität; bereits eingetragene Basal-Gaben werden erkannt.
+- **Android Auto:** Wert, Trend, Zielbereich, Vorschau und 3-Stunden-Kurve auf dem Auto-Display; Alarme als
+  Banner, dazu eine stille Statuskarte und optional eine Kachel neben der Navigation.
+- **Schnellzugriff am Handy:** Startbildschirm-Widget (optional mit 3-Stunden-Kurve), Kachel in den
+  Schnelleinstellungen, App-Shortcuts (Foto, Strichcode, Mahlzeit, Bolus) und eine Schnellaktion über die
+  Assistenten-Taste.
 - **Tagebuch** (eigener Bereich über die untere Leiste, getrennt vom Glukose-Teil): Mahlzeiten mit
   Positionen und Kohlenhydraten, Bolus und Basal eintragen;
   Start „Neu“ als der eine Einstieg zum Eintragen: vier Wege zur Mahlzeit (Foto, Gericht, Strichcode,
@@ -96,6 +133,10 @@ Genau diese Lücke — Interoperabilität **ohne** Entkopplung von der offiziell
     `Nur Rohgewicht merken` lassen sich mehrere parallel kochende Zutaten zwischenspeichern und auf „Neu“
     in der Karte „Rohgewicht gemerkt“ per „Fertigwiegen“ direkt in den Zustand „Gekocht“ übernehmen. Gespeicherte
     Garfaktoren und Gewichte sind jederzeit unter „Lebensmittel“ bearbeit- oder löschbar.
+  - **Topf-Teiler:** Ein ganzer Topf oder eine Auflaufform wird aus Einzelzutaten zusammengestellt und mit
+    dem fertigen Gesamtgewicht verknüpft; einzelne Portionen werden nach Gewicht oder Anteil berechnet.
+  - **Übertrag in eine andere Glukose-App** (nur mit dem privaten Zusatzmodul): offene Einträge werden aufgelistet
+    und erst nach Bestätigung übertragen.
   - Freie Notizen mit Zeit; Mahlzeiten und Insulin als Marken im Glukose-Diagramm (abschaltbar, auch am
     Cursor); Export von Tagebuch (CSV, Nightscout-Behandlungen als JSON) und Lebensmittel-Datenbank (CSV inkl.
     Garfaktoren und Nährwerten) sowie **Komplett-Backup aller Datenbanken als ZIP** (Lebensmittel inkl.
@@ -113,10 +154,10 @@ Genau diese Lücke — Interoperabilität **ohne** Entkopplung von der offiziell
     - **Bewegung / Sport:** Auswertung je Sportart (währenddessen & 6-h-Nachwirkung, mit und ohne aktiven Bolus).
     - **Ausnahmen:** Alkohol (inkl. Erkennung aus Lebensmitteln), Krankheit, Stress und Sensorwechsel im
       Vergleich zu ruhigen Tagen.
-- Versuch: Die Uhr meldet Zustand (ruhig / Training / schläft), Puls und Schritte ans Handy; der Reiter
-  „Uhr" schreibt mit, was wann ankommt. Daraus entstehen Bewegungs-Einträge im Tagebuch (Training, Schlaf,
-  zügiges Gehen aus dem Schrittzähler), sichtbar in der Tagesliste und als Balken im Glukose-Diagramm.
-  Vorschau und Alarme nutzen das noch nicht.
+- **Bewegung und Aktivität:** Die Uhr meldet Zustand (ruhig / Training / schläft), Puls und Schritte ans
+  Handy; zusätzlich lassen sich Training, Schlaf und Puls aus Health Connect lesen. Daraus entstehen
+  Bewegungs-Einträge im Tagebuch (Training, Schlaf, zügiges Gehen aus dem Schrittzähler), sichtbar in der
+  Tagesliste und als Balken im Glukose-Diagramm. Diese Daten fließen in die Vorschau und in die Auswertung ein.
 - Export der eigenen Werte: CSV, FHIR-JSON, Nightscout (Datei + Upload) und
   Health Connect (Google Health) — pro Ziel opt-in, Zeitraum frei wählbar.
 
@@ -130,12 +171,22 @@ Alles in diesem Abschnitt wird lokal auf dem Handy berechnet; die Uhr zeigt nur 
   fehlt er. Fünf Stufen; die Grenzen sind im Reiter „Trend" wählbar – einfach (vier Stufen plus
   „Abfälle früher anzeigen") oder erweitert (vier Grenzen einzeln). Alternativ lässt sich der Pfeil
   der Datenquelle anzeigen.
-- **Vorschau (Fächer):** Zur aktuellen Lage (Tempo, Glukose-Niveau, Tempoänderung, Abweichung des
-  letzten Werts, Tageszeit) sucht die App die ähnlichsten Situationen im eigenen Verlauf der letzten 90 Tage
-  und liest ab, wo der Wert damals 5, 10 und 15 Minuten später stand. Die Mitte ist der Median, die
-  Ränder umfassen 8 oder 9 von 10 Fällen. Solange zu wenig eigener Verlauf vorliegt (etwa eine
-  Woche), gelten feste Startwerte. Es gibt kein physiologisches Modell und keine Eingaben zu
-  Mahlzeiten, Insulin oder Bewegung.
+- **Vorschau (Fächer):** Zwei Modelle, beide auf dem Gerät gelernt, stehen zur Wahl (Reiter „Trend"):
+  das Regressionsmodell allein, das Zustandsraummodell allein oder beide kombiniert (empfohlen). In der
+  Kombination bekommt je Horizont das Modell mehr Gewicht, das in den letzten 14 Tagen genauer lag.
+  - **Hybrides Regressionsmodell:** Eine erste Stufe schätzt den erwarteten Verlauf aus Steigungen der
+    Glukosekurve über mehrere Zeitskalen. Eine zweite Stufe lernt auf dem Zeitraum mit Tagebuch die
+    zusätzliche Wirkung von Mahlzeiten, Insulin und Bewegung. Die Breite des Fächers stammt aus ähnlichen
+    Situationen der letzten 90 Tage. Besonders ruhig im Kurzbereich (5 bis 15 Minuten).
+  - **Zustandsraummodell (IMM / SLDS):** fünf Regime (ruhig, Mahlzeit, Insulin-Wirkung, Bewegung,
+    Sensor-Artefakt) mit je einem Kalman-Filter für Glukose, Änderungsrate und Sensorrauschen. Eingaben sind
+    Bolus, Kohlenhydrate, Fett/Eiweiß, Bewegung, Puls und Schlaf. Sensorrauschen und persönliche
+    Reaktionsparameter werden automatisch angepasst und auf einem späteren Zeitabschnitt gegengeprüft.
+    Liefert den Ausblick bis 60 Minuten und zeigt das erkannte Regime an.
+
+  Die Mitte des Fächers ist der erwartete Wert, die Ränder umfassen den Großteil der Fälle. Der Horizont
+  ist wählbar (15, 30 oder 60 Minuten). Solange zu wenig eigener Verlauf vorliegt, gelten feste Startwerte.
+  **Die Vorschau ist eine Orientierung aus den eigenen Daten, kein validiertes physiologisches Modell.**
 - **Extremlinie:** erscheint bei fallendem Pfeil und zeigt den schnellsten üblichen Abfall –
   gelernt aus dem eigenen Verlauf (wählbare Seltenheit) oder als festes Tempo. Dazu „frühestens in
   … min unter" der Tief-Grenze. Hintergrund: Bei seltenen, echten schnellen Abfällen fällt der Wert
@@ -195,8 +246,8 @@ Einstellungen-Tab an-/abschaltbar, opt-in und lokal ausgelöst.
 
 - **Health Connect (Google Health):** schreibt `BloodGlucoseRecord` automatisch im Poll-Takt
   (`specimenSource = interstitial fluid`, lokaler `zoneOffset` für sauberes Tages-Bucketing).
-  Andere Health-Connect-Apps können die Werte danach lesen. Ersetzt den offiziellen
-  LibreLinkUp-/LibreView-Fluss nicht.
+  Andere Health-Connect-Apps können die Werte danach lesen. Gelesen werden auf Wunsch Training, Schlaf und
+  Puls (siehe „Bewegung und Aktivität"). Ersetzt den offiziellen LibreLinkUp-/LibreView-Fluss nicht.
 - **Nightscout:** Datei-Export und Upload (automatisch + „Zeitraum jetzt hochladen").
 - **CSV:** Datei-Export für Tabellen/Auswertung.
 - **FHIR-JSON:** Datei-Export im FHIR-Format für Interop mit Gesundheits-Ökosystemen.
@@ -267,6 +318,8 @@ Multi-Modul, Clean Architecture / MVVM, manuelle Constructor-DI, Coroutines/Flow
 :data:repository  Quellenauswahl + Repository-Implementierung, Tagebuch-Bestand (Dateien), xlsx-Leser,
                   Referenzdatenbanken (BLS/Schweizer DB), Foto-Aliase, Backup-Merge
 :data:source-ale  (git-ignoriert) — NICHT im Repo
+:feature:dosing   (git-ignoriert) — NICHT im Repo
+:feature:transfer (git-ignoriert) — NICHT im Repo
 ```
 
 ## Build & Ausführung
@@ -284,5 +337,6 @@ ebenfalls ohne Anleitungscharakter.
 
 ## Lizenz / rechtlicher Rahmen
 
-Persönliches Forschungs- & Lernprojekt. Keine Weitergabe herstellerspezifischer Artefakte. Nutzung
-im Rahmen der geltenden Rechtslage und der jeweiligen Nutzungsbedingungen.
+Der Code in diesem Repo steht unter der [MIT-Lizenz](LICENSE). Persönliches Forschungs- & Lernprojekt.
+Keine Weitergabe herstellerspezifischer Artefakte. Nutzung im Rahmen der geltenden Rechtslage und der
+jeweiligen Nutzungsbedingungen.
