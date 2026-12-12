@@ -249,6 +249,60 @@ class GlucoseRepositoryImpl(
         }
     }
 
+    override suspend fun exportHistoryBackup(): Pair<List<GlucoseReading>, List<LowDecision>> =
+        fetchMutex.withLock {
+            val all = runCatching { historyStore.between(0L, Long.MAX_VALUE) }.getOrDefault(emptyList())
+            val dec = runCatching { decisionStore.load() }.getOrDefault(decisions)
+            all to dec
+        }
+
+    override suspend fun restoreHistoryBackup(
+        readings: List<GlucoseReading>,
+        lowDecisions: List<LowDecision>
+    ): Pair<Int, Int> = fetchMutex.withLock {
+        val now = System.currentTimeMillis()
+        val addedReadings = if (readings.isNotEmpty()) {
+            val retDays = _settings.value.historyRetentionDays
+            if (retDays > 0) {
+                val oldest = readings.minOf { it.timestampEpochMillis }
+                if (oldest < now - retDays * DAY_MS) {
+                    val widened = _settings.value.copy(historyRetentionDays = 0)
+                    _settings.value = widened
+                    runCatching { settingsStore.save(widened) }
+                }
+            }
+            val before = runCatching { historyStore.countBetween(0L, Long.MAX_VALUE) }.getOrDefault(0)
+            readings.chunked(2_000).forEach { chunk ->
+                historyStore.upsertAll(chunk)
+            }
+            val after = runCatching { historyStore.countBetween(0L, Long.MAX_VALUE) }.getOrDefault(before)
+            (after - before).coerceAtLeast(0)
+        } else 0
+
+        var addedDecisions = 0
+        if (lowDecisions.isNotEmpty()) {
+            val merged = decisions.toMutableList()
+            for (inc in lowDecisions) {
+                if (inc.verdict == LowVerdict.OPEN) continue
+                val overlaps = merged.any { old -> old.startTs <= inc.endTs && old.endTs >= inc.startTs }
+                if (!overlaps) {
+                    merged += inc
+                    addedDecisions++
+                }
+            }
+            if (addedDecisions > 0) {
+                decisions = merged
+                runCatching { decisionStore.save(merged) }
+            }
+        }
+
+        if (addedReadings > 0 || addedDecisions > 0) {
+            trendEngine.reset()
+            recompute(now)
+        }
+        addedReadings to addedDecisions
+    }
+
     /** Aufbewahrung durchsetzen: hoechstens stuendlich (oder sofort bei geaenderter Einstellung). */
     private suspend fun pruneIfDue(now: Long, force: Boolean = false) {
         val days = _settings.value.historyRetentionDays

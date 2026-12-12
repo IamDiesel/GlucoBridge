@@ -50,6 +50,8 @@ class SharedPrefsSettingsStore(context: Context) : SettingsStore {
             wearHistoryMode = runCatching { WearHistoryMode.valueOf(prefs.getString(K_WEAR_HIST, d.wearHistoryMode.name)!!) }.getOrDefault(d.wearHistoryMode),
             wearUrgency = runCatching { WearUrgency.valueOf(prefs.getString(K_WEAR_URGENCY, d.wearUrgency.name)!!) }.getOrDefault(d.wearUrgency),
             wearSkipWhenDisconnected = prefs.getBoolean(K_WEAR_SKIP, d.wearSkipWhenDisconnected),
+            alarmLowHintEnabled = prefs.getBoolean(K_ALARM_LOW_HINT_ON, d.alarmLowHintEnabled),
+            alarmLowHintMgDl = prefs.getInt(K_ALARM_LOW_HINT, d.alarmLowHintMgDl),
             alarmLowEnabled = prefs.getBoolean(K_ALARM_LOW_ON, d.alarmLowEnabled),
             alarmLowMgDl = prefs.getInt(K_ALARM_LOW, d.alarmLowMgDl),
             alarmHighEnabled = prefs.getBoolean(K_ALARM_HIGH_ON, d.alarmHighEnabled),
@@ -140,6 +142,8 @@ class SharedPrefsSettingsStore(context: Context) : SettingsStore {
             .putString(K_WEAR_HIST, settings.wearHistoryMode.name)
             .putString(K_WEAR_URGENCY, settings.wearUrgency.name)
             .putBoolean(K_WEAR_SKIP, settings.wearSkipWhenDisconnected)
+            .putBoolean(K_ALARM_LOW_HINT_ON, settings.alarmLowHintEnabled)
+            .putInt(K_ALARM_LOW_HINT, settings.alarmLowHintMgDl)
             .putBoolean(K_ALARM_LOW_ON, settings.alarmLowEnabled)
             .putInt(K_ALARM_LOW, settings.alarmLowMgDl)
             .putBoolean(K_ALARM_HIGH_ON, settings.alarmHighEnabled)
@@ -189,6 +193,44 @@ class SharedPrefsSettingsStore(context: Context) : SettingsStore {
             .apply()
     }
 
+    /** Exportiert alle App-Einstellungen zeilenweise als getypte Schluessel-Wert-Paare. */
+    fun exportLines(): List<String> =
+        prefs.all.entries
+            .sortedBy { it.key }
+            .mapNotNull { (k, v) ->
+                val cleanKey = k.replace('\n', ' ').replace('\r', ' ').replace('=', '_')
+                when (v) {
+                    is Boolean -> "B:$cleanKey=$v"
+                    is Int -> "I:$cleanKey=$v"
+                    is Long -> "L:$cleanKey=$v"
+                    is Float -> "F:$cleanKey=$v"
+                    is String -> "S:$cleanKey=${v.replace('\n', ' ').replace('\r', ' ')}"
+                    else -> null
+                }
+            }
+
+    /** Liest exportierte Einstellungen wieder ein und liefert den aktualisierten [Settings]-Stand. */
+    suspend fun importLines(lines: List<String>): Settings {
+        val e = prefs.edit()
+        var applied = 0
+        for (line in lines) {
+            if (line.length < 4 || line[1] != ':') continue
+            val eq = line.indexOf('=', startIndex = 2)
+            if (eq <= 2) continue
+            val key = line.substring(2, eq)
+            val rawVal = line.substring(eq + 1)
+            when (line[0]) {
+                'B' -> { e.putBoolean(key, rawVal == "true"); applied++ }
+                'I' -> rawVal.toIntOrNull()?.let { e.putInt(key, it); applied++ }
+                'L' -> rawVal.toLongOrNull()?.let { e.putLong(key, it); applied++ }
+                'F' -> rawVal.toFloatOrNull()?.let { e.putFloat(key, it); applied++ }
+                'S' -> { e.putString(key, rawVal); applied++ }
+            }
+        }
+        if (applied > 0) e.apply()
+        return load()
+    }
+
     private companion object {
         const val K_POLL = "poll_interval_min"
         const val K_LOW = "target_low"
@@ -214,6 +256,8 @@ class SharedPrefsSettingsStore(context: Context) : SettingsStore {
         const val K_WEAR_HIST = "wear_history_mode"
         const val K_WEAR_URGENCY = "wear_urgency"
         const val K_WEAR_SKIP = "wear_skip_disconnected"
+        const val K_ALARM_LOW_HINT_ON = "alarm_low_hint_enabled"
+        const val K_ALARM_LOW_HINT = "alarm_low_hint_mgdl"
         const val K_ALARM_LOW_ON = "alarm_low_enabled"
         const val K_ALARM_LOW = "alarm_low_mgdl"
         const val K_ALARM_HIGH_ON = "alarm_high_enabled"

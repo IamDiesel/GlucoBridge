@@ -35,7 +35,26 @@ object VoiceMealParser {
         """(?<=\p{L})\s+(?=\d+(?:[.,]\d+)?\s*(?:g|gr|gramm|ml|milliliter|kh|scheiben?|stück|stueck|becher|gläser|glaeser|glas|tassen?|el|tl|löffel|loeffel|portion(?:en)?|\p{L}+)\b)""",
         RegexOption.IGNORE_CASE
     )
-    private val EXPLICIT_GRAMS = Regex("""\b(\d+(?:[.,]\d+)?)\s*(g|gramm|ml|milliliter)\b""", RegexOption.IGNORE_CASE)
+    private val EXPLICIT_GRAMS = Regex("""\b(\d+(?:[.,]\d+)?)\s*(g|gr|gramm|ml|milliliter)(?:\b|\.)""", RegexOption.IGNORE_CASE)
+    private val SPOKEN_UNIT_NUMBERS = mapOf(
+        "zehn" to "10", "elf" to "11", "zwölf" to "12", "zwoelf" to "12",
+        "dreizehn" to "13", "vierzehn" to "14", "fünfzehn" to "15", "fuenfzehn" to "15",
+        "sechzehn" to "16", "siebzehn" to "17", "achtzehn" to "18", "neunzehn" to "19",
+        "zwanzig" to "20", "fünfundzwanzig" to "25", "fuenfundzwanzig" to "25",
+        "dreißig" to "30", "dreissig" to "30", "fünfunddreißig" to "35", "fuenfunddreissig" to "35",
+        "vierzig" to "40", "fünfundvierzig" to "45", "fuenfundvierzig" to "45",
+        "fünfzig" to "50", "fuenfzig" to "50", "sechzig" to "60", "siebzig" to "70",
+        "fünfundsiebzig" to "75", "fuenfundsiebzig" to "75",
+        "achtzig" to "80", "neunzig" to "90",
+        "hundert" to "100", "einhundert" to "100",
+        "hundertzwanzig" to "120", "einhundertzwanzig" to "120",
+        "hundertfünfzig" to "150", "einhundertfünfzig" to "150", "hundertfuenfzig" to "150", "einhundertfuenfzig" to "150",
+        "zweihundert" to "200", "dreihundert" to "300"
+    )
+    private val SPOKEN_NUMBER_BEFORE_UNIT = Regex(
+        """\b(${SPOKEN_UNIT_NUMBERS.keys.joinToString("|") { Regex.escape(it) }})\s+(?=(?:g|gr|gramm|ml|milliliter|kh|kohlenhydrate(?:n)?)\b)""",
+        RegexOption.IGNORE_CASE
+    )
     private val COUNT_AND_UNIT = Regex(
         """^\s*(\d+(?:[.,]\d+)?|ein(?:e[mnrs]?)?|zwei|drei|vier|fünf|fuenf|sechs|sieben|acht|halb(?:e[rs]?)?)\s*(?:(scheiben?|stück(?:e)?|stueck(?:e)?|becher|gläser|glaeser|glas|tassen?|portion(?:en)?|teller|kugeln?|löffel|loeffel|el|tl)\s+)?(.+)$""",
         RegexOption.IGNORE_CASE
@@ -54,7 +73,8 @@ object VoiceMealParser {
         val count: Double?,
         val unitWord: String,
         val directCarbs: Double?,
-        val isWithout: Boolean
+        val isWithout: Boolean,
+        val isAdditive: Boolean = false
     )
 
     internal val UNIT_PORTION_GRAMS = mapOf(
@@ -67,8 +87,14 @@ object VoiceMealParser {
         "teller" to 250.0, "portion" to 150.0, "portionen" to 150.0
     )
 
+    internal fun normalizeSpokenNumbers(raw: String): String =
+        SPOKEN_NUMBER_BEFORE_UNIT.replace(raw) { m ->
+            val num = SPOKEN_UNIT_NUMBERS[m.groupValues[1].lowercase()] ?: return@replace m.value
+            "$num "
+        }
+
     internal fun splitAndParseSegments(raw: String): List<ParsedSegment> {
-        val cleaned = raw.trim().replace(INTRO_PREFIX, "").trim()
+        val cleaned = normalizeSpokenNumbers(raw.trim()).replace(INTRO_PREFIX, "").trim()
         if (cleaned.isBlank()) return emptyList()
         return cleaned.split(SEGMENT_SPLIT)
             .map { it.trim() }
@@ -100,7 +126,14 @@ object VoiceMealParser {
         if (seg.isBlank()) return null
         val isWithout = seg.startsWith("ohne ", ignoreCase = true)
         if (isWithout) seg = seg.drop(5).trim()
-        seg = seg.replace(Regex("""^(?:noch(?:\s+ein)?|bitte|dazu|etwas)\s+""", RegexOption.IGNORE_CASE), "").trim()
+        val isAdditive = !isWithout && Regex(
+            """(?:^(?:noch(?:\s+ein(?:e[nr]?)?|\s+mal)?|plus|weitere[ns]?|dazu|extra)\b|\bdazu$)""",
+            RegexOption.IGNORE_CASE
+        ).containsMatchIn(seg)
+        seg = seg.replace(
+            Regex("""^(?:noch(?:\s+ein(?:e[nr]?)?|\s+mal)?|bitte|dazu|etwas|plus|weitere[ns]?|extra)\s+""", RegexOption.IGNORE_CASE),
+            ""
+        ).replace(Regex("""\s+(?:dazu|extra|plus)$""", RegexOption.IGNORE_CASE), "").trim()
         if (seg.isBlank()) return null
 
         val khMatch = DIRECT_CARBS.find(seg) ?: DIRECT_CARBS_PREFIX.find(seg)
@@ -108,7 +141,7 @@ object VoiceMealParser {
             val kh = parseNum(khMatch.groupValues[1])
             if (kh != null && kh > 0.0) {
                 val label = seg.removeRange(khMatch.range).trim().ifBlank { "Sprach-KH" }
-                return ParsedSegment(label, explicitGrams = null, count = null, unitWord = "", directCarbs = kh, isWithout = isWithout)
+                return ParsedSegment(label, explicitGrams = null, count = null, unitWord = "", directCarbs = kh, isWithout = isWithout, isAdditive = isAdditive)
             }
         }
 
@@ -119,7 +152,7 @@ object VoiceMealParser {
                 .replace(Regex("""^\s*(?:ca\.?|circa|etwa)\s*""", RegexOption.IGNORE_CASE), "")
                 .trim()
             if (g != null && g > 0.0 && nameQuery.isNotBlank()) {
-                return ParsedSegment(nameQuery, explicitGrams = g, count = null, unitWord = gramsMatch.groupValues[2].lowercase(), directCarbs = null, isWithout = isWithout)
+                return ParsedSegment(nameQuery, explicitGrams = g, count = null, unitWord = gramsMatch.groupValues[2].lowercase(), directCarbs = null, isWithout = isWithout, isAdditive = isAdditive)
             }
         }
 
@@ -130,9 +163,9 @@ object VoiceMealParser {
             val unitWord = parsedCount.groupValues[2].lowercase()
             val foodPhrase = parsedCount.groupValues[3].trim()
             if (foodPhrase.isBlank()) null
-            else ParsedSegment(foodPhrase, explicitGrams = null, count = count, unitWord = unitWord, directCarbs = null, isWithout = isWithout)
+            else ParsedSegment(foodPhrase, explicitGrams = null, count = count, unitWord = unitWord, directCarbs = null, isWithout = isWithout, isAdditive = isAdditive)
         } else {
-            ParsedSegment(seg, explicitGrams = null, count = null, unitWord = "", directCarbs = null, isWithout = isWithout)
+            ParsedSegment(seg, explicitGrams = null, count = null, unitWord = "", directCarbs = null, isWithout = isWithout, isAdditive = isAdditive)
         }
     }
 

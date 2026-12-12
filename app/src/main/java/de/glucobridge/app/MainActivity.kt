@@ -47,7 +47,8 @@ class MainActivity : ComponentActivity() {
                                 container.journalRepository, container.glucoseRepository, container.doseSuggester, container.journalFiles,
                                 container.foodLookup, container.mealPhotos, container.photoRecognizer,
                                 container.blsStore, container.photoProblem, container.photoAliasStore, container.exportSettingsStore,
-                                container.bolusTimerManager
+                                container.bolusTimerManager, container.watchDraftStore,
+                                container.settingsStore, container.watchActivityLog
                             )
                         }
                     }

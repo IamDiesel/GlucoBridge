@@ -252,6 +252,48 @@ class MealPhotos(private val appContext: Context) {
     suspend fun jpegFile(fileName: String, maxSide: Int = 1024): ByteArray? =
         loadFile(fileName, maxSide)?.let { compressJpeg(it) }
 
+    /** Alle dauerhaft gespeicherten Foto-Dateien (ohne temporaere Scan-Dateien). */
+    fun allPhotoFiles(): List<File> {
+        val d = dir
+        if (!d.exists()) return emptyList()
+        return d.listFiles { f ->
+            f.isFile && f.length() > 0L && f.name.endsWith(".jpg") && !f.name.endsWith("_scan.jpg")
+        }?.sortedBy { it.name }.orEmpty()
+    }
+
+    fun totalPhotoBytes(): Long = allPhotoFiles().sumOf { it.length() }
+
+    /**
+     * Uebernimmt ein Foto aus einem Backup-Stream, falls lokal noch nicht vorhanden.
+     * Gibt true zurueck, wenn die Datei neu geschrieben wurde.
+     */
+    fun importPhotoStream(fileName: String, input: java.io.InputStream, maxBytes: Long = 20L * 1024 * 1024): Boolean {
+        if (fileName.endsWith("_scan.jpg")) return false
+        val target = safeFile(fileName) ?: return false
+        if (target.exists() && target.length() > 0L) return false
+        dir.mkdirs()
+        val tmp = File(dir, "${target.name}.imp")
+        try {
+            tmp.outputStream().use { dst ->
+                val buf = ByteArray(16 * 1024)
+                var total = 0L
+                while (true) {
+                    val n = input.read(buf)
+                    if (n < 0) break
+                    total += n
+                    if (total > maxBytes) throw IOException("Foto im Backup zu groß ($fileName)")
+                    dst.write(buf, 0, n)
+                }
+                if (total <= 0L) return false
+            }
+            Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            invalidateThumb(target.name)
+            return true
+        } finally {
+            runCatching { tmp.delete() }
+        }
+    }
+
     private fun compressJpeg(bitmap: Bitmap): ByteArray = try {
         ByteArrayOutputStream().use { out ->
             bitmap.compress(Bitmap.CompressFormat.JPEG, 90, out)

@@ -211,4 +211,167 @@ class VoiceMealAssistantTest {
         assertEquals(150.0, sPlain.items.first { it.item.foodId == "f_milk" }.item.grams, 0.1)
         assertEquals(50.0, sPlain.items.first { it.item.foodId == "f_bread" }.item.grams, 0.1)
     }
+
+    @Test
+    fun incremental_kitchen_dictation_appends_replaces_adds_and_removes() {
+        val banana = Food(id = "f_ban", name = "Banane", carbsPer100g = 20.0, portionGrams = 120.0)
+        val yogurt = Food(id = "f_yog", name = "Naturjoghurt", carbsPer100g = 5.0)
+        val muesli = Food(id = "f_mue", name = "Müsli", carbsPer100g = 60.0)
+        val journal = Journal(foods = listOf(banana, yogurt, muesli))
+
+        var state = VoiceMealAssistant.startSession("inc1", "120g Banane", journal)
+        assertEquals(1, state.items.size)
+        assertEquals(120.0, state.items[0].item.grams, 0.1)
+
+        state = VoiceMealAssistant.applyFollowUpToItems(state, "150g Joghurt", journal)
+        assertEquals(2, state.items.size)
+
+        state = VoiceMealAssistant.applyFollowUpToItems(state, "40g Müsli", journal)
+        assertEquals(3, state.items.size)
+        assertEquals(40.0, state.items.first { it.item.foodId == "f_mue" }.item.grams, 0.1)
+
+        // Additiv ("noch ... dazu") addiert auf vorhandene Zutat
+        state = VoiceMealAssistant.applyFollowUpToItems(state, "noch 15g Müsli dazu", journal)
+        assertEquals(3, state.items.size)
+        assertEquals(55.0, state.items.first { it.item.foodId == "f_mue" }.item.grams, 0.1)
+
+        // Neutrale Mengen-Korrektur ("Banane 100g") ersetzt ohne zu verdoppeln
+        state = VoiceMealAssistant.applyFollowUpToItems(state, "Banane 100g", journal)
+        assertEquals(3, state.items.size)
+        assertEquals(100.0, state.items.first { it.item.foodId == "f_ban" }.item.grams, 0.1)
+
+        // Entfernen ("ohne Joghurt")
+        state = VoiceMealAssistant.applyFollowUpToItems(state, "ohne Joghurt", journal)
+        assertEquals(2, state.items.size)
+        assertTrue(state.items.none { it.item.foodId == "f_yog" })
+    }
+
+    @Test
+    fun real_competing_templates_match_muesli_und_marmeladenbrot_and_override_banana_to_80g() {
+        val banana = Food(id = "f_ban", name = "Banane roh", carbsPer100g = 20.0, portionGrams = 120.0)
+        val muesli = Food(id = "f_mue", name = "Müslimischung mit Schokolade, gesüßt", carbsPer100g = 58.0)
+        val yogurt = Food(id = "f_yog", name = "Bio Organic Cremiger Joghurt Mild", carbsPer100g = 3.7)
+        val bread = Food(id = "f_bread", name = "Vollkornbrot", carbsPer100g = 38.0, portionGrams = 50.0, portionName = "Scheibe")
+        val jam = Food(
+            id = "f_jam",
+            name = "Alnatura Fruchtaufstrich Himbeere 4104420037465 Bio Fruchtaufstrich Himbeer",
+            carbsPer100g = 41.0
+        )
+
+        val tplFull = MealTemplate(
+            id = "tpl_full",
+            name = "Müsli und Marmeladenbrot",
+            tags = setOf(MealTag.MORNING),
+            favorite = true,
+            uses = 10,
+            items = listOf(
+                MealItem(yogurt.name, 100.0, 3.7, yogurt.id),
+                MealItem(jam.name, 14.0, 41.0, jam.id),
+                MealItem(bread.name, 100.0, 38.0, bread.id),
+                MealItem(muesli.name, 40.0, 58.0, muesli.id),
+                MealItem(banana.name, 100.0, 20.0, banana.id)
+            )
+        )
+        // Kuerzere konkurrierende Vorlagen mit hoeherer Nutzungszahl:
+        val tplMuesli = MealTemplate(
+            id = "tpl_muesli_only",
+            name = "Müsli",
+            tags = setOf(MealTag.MORNING),
+            favorite = true,
+            uses = 40,
+            items = listOf(
+                MealItem(yogurt.name, 100.0, 3.7, yogurt.id),
+                MealItem(muesli.name, 40.0, 58.0, muesli.id),
+                MealItem(banana.name, 100.0, 20.0, banana.id)
+            )
+        )
+        val tplBread = MealTemplate(
+            id = "tpl_bread_only",
+            name = "Marmeladenbrot",
+            tags = setOf(MealTag.MORNING),
+            favorite = true,
+            uses = 25,
+            items = listOf(
+                MealItem(jam.name, 14.0, 41.0, jam.id),
+                MealItem(bread.name, 100.0, 38.0, bread.id)
+            )
+        )
+        val journal = Journal(
+            foods = listOf(banana, muesli, yogurt, bread, jam),
+            templates = listOf(tplMuesli, tplBread, tplFull)
+        )
+
+        fun assertFullWithBanana(state: VoiceAssistantState, expectedBananaGrams: Double) {
+            assertEquals("tpl_full", state.baseTemplateId)
+            assertEquals("Müsli und Marmeladenbrot", state.title)
+            assertTrue("No disambiguation expected, got ${state.questions}", state.questions.isEmpty())
+            assertEquals(5, state.items.size)
+            val b = state.items.first { it.item.foodId == "f_ban" }
+            assertEquals(expectedBananaGrams, b.item.grams, 0.1)
+            assertEquals(VoiceItemSource.FAVORITE_OVERRIDE, b.source)
+            assertEquals(100.0, state.items.first { it.item.foodId == "f_yog" }.item.grams, 0.1)
+            assertEquals(14.0, state.items.first { it.item.foodId == "f_jam" }.item.grams, 0.1)
+            assertEquals(100.0, state.items.first { it.item.foodId == "f_bread" }.item.grams, 0.1)
+            assertEquals(40.0, state.items.first { it.item.foodId == "f_mue" }.item.grams, 0.1)
+        }
+
+        // 1. Exakte Nutzereingabe
+        assertFullWithBanana(
+            VoiceMealAssistant.startSession("u1", "müsli mit marmeladenbrot 80g banane", journal),
+            80.0
+        )
+
+        // 2. ASR-Komma-Varianten
+        assertFullWithBanana(
+            VoiceMealAssistant.startSession("u2a", "Müsli, mit Marmeladenbrot 80g Banane", journal),
+            80.0
+        )
+        assertFullWithBanana(
+            VoiceMealAssistant.startSession("u2b", "Müsli, Marmeladenbrot 80g Banane", journal),
+            80.0
+        )
+
+        // 3. Zutat vor Zahl & Fuellwort
+        assertFullWithBanana(
+            VoiceMealAssistant.startSession("u3a", "Müsli mit Marmeladenbrot Banane 80g", journal),
+            80.0
+        )
+        assertFullWithBanana(
+            VoiceMealAssistant.startSession("u3b", "Müsli mit Marmeladenbrot nur 80g Banane", journal),
+            80.0
+        )
+
+        // 4. "gr" Einheit & ausgeschriebenes Zahlwort
+        assertFullWithBanana(
+            VoiceMealAssistant.startSession("u4a", "Müsli mit Marmeladenbrot 80gr Banane", journal),
+            80.0
+        )
+        assertFullWithBanana(
+            VoiceMealAssistant.startSession("u4b", "Müsli mit Marmeladenbrot achtzig Gramm Banane", journal),
+            80.0
+        )
+
+        // 5. Synonym "Marmelade" passt auf "Alnatura Fruchtaufstrich Himbeere ..."
+        val sJam = VoiceMealAssistant.startSession("u5", "Müsli mit Marmeladenbrot 80g Banane, 10g Marmelade", journal)
+        assertEquals("tpl_full", sJam.baseTemplateId)
+        assertTrue(sJam.questions.isEmpty())
+        assertEquals(80.0, sJam.items.first { it.item.foodId == "f_ban" }.item.grams, 0.1)
+        assertEquals(10.0, sJam.items.first { it.item.foodId == "f_jam" }.item.grams, 0.1)
+
+        // 6. Follow-up auf bereits offenem Entwurf (z. B. "+ Sprechen" mit bestehendem Joghurt)
+        val openYogurt = VoiceMealAssistant.startSession("u6", "100g Joghurt", journal)
+        val upgraded = VoiceMealAssistant.applyFollowUpToItems(openYogurt, "müsli mit marmeladenbrot 80g banane", journal)
+        assertFullWithBanana(upgraded, 80.0)
+
+        // 7. Follow-up auf offenem "Müsli und Marmeladenbrot"-Entwurf aendert nur bestehende Zutat, wechselt nicht auf "tpl_muesli_only"
+        val editedMuesli = VoiceMealAssistant.applyFollowUpToItems(upgraded, "Müsli 50g", journal)
+        assertEquals("tpl_full", editedMuesli.baseTemplateId)
+        assertEquals(5, editedMuesli.items.size)
+        assertEquals(50.0, editedMuesli.items.first { it.item.foodId == "f_mue" }.item.grams, 0.1)
+
+        val editedBanana = VoiceMealAssistant.applyFollowUpToItems(editedMuesli, "Banane 90g", journal)
+        assertEquals("tpl_full", editedBanana.baseTemplateId)
+        assertEquals(5, editedBanana.items.size)
+        assertEquals(90.0, editedBanana.items.first { it.item.foodId == "f_ban" }.item.grams, 0.1)
+    }
 }

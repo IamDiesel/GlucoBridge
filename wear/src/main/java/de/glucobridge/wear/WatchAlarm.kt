@@ -8,9 +8,12 @@ import android.content.Context
 import android.content.Intent
 import android.media.AudioAttributes
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.VibrationAttributes
 import android.os.VibrationEffect
 import android.os.Vibrator
+import java.util.concurrent.CopyOnWriteArraySet
 
 /**
  * Eigener Alarm der Uhr (unabhaengig von der Handy-Benachrichtigung): das Handy schickt eine
@@ -25,9 +28,20 @@ object WatchAlarm {
     private const val NOTIF_ID = 2001
     private const val PREFS = "glucose_wear_alarm"
 
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val listeners = CopyOnWriteArraySet<(Info?) -> Unit>()
+
+    fun addListener(l: (Info?) -> Unit) { listeners.add(l) }
+    fun removeListener(l: (Info?) -> Unit) { listeners.remove(l) }
+
+    private fun notifyListeners(info: Info?) {
+        mainHandler.post { listeners.forEach { runCatching { it(info) } } }
+    }
+
     /** Der zuletzt empfangene, noch nicht aufgehobene Alarm. */
     class Info(val kind: String, val title: String, val text: String, val at: Long) {
         val isLow: Boolean get() = kind == "LOW"
+        val isLowHint: Boolean get() = kind == "LOW_HINT"
     }
 
     fun handle(context: Context, payload: ByteArray) {
@@ -38,18 +52,23 @@ object WatchAlarm {
             // Wert wieder in Ordnung: Anzeige und Merker entfernen.
             prefs(context).edit().clear().apply()
             runCatching { nm.cancel(NOTIF_ID) }
+            notifyListeners(null)
             return
         }
-        if (kind != "LOW" && kind != "HIGH") return
+        if (kind != "LOW" && kind != "LOW_HINT" && kind != "HIGH") return
         val title = lines.getOrNull(1).orEmpty().ifBlank { "Glukose-Alarm" }
         val text = lines.getOrNull(2).orEmpty()
+        val now = System.currentTimeMillis()
         // Zuerst merken: so zeigt die Uhr-App den Grund auch ohne Benachrichtigungs-Erlaubnis.
         prefs(context).edit()
             .putString("kind", kind).putString("title", title).putString("text", text)
-            .putLong("at", System.currentTimeMillis()).apply()
+            .putLong("at", now).apply()
+        val info = Info(kind, title, text, now)
+        notifyListeners(info)
 
         vibrate(context, strong = kind == "LOW")
 
+        val inForegroundEntry = WatchEntryActivity.isForeground
         val show = Intent(context, AlarmActivity::class.java)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
         if (runCatching { nm.areNotificationsEnabled() }.getOrDefault(false)) {
@@ -58,22 +77,22 @@ object WatchAlarm {
                 val pi = PendingIntent.getActivity(
                     context, 0, show, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
                 )
-                val n = Notification.Builder(context, CHANNEL_ID)
+                val nb = Notification.Builder(context, CHANNEL_ID)
                     .setSmallIcon(android.R.drawable.ic_dialog_alert)
                     .setContentTitle(title)
                     .setContentText(text)
                     .setCategory(Notification.CATEGORY_ALARM)
                     .setVisibility(Notification.VISIBILITY_PUBLIC)
                     .setContentIntent(pi)
-                    // Vollbild: bei ausgeschaltetem Display oeffnet das System direkt den Alarm-Bildschirm.
-                    .setFullScreenIntent(pi, true)
                     .setAutoCancel(true)
-                    .build()
-                nm.notify(NOTIF_ID, n)
+                if (!inForegroundEntry && kind != "LOW_HINT") {
+                    // Vollbild nur bei kritischem Alarm/Ueberzucker und wenn Nutzer nicht in der Eingabe ist
+                    nb.setFullScreenIntent(pi, true)
+                }
+                nm.notify(NOTIF_ID, nb.build())
             }
-        } else {
-            // Ohne Erlaubnis keine Benachrichtigung: Bildschirm direkt oeffnen versuchen. Das System
-            // laesst das aus dem Hintergrund oft nicht zu - dann bleibt die Anzeige in der Uhr-App.
+        } else if (!inForegroundEntry && kind != "LOW_HINT") {
+            // Ohne Erlaubnis keine Benachrichtigung: Bildschirm direkt oeffnen versuchen.
             runCatching { context.startActivity(show) }
         }
     }

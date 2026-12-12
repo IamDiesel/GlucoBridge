@@ -78,6 +78,43 @@ class ExportSettingsStore(context: Context) {
         get() = secure.getString(K_USDA_KEY, "") ?: ""
         set(v) { secure.edit().putString(K_USDA_KEY, v.trim()).apply() }
 
+    /** Exportiert nicht-sensible Export-/Sync-Konfiguration (ohne API-Secrets oder Keys). */
+    fun exportNonSensitiveLines(): List<String> {
+        val s = load()
+        return listOf(
+            "rangeHours=${s.rangeHours}",
+            "customFromMs=${s.customFromMs}",
+            "customToMs=${s.customToMs}",
+            "healthConnectEnabled=${s.healthConnectEnabled}",
+            "healthConnectImportActivities=${s.healthConnectImportActivities}",
+            "nightscoutEnabled=${s.nightscoutEnabled}",
+            "nightscoutUrl=${s.nightscoutUrl.replace('\n', ' ').replace('\r', ' ')}"
+        )
+    }
+
+    /** Uebernimmt nicht-sensible Export-/Sync-Konfiguration aus einem Backup (Secrets bleiben lokal). */
+    fun importNonSensitiveLines(lines: List<String>): Boolean {
+        val map = lines.mapNotNull { line ->
+            val eq = line.indexOf('=')
+            if (eq <= 0) null else line.substring(0, eq).trim() to line.substring(eq + 1)
+        }.toMap()
+        if (map.isEmpty()) return false
+        val cur = load()
+        save(
+            cur.copy(
+                rangeHours = map["rangeHours"]?.toIntOrNull() ?: cur.rangeHours,
+                customFromMs = map["customFromMs"]?.toLongOrNull() ?: cur.customFromMs,
+                customToMs = map["customToMs"]?.toLongOrNull() ?: cur.customToMs,
+                healthConnectEnabled = map["healthConnectEnabled"]?.let { it == "true" } ?: cur.healthConnectEnabled,
+                healthConnectImportActivities = map["healthConnectImportActivities"]?.let { it == "true" }
+                    ?: cur.healthConnectImportActivities,
+                nightscoutEnabled = map["nightscoutEnabled"]?.let { it == "true" } ?: cur.nightscoutEnabled,
+                nightscoutUrl = map["nightscoutUrl"]?.trim()?.takeIf { it.isNotEmpty() } ?: cur.nightscoutUrl
+            )
+        )
+        return true
+    }
+
     private companion object {
         const val K_RANGE = "range_hours"
         const val K_FROM = "custom_from_ms"

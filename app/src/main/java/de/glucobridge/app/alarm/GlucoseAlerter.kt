@@ -10,8 +10,11 @@ import android.content.Context
 import android.content.Intent
 import android.media.AudioAttributes
 import android.media.RingtoneManager
+import androidx.car.app.connection.CarConnection
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
+import androidx.lifecycle.LiveData
+import androidx.lifecycle.Observer
 import com.google.android.gms.wearable.Wearable
 import de.glucobridge.app.GlucoBridgeApp
 import de.glucobridge.app.MainActivity
@@ -57,13 +60,30 @@ class GlucoseAlerter(
     @Volatile private var lastFiredAt = 0L
     @Volatile private var snoozedUntil = 0L
     @Volatile private var watchNotified = false
+    @Volatile private var carConnected = false
+    private var carConnectionType: LiveData<Int>? = null
+    private val carObserver = Observer<Int> { type ->
+        val connected = type != CarConnection.CONNECTION_TYPE_NOT_CONNECTED
+        carConnected = connected
+        if (!connected) AndroidAutoNotifier.cancel(app)
+    }
 
     init {
         createChannels()
+        scope.launch(Dispatchers.Main.immediate) {
+            runCatching {
+                CarConnection(app).type.also {
+                    carConnectionType = it
+                    it.observeForever(carObserver)
+                }
+            }
+        }
         scope.launch {
             combine(repo.state, repo.settings) { st, se -> st to se }.collect { (st, se) -> evaluate(st, se) }
         }
     }
+
+    private fun isAndroidAutoActive(): Boolean = carConnected || AndroidAutoNotifier.isCarModeActive(app)
 
     private fun evaluate(st: GlucoseState, se: Settings) {
         if (st is GlucoseState.LoggedOut) { clear(); return }
@@ -91,7 +111,7 @@ class GlucoseAlerter(
             lastFiredAt = now
             snoozedUntil = 0L
             if (se.alarmOnPhone) post(kind, c, se, now, alert = true) else cancelPhone()
-            if (se.androidAutoAlerts) {
+            if (se.androidAutoAlerts && isAndroidAutoActive()) {
                 val (title, text) = texts(kind, c, se, now)
                 AndroidAutoNotifier.post(app, title, text)
             } else {
@@ -99,18 +119,22 @@ class GlucoseAlerter(
             }
             if (se.alarmOnWatch) {
                 val (title, text) = texts(kind, c, se, now)
-                // "Keine Werte" geht als LOW an die Uhr: starke Vibration, rote Anzeige - und auch eine
-                // noch nicht aktualisierte Uhr-App versteht es.
-                val watchKind = if (kind == AlarmKind.HIGH) "HIGH" else "LOW"
+                val watchKind = when (kind) {
+                    AlarmKind.HIGH -> "HIGH"
+                    AlarmKind.LOW_HINT -> "LOW_HINT"
+                    AlarmKind.LOW, AlarmKind.NO_DATA -> "LOW"
+                }
                 sendToWatch("$watchKind\n$title\n$text")
                 watchNotified = true
             }
-        } else if (!snoozed) {
-            // Nur eine noch SICHTBARE Benachrichtigung still aktualisieren. Hat der Nutzer sie
-            // weggewischt, waere ein erneutes Posten eine neue Benachrichtigung - und damit wieder laut,
-            // bei jedem neuen Wert. Dann erst zur Wiederholzeit wieder melden.
-            if (!se.alarmOnPhone) cancelPhone()
-            else if (isShowing()) post(kind, c, se, now, alert = false)
+        } else {
+            if (activeKind != kind) activeKind = kind
+            if (!se.androidAutoAlerts || !isAndroidAutoActive()) AndroidAutoNotifier.cancel(app)
+            if (!snoozed) {
+                // Nur eine noch SICHTBARE Benachrichtigung still aktualisieren.
+                if (!se.alarmOnPhone) cancelPhone()
+                else if (isShowing()) post(kind, c, se, now, alert = false)
+            }
         }
     }
 
@@ -125,7 +149,6 @@ class GlucoseAlerter(
     /** Titel und Text des Alarms (fuer Handy-Benachrichtigung und Uhr gleich). */
     private fun texts(kind: AlarmKind, c: GlucoseState.Content, se: Settings, now: Long): Pair<String, String> {
         val r = c.reading
-        val low = kind == AlarmKind.LOW
         val value = "${formatGlucose(r.valueMgDl, se.unit)} ${unitLabel(se.unit)} ${arrow(r.trend)}".trim()
         if (kind == AlarmKind.NO_DATA) {
             val minutes = (now - r.timestampEpochMillis) / 60_000L
@@ -136,13 +159,24 @@ class GlucoseAlerter(
             val estimate = if (worst != null) " Im ungünstigen Fall jetzt um ${formatGlucose(worst, se.unit)}." else ""
             return "Keine Werte seit $minutes min" to "Zuletzt $value. $cause$estimate Bitte blutig messen."
         }
-        val limit = formatGlucose(if (low) se.alarmLowMgDl else se.alarmHighMgDl, se.unit)
+        val lowFamily = kind == AlarmKind.LOW || kind == AlarmKind.LOW_HINT
+        val limitMg = when (kind) {
+            AlarmKind.LOW -> se.alarmLowMgDl
+            AlarmKind.LOW_HINT -> se.alarmLowHintMgDl
+            AlarmKind.HIGH -> se.alarmHighMgDl
+            AlarmKind.NO_DATA -> se.alarmLowMgDl
+        }
+        val limit = formatGlucose(limitMg, se.unit)
         // Sehr schneller Abfall: kann echt sein oder Druck auf dem Sensor - alarmiert wird trotzdem.
-        val hint = if (low && c.sensor.suddenDrop != null) {
+        val hint = if (lowFamily && c.sensor.suddenDrop != null) {
             " · sehr schneller Abfall, evtl. Druck auf dem Sensor – im Zweifel blutig messen"
         } else ""
-        return if (low) "Unterzucker: $value" to "Alarmgrenze ≤ $limit ${unitLabel(se.unit)}$hint"
-        else "Überzucker: $value" to "Alarmgrenze ≥ $limit ${unitLabel(se.unit)}"
+        return when (kind) {
+            AlarmKind.LOW -> "Unterzucker-Warnung: $value" to "Warngrenze ≤ $limit ${unitLabel(se.unit)}$hint"
+            AlarmKind.LOW_HINT -> "Unterzucker-Hinweis: $value" to "Hinweisgrenze ≤ $limit ${unitLabel(se.unit)}$hint"
+            AlarmKind.HIGH -> "Überzucker: $value" to "Alarmgrenze ≥ $limit ${unitLabel(se.unit)}"
+            AlarmKind.NO_DATA -> "" to ""
+        }
     }
 
     /** Alarm (oder "CLEAR") an alle verbundenen Uhren schicken. Ohne Verbindung kommt nichts an. */
@@ -173,8 +207,18 @@ class GlucoseAlerter(
 
     private fun post(kind: AlarmKind, c: GlucoseState.Content, se: Settings, now: Long, alert: Boolean) {
         val r = c.reading
-        // "Keine Werte" laeuft ueber den lauten Unterzucker-Kanal: es geht um ein moegliches Tief.
-        val low = kind != AlarmKind.HIGH
+        // "Keine Werte" laeuft ueber den lauten Warn-Kanal: es geht um ein moegliches kritisches Tief.
+        val channelId = when (kind) {
+            AlarmKind.LOW, AlarmKind.NO_DATA -> CHANNEL_LOW
+            AlarmKind.LOW_HINT -> CHANNEL_LOW_HINT
+            AlarmKind.HIGH -> CHANNEL_HIGH
+        }
+        val accentColor = when (kind) {
+            AlarmKind.LOW, AlarmKind.NO_DATA -> 0xFFD32F2F.toInt()
+            AlarmKind.LOW_HINT -> 0xFFFF9800.toInt()
+            AlarmKind.HIGH -> 0xFFF9A825.toInt()
+        }
+        val isHint = kind == AlarmKind.LOW_HINT
         val (title, text) = texts(kind, c, se, now)
         val open = PendingIntent.getActivity(
             app, 0,
@@ -186,16 +230,16 @@ class GlucoseAlerter(
             Intent(app, AlarmActionReceiver::class.java).setAction(AlarmActionReceiver.ACTION_SNOOZE),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
-        val n = NotificationCompat.Builder(app, if (low) CHANNEL_LOW else CHANNEL_HIGH)
+        val n = NotificationCompat.Builder(app, channelId)
             .setSmallIcon(R.drawable.ic_stat_glucose)
             .setContentTitle(title)
             .setContentText(text)
             .setStyle(NotificationCompat.BigTextStyle().bigText(text))
-            .setColor(if (low) 0xFFD32F2F.toInt() else 0xFFF9A825.toInt())
+            .setColor(accentColor)
             .setWhen(r.timestampEpochMillis).setShowWhen(true)
-            .setCategory(NotificationCompat.CATEGORY_ALARM)
+            .setCategory(if (isHint) NotificationCompat.CATEGORY_REMINDER else NotificationCompat.CATEGORY_ALARM)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-            .setPriority(NotificationCompat.PRIORITY_MAX)
+            .setPriority(if (isHint) NotificationCompat.PRIORITY_DEFAULT else NotificationCompat.PRIORITY_MAX)
             .setOnlyAlertOnce(!alert)
             .setContentIntent(open)
             .addAction(0, "30 min stumm", snooze)
@@ -208,8 +252,8 @@ class GlucoseAlerter(
     private fun createChannels() {
         val nm = app.getSystemService(NotificationManager::class.java) ?: return
         val pattern = longArrayOf(0, 600, 250, 600, 250, 600)
-        val low = NotificationChannel(CHANNEL_LOW, "Unterzucker-Alarm", NotificationManager.IMPORTANCE_HIGH).apply {
-            description = "Laut, mit Alarm-Lautstärke – auch wenn der Klingelton stumm ist."
+        val low = NotificationChannel(CHANNEL_LOW, "Unterzucker-Warnung", NotificationManager.IMPORTANCE_HIGH).apply {
+            description = "Kritisch – laut mit Alarm-Lautstärke, auch wenn der Klingelton stumm ist."
             // Alarm-Stream: ertoent mit der Wecker-Lautstaerke, unabhaengig vom Klingelton-Stummschalter.
             setSound(
                 RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM),
@@ -222,13 +266,19 @@ class GlucoseAlerter(
             vibrationPattern = pattern
             lockscreenVisibility = Notification.VISIBILITY_PUBLIC
         }
+        val lowHint = NotificationChannel(CHANNEL_LOW_HINT, "Unterzucker-Hinweis", NotificationManager.IMPORTANCE_DEFAULT).apply {
+            description = "Sanfte Vorwarnung mit normalem Benachrichtigungston, bevor die kritische Grenze erreicht wird."
+            enableVibration(true)
+            vibrationPattern = longArrayOf(0, 250, 150, 250)
+            lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+        }
         val high = NotificationChannel(CHANNEL_HIGH, "Überzucker-Alarm", NotificationManager.IMPORTANCE_HIGH).apply {
             description = "Normaler Benachrichtigungston mit Vibration."
             enableVibration(true)
             vibrationPattern = longArrayOf(0, 400, 200, 400)
             lockscreenVisibility = Notification.VISIBILITY_PUBLIC
         }
-        runCatching { nm.createNotificationChannel(low); nm.createNotificationChannel(high) }
+        runCatching { nm.createNotificationChannel(low); nm.createNotificationChannel(lowHint); nm.createNotificationChannel(high) }
     }
 
     private fun arrow(t: Trend): String = when (t) {
@@ -242,6 +292,7 @@ class GlucoseAlerter(
 
     companion object {
         const val CHANNEL_LOW = "glucose_alarm_low"
+        const val CHANNEL_LOW_HINT = "glucose_alarm_low_hint"
         const val CHANNEL_HIGH = "glucose_alarm_high"
         const val PATH_WATCH_ALARM = "/glucose-alarm"
         private const val NOTIF_ID = 1003

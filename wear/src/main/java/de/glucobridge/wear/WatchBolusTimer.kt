@@ -67,6 +67,7 @@ object WatchBolusTimer {
     private const val EXPIRE_MS = 120L * 60_000L
 
     private val clearListeners = CopyOnWriteArraySet<(String?) -> Unit>()
+    private val alertListeners = CopyOnWriteArraySet<(WatchBolusAlert?) -> Unit>()
     private val mainHandler = Handler(Looper.getMainLooper())
 
     fun addClearListener(listener: (String?) -> Unit) {
@@ -77,9 +78,18 @@ object WatchBolusTimer {
         clearListeners.remove(listener)
     }
 
+    fun addAlertListener(listener: (WatchBolusAlert?) -> Unit) {
+        alertListeners.add(listener)
+    }
+
+    fun removeAlertListener(listener: (WatchBolusAlert?) -> Unit) {
+        alertListeners.remove(listener)
+    }
+
     private fun notifyCleared(id: String?) {
         mainHandler.post {
             clearListeners.forEach { runCatching { it(id) } }
+            alertListeners.forEach { runCatching { it(null) } }
         }
     }
 
@@ -218,8 +228,10 @@ object WatchBolusTimer {
             isUpcoming = false
         )
         saveActiveAlert(context, alert)
+        mainHandler.post { alertListeners.forEach { runCatching { it(alert) } } }
         vibrate(context, strong = alert.critical || alert.hasWarning)
 
+        val inForegroundEntry = WatchEntryActivity.isForeground
         val show = Intent(context, BolusTimerActivity::class.java).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
             putExtra(EXTRA_TIMER_ID, alert.id)
@@ -237,19 +249,20 @@ object WatchBolusTimer {
                     else -> "Bolus ${alert.partIndex}/${alert.partTotal}: ${fmtUnits(alert.units)} IE"
                 }
                 val text = if (alert.hasWarning) alert.warningText else alert.mealTitle.ifBlank { "Mahlzeit" }
-                val n = Notification.Builder(context, CHANNEL_ID)
+                val nb = Notification.Builder(context, CHANNEL_ID)
                     .setSmallIcon(android.R.drawable.ic_dialog_info)
                     .setContentTitle(title)
                     .setContentText(text)
                     .setCategory(Notification.CATEGORY_ALARM)
                     .setVisibility(Notification.VISIBILITY_PUBLIC)
                     .setContentIntent(pi)
-                    .setFullScreenIntent(pi, true)
                     .setAutoCancel(true)
-                    .build()
-                nm.notify(NOTIF_ID, n)
+                if (!inForegroundEntry) {
+                    nb.setFullScreenIntent(pi, true)
+                }
+                nm.notify(NOTIF_ID, nb.build())
             }
-        } else {
+        } else if (!inForegroundEntry) {
             runCatching { context.startActivity(show) }
         }
         refreshWatchSurfaces(context)

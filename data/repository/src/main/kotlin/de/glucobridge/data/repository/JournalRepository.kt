@@ -401,7 +401,8 @@ class JournalRepository(
         val activitiesAdded: Int,
         val episodesAdded: Int,
         val notesAdded: Int,
-        val therapyRestored: Boolean
+        val therapyRestored: Boolean,
+        val plannedAdded: Int = 0
     )
 
     /**
@@ -503,6 +504,10 @@ class JournalRepository(
         val addedNotes = incoming.notes.filter { it.id.isNotEmpty() && it.id !in noteIds }
         if (addedNotes.isNotEmpty()) changedParts.add(JournalPart.NOTES)
 
+        val plannedIds = current.plannedBoluses.mapTo(HashSet()) { it.id }
+        val addedPlanned = incoming.plannedBoluses.filter { it.id.isNotEmpty() && it.id !in plannedIds }
+        if (addedPlanned.isNotEmpty()) changedParts.add(JournalPart.PLANNED)
+
         val nextTherapy = if (includeTherapy) {
             changedParts.add(JournalPart.THERAPY)
             incoming.therapy
@@ -516,7 +521,8 @@ class JournalRepository(
             activities = (current.activities + addedActivities).sortedBy { it.start },
             therapy = nextTherapy,
             episodes = current.episodes + addedEpisodes,
-            notes = (current.notes + addedNotes).sortedBy { it.time }
+            notes = (current.notes + addedNotes).sortedBy { it.time },
+            plannedBoluses = (current.plannedBoluses + addedPlanned).sortedBy { it.plannedTime }
         )
         if (changedParts.isNotEmpty()) {
             _journal.value = next
@@ -531,7 +537,8 @@ class JournalRepository(
             activitiesAdded = addedActivities.size,
             episodesAdded = addedEpisodes.size,
             notesAdded = addedNotes.size,
-            therapyRestored = includeTherapy
+            therapyRestored = includeTherapy,
+            plannedAdded = addedPlanned.size
         )
     }
 }

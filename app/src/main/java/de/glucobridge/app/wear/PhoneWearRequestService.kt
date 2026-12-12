@@ -72,6 +72,34 @@ class PhoneWearRequestService : WearableListenerService() {
                 }
                 return
             }
+            event.path == WatchEntryBridge.PATH_DRAFT_SYNC -> {
+                runBlocking {
+                    withTimeoutOrNull(WRITE_TIMEOUT_MS) {
+                        container.watchEntryBridge.handleDraftSync(event.data)
+                    }
+                }
+                return
+            }
+            event.path == WatchEntryBridge.PATH_DRAFT_VOICE -> {
+                runBlocking {
+                    withTimeoutOrNull(VOICE_TIMEOUT_MS) {
+                        container.watchEntryBridge.handleDraftVoice(event.sourceNodeId, event.data)
+                    }
+                }
+                return
+            }
+            event.path == WatchEntryBridge.PATH_POT_FINISH -> {
+                runBlocking {
+                    withTimeoutOrNull(WRITE_TIMEOUT_MS) {
+                        container.watchEntryBridge.handlePotFinish(event.data)
+                    }
+                }
+                return
+            }
+            event.path == WatchEntryBridge.PATH_POT_SCOOP -> {
+                container.watchEntryBridge.handlePotScoop(event.data)
+                return
+            }
             event.path.startsWith(WatchEntryBridge.PATH_WATCH_UNDO) -> {
                 val map = parseLines(event.data)
                 val entryId = map["entryId"].orEmpty().ifBlank {
@@ -154,6 +182,13 @@ class PhoneWearRequestService : WearableListenerService() {
                     val m = DataMapItem.fromDataItem(e.dataItem).dataMap
                     val bridge = (applicationContext as GlucoBridgeApp).container.watchEntryBridge
                     runBlocking { withTimeoutOrNull(WRITE_TIMEOUT_MS) { bridge.handleWatchEntry(m) } }
+                }
+                continue
+            }
+            if (path == WatchEntryBridge.PATH_DRAFT_SYNC) {
+                runCatching {
+                    val m = DataMapItem.fromDataItem(e.dataItem).dataMap
+                    (applicationContext as GlucoBridgeApp).container.watchEntryBridge.handleDraftSync(m)
                 }
                 continue
             }

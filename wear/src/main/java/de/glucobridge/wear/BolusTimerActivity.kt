@@ -119,8 +119,8 @@ class BolusTimerActivity : ComponentActivity() {
                                 val steps = (rotaryRest[0] / CROWN_PX_PER_STEP).toInt()
                                 if (steps != 0) {
                                     rotaryRest[0] -= steps * CROWN_PX_PER_STEP
-                                    // Krone nach rechts/oben -> Dosis erhoehen; nach links/unten -> reduzieren
-                                    val delta = -steps * step
+                                    // Krone nach oben -> Dosis erhoehen; nach unten -> reduzieren
+                                    val delta = steps * step
                                     val updated = (((selectedUnits + delta) / step).roundToInt() * step).coerceIn(step, 60.0)
                                     if (updated != selectedUnits) {
                                         selectedUnits = updated

@@ -43,7 +43,7 @@ class AppContainer(context: Context) {
     val journalRepository = de.glucobridge.data.repository.JournalRepository(
         de.glucobridge.data.repository.FileJournalStore(java.io.File(context.applicationContext.filesDir, "journal"))
     )
-    private val watchActivityLog = de.glucobridge.app.data.WatchActivityLog(context.applicationContext)
+    val watchActivityLog = de.glucobridge.app.data.WatchActivityLog(context.applicationContext)
 
     val glucoseRepository: GlucoseRepository = GlucoseRepositoryImpl(
         selector = selector,
@@ -95,6 +95,7 @@ class AppContainer(context: Context) {
     private val widgetSyncer = GlucoWidgetSyncer(context.applicationContext, glucoseRepository)
     val glucoseAlerter = GlucoseAlerter(context.applicationContext, glucoseRepository)
     val bolusTimerManager = BolusTimerManager(context.applicationContext, journalRepository, glucoseRepository)
+    val watchDraftStore = de.glucobridge.app.wear.WatchDraftStore(context.applicationContext)
     val watchEntryBridge = WatchEntryBridge(
         context = context.applicationContext,
         journalRepo = journalRepository,
@@ -102,7 +103,8 @@ class AppContainer(context: Context) {
         doseSuggester = doseSuggester,
         blsStore = blsStore,
         photoRecognizer = photoRecognizer,
-        bolusTimerManager = bolusTimerManager
+        bolusTimerManager = bolusTimerManager,
+        draftStore = watchDraftStore
     )
 
     // --- Export (Teil 2) ---

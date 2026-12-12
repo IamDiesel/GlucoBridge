@@ -13,6 +13,11 @@ import de.glucobridge.app.data.FoodLookup
 import de.glucobridge.app.data.JournalFiles
 import de.glucobridge.app.data.MealPhotos
 import de.glucobridge.app.data.OcrTextReader
+import de.glucobridge.app.data.SharedPrefsSettingsStore
+import de.glucobridge.app.data.WatchActivityLog
+import de.glucobridge.app.wear.SharedDraftItem
+import de.glucobridge.app.wear.SharedDraftSnapshot
+import de.glucobridge.app.wear.WatchDraftStore
 import de.glucobridge.core.model.Trend
 import de.glucobridge.data.repository.BlsStore
 import de.glucobridge.data.repository.JournalRepository
@@ -118,11 +123,16 @@ class JournalViewModel(
     val photoProblem: String? = null,
     private val aliases: PhotoAliasStore? = null,
     private val exportSettings: ExportSettingsStore? = null,
-    private val bolusTimerManager: BolusTimerManager? = null
+    private val bolusTimerManager: BolusTimerManager? = null,
+    private val watchDraftStore: WatchDraftStore? = null,
+    private val appSettingsStore: SharedPrefsSettingsStore? = null,
+    private val watchActivityLog: WatchActivityLog? = null
 ) : ViewModel() {
     val journal = repo.journal
     val glucoseSettings = glucose.settings
     val glucoseState = glucose.state
+    val sharedDraft: StateFlow<SharedDraftSnapshot?> =
+        watchDraftStore?.draft ?: MutableStateFlow(null)
 
     /** Entwurf einer neuen / bearbeiteten Mahlzeit liegt im ViewModel (ueberlebt Kamera- und Drehwechsel). */
     internal var freshDraft by mutableStateOf(newDraft(this))
@@ -1275,29 +1285,116 @@ class JournalViewModel(
     /** Eigene Lebensmittel-Datenbank (inkl. Garfaktoren) als CSV zum Teilen. */
     suspend fun shareFoodsCsv(): Intent? = journal.value?.let { files.shareFoodsCsv(it) }
 
-    /** Vollstaendiges Backup aller Datenbanken (Lebensmittel, Garfaktoren, Gerichte, Tagebuch, Aliase, BLS/Schweiz, Cache) als ZIP. */
-    suspend fun shareFullBackup(): Intent? {
+    data class BackupOptions(
+        val includeGlucose: Boolean = true,
+        val includeJournalAndHealth: Boolean = true,
+        val includeFoodsAndCatalogs: Boolean = true,
+        val includeReferences: Boolean = true,
+        val includePhotos: Boolean = true,
+        val includeSettings: Boolean = true
+    )
+
+    fun photoBackupStats(): Pair<Int, Long> =
+        photos.allPhotoFiles().size to photos.totalPhotoBytes()
+
+    suspend fun glucoseBackupCount(): Int =
+        glucose.exportHistoryBackup().first.size
+
+    /** Baut die vollstaendige Gesamtsicherung (v2) gemaess Auswahl zusammen. */
+    suspend fun buildFullBackup(options: BackupOptions = BackupOptions()): JournalFiles.FullBackupData? {
         val j = journal.value ?: return null
-        val backup = JournalFiles.FullBackupData(
-            journal = j,
-            photoAliases = aliases?.all().orEmpty(),
-            bls = bls.blsFoods(),
-            swiss = bls.swissFoods(),
-            searchCacheJson = lookup.exportCacheJson()
+        val filteredJournal = de.glucobridge.domain.Journal(
+            foods = if (options.includeFoodsAndCatalogs) j.foods else emptyList(),
+            templates = if (options.includeFoodsAndCatalogs) j.templates else emptyList(),
+            meals = if (options.includeJournalAndHealth) j.meals else emptyList(),
+            doses = if (options.includeJournalAndHealth) j.doses else emptyList(),
+            activities = if (options.includeJournalAndHealth) j.activities else emptyList(),
+            therapy = j.therapy,
+            episodes = if (options.includeJournalAndHealth) j.episodes else emptyList(),
+            notes = if (options.includeJournalAndHealth) j.notes else emptyList(),
+            plannedBoluses = if (options.includeJournalAndHealth) j.plannedBoluses else emptyList()
         )
-        return files.shareFullBackupZip(backup)
+        val (readings, lowDecs) = if (options.includeGlucose) {
+            glucose.exportHistoryBackup()
+        } else {
+            emptyList<de.glucobridge.core.model.GlucoseReading>() to emptyList()
+        }
+        return JournalFiles.FullBackupData(
+            journal = filteredJournal,
+            photoAliases = if (options.includeFoodsAndCatalogs) aliases?.all().orEmpty() else emptyList(),
+            bls = if (options.includeReferences) bls.blsFoods() else emptyList(),
+            swiss = if (options.includeReferences) bls.swissFoods() else emptyList(),
+            searchCacheJson = if (options.includeFoodsAndCatalogs) lookup.exportCacheJson() else null,
+            glucoseReadings = readings,
+            lowDecisions = lowDecs,
+            appSettingsLines = if (options.includeSettings) appSettingsStore?.exportLines().orEmpty() else emptyList(),
+            exportSettingsLines = if (options.includeSettings) exportSettings?.exportNonSensitiveLines().orEmpty() else emptyList(),
+            vessels = if (options.includeFoodsAndCatalogs) watchDraftStore?.vessels?.value.orEmpty() else emptyList(),
+            openPots = if (options.includeFoodsAndCatalogs) watchDraftStore?.openPots?.value.orEmpty() else emptyList(),
+            watchActivityLines = if (options.includeJournalAndHealth) watchActivityLog?.exportLines().orEmpty() else emptyList(),
+            libreSentText = if (options.includeJournalAndHealth) files.readLibreSentText() else null,
+            photoFiles = if (options.includePhotos) photos.allPhotoFiles() else emptyList()
+        )
+    }
+
+    /** Gesamtsicherung als .zip zum Teilen. */
+    suspend fun shareFullBackup(options: BackupOptions = BackupOptions()): Intent? =
+        buildFullBackup(options)?.let { files.shareFullBackupZip(it) }
+
+    /** Gesamtsicherung direkt in eine gewaehlte Zieldatei schreiben. */
+    suspend fun saveFullBackupToUri(uri: Uri, options: BackupOptions = BackupOptions()): Boolean {
+        val data = buildFullBackup(options) ?: return false
+        files.writeFullBackupToUri(uri, data)
+        return true
     }
 
     suspend fun readFullBackup(uri: Uri): JournalFiles.FullBackupData = files.readFullBackupZip(uri)
 
     suspend fun restoreFullBackup(
         data: JournalFiles.FullBackupData,
-        includeTherapy: Boolean,
-        includeReferences: Boolean
+        sourceUri: Uri? = null,
+        includeGlucose: Boolean = true,
+        includePhotos: Boolean = true,
+        includeTherapy: Boolean = false,
+        includeAppSettings: Boolean = false,
+        includeReferences: Boolean = true
     ): String {
+        var appSettingsRestored = false
+        if (includeAppSettings && data.appSettingsLines.isNotEmpty() && appSettingsStore != null) {
+            var restoredSettings = appSettingsStore.importLines(data.appSettingsLines)
+            if (includeGlucose && data.glucoseReadings.isNotEmpty() && restoredSettings.historyRetentionDays > 0) {
+                val oldest = data.glucoseReadings.minOf { it.timestampEpochMillis }
+                val cutoff = System.currentTimeMillis() - restoredSettings.historyRetentionDays * 86_400_000L
+                if (oldest < cutoff) {
+                    restoredSettings = restoredSettings.copy(historyRetentionDays = 0)
+                    appSettingsStore.save(restoredSettings)
+                }
+            }
+            glucose.updateSettings { restoredSettings }
+            appSettingsRestored = true
+        }
+        val exportCfgRestored = if (includeAppSettings && data.exportSettingsLines.isNotEmpty()) {
+            exportSettings?.importNonSensitiveLines(data.exportSettingsLines) == true
+        } else false
+
         val summary = repo.mergeBackup(data.journal, includeTherapy = includeTherapy)
+        if (summary.plannedAdded > 0) {
+            bolusTimerManager?.scheduleAllPending()
+        }
+        val (glucoseAdded, lowAdded) = if (includeGlucose) {
+            glucose.restoreHistoryBackup(data.glucoseReadings, data.lowDecisions)
+        } else 0 to 0
+
         val aliasAdded = aliases?.mergeAll(data.photoAliases) ?: 0
         val cacheAdded = data.searchCacheJson?.let { lookup.importCacheJson(it) } ?: 0
+        val vesselsAdded = watchDraftStore?.mergeVessels(data.vessels) ?: 0
+        val potsAdded = watchDraftStore?.mergeOpenPots(data.openPots) ?: 0
+        val watchLogAdded = if (watchActivityLog?.importLines(data.watchActivityLines) == true) 1 else 0
+        val libreSentAdded = files.mergeLibreSentText(data.libreSentText)
+        val photosAdded = if (includePhotos && sourceUri != null && data.photoCount > 0) {
+            files.restorePhotosFromBackupZip(sourceUri, photos)
+        } else 0
+
         var blsSaved = 0
         var swissSaved = 0
         if (includeReferences) {
@@ -1312,16 +1409,28 @@ class JournalViewModel(
             if (blsSaved > 0 || swissSaved > 0) loadDbCounts()
         }
         val parts = buildList {
+            if (glucoseAdded > 0) add("$glucoseAdded Glukosewerte")
+            if (lowAdded > 0) add("$lowAdded Tief-Bewertungen")
             if (summary.foodsAdded > 0) add("${summary.foodsAdded} Lebensmittel neu")
             if (summary.foodsUpdated > 0) add("${summary.foodsUpdated} Lebensmittel ergänzt")
             if (summary.templatesAdded > 0) add("${summary.templatesAdded} Gerichte")
             if (summary.mealsAdded > 0) add("${summary.mealsAdded} Mahlzeiten")
             if (summary.dosesAdded > 0) add("${summary.dosesAdded} Gaben")
+            if (summary.activitiesAdded > 0) add("${summary.activitiesAdded} Aktivitäten")
+            if (summary.episodesAdded > 0) add("${summary.episodesAdded} Verläufe")
+            if (summary.notesAdded > 0) add("${summary.notesAdded} Notizen")
+            if (summary.plannedAdded > 0) add("${summary.plannedAdded} Timer")
+            if (vesselsAdded > 0) add("$vesselsAdded Topf-Taras")
+            if (potsAdded > 0) add("$potsAdded offene Töpfe")
             if (aliasAdded > 0) add("$aliasAdded Foto-Zuordnungen")
+            if (photosAdded > 0) add("$photosAdded Fotos")
             if (cacheAdded > 0) add("$cacheAdded Suchcache-Einträge")
             if (blsSaved > 0) add("BLS ($blsSaved)")
             if (swissSaved > 0) add("Schweizer DB ($swissSaved)")
-            if (summary.therapyRestored) add("Therapie-Einstellungen")
+            if (watchLogAdded > 0) add("Uhr-Bewegungsprotokoll")
+            if (libreSentAdded > 0) add("Libre-Übertragsstatus ($libreSentAdded)")
+            if (summary.therapyRestored) add("Therapie-Faktoren")
+            if (appSettingsRestored || exportCfgRestored) add("App-Einstellungen")
         }
         return if (parts.isEmpty()) "Alle Daten aus dem Backup waren bereits vorhanden." else "Übernommen: ${parts.joinToString(", ")}."
     }
@@ -1330,6 +1439,78 @@ class JournalViewModel(
     fun activeInsulin(now: Long): Double {
         val j = journal.value ?: return 0.0
         return j.therapy.bolusCurve().active(j.doses, now)
+    }
+
+    internal fun publishPhoneDraft(draft: MealDraft) {
+        val store = watchDraftStore ?: return
+        if (!draft.edit.isNew) return
+        val scaledItems = draft.scaled
+        if (scaledItems.isEmpty()) return
+
+        val foodsById = journal.value?.foods?.associateBy { it.id }.orEmpty()
+        val sharedItems = scaledItems.mapIndexed { idx, mi ->
+            val food = foodsById[mi.foodId]
+            val altC = if (food != null && food.hasCookConversion()) {
+                if (mi.cooked) food.carbsPer100g else food.effectiveCarbsPer100g(cooked = true)
+            } else 0.0
+            SharedDraftItem(
+                id = "ph_${idx + 1}",
+                name = mi.name,
+                grams = mi.grams,
+                carbsPer100g = mi.carbsPer100g,
+                foodId = mi.foodId,
+                source = if (draft.potSourceItems != null) "WEIGHED" else "SPOKEN_MATCH",
+                cooked = mi.cooked,
+                altCarbsPer100g = altC
+            )
+        }
+        val title = draft.mealName.ifBlank { draft.templateName }.ifBlank { draft.dishName }
+        val cur = store.draft.value
+        val sameItems = cur != null &&
+            cur.items.size == sharedItems.size &&
+            cur.title == title &&
+            cur.templateId == draft.templateId &&
+            cur.items.zip(sharedItems).all { (a, b) ->
+                a.name == b.name &&
+                    kotlin.math.abs(a.grams - b.grams) < 0.1 &&
+                    kotlin.math.abs(a.carbsPer100g - b.carbsPer100g) < 0.05 &&
+                    a.foodId == b.foodId
+            }
+        if (sameItems) return
+
+        val draftId = draft.syncedDraftId.ifBlank { newId() }
+        val nextRev = maxOf(draft.syncedRev, cur?.takeIf { it.draftId == draftId }?.rev ?: 0) + 1
+        draft.syncedDraftId = draftId
+        draft.syncedRev = nextRev
+        store.updateDraft(
+            SharedDraftSnapshot(
+                draftId = draftId,
+                rev = nextRev,
+                updatedAt = System.currentTimeMillis(),
+                origin = "PHONE",
+                mode = cur?.takeIf { it.draftId == draftId }?.mode ?: "PLATE",
+                title = title,
+                templateId = draft.templateId,
+                saveAsFavorite = draft.templateName.isNotBlank(),
+                defaultSeaMin = draft.lead.takeIf { it > 0 },
+                defaultSplitSpec = "",
+                items = sharedItems
+            )
+        )
+    }
+
+    fun clearSharedDraft() {
+        watchDraftStore?.clearDraft(origin = "PHONE")
+    }
+
+    fun recordFinishedPot(
+        name: String,
+        carbsPer100g: Double,
+        netGrams: Double,
+        scoopedGrams: Double,
+        templateId: String = ""
+    ) {
+        watchDraftStore?.recordOpenPot(name, carbsPer100g, netGrams, scoopedGrams, templateId)
     }
 
     /**

@@ -119,7 +119,7 @@ fun SettingsScreen(
 
     when (selectedCategory) {
         null -> SettingsHubList(settings, journal, vm, onSelectCategory, modifier)
-        SettingsCategory.ACCOUNT_DISPLAY -> AccountDisplaySettings(vm, modifier)
+        SettingsCategory.ACCOUNT_DISPLAY -> AccountDisplaySettings(vm, onSelectCategory, modifier)
         SettingsCategory.TREND_FORECAST -> TrendTab(vm, modifier)
         SettingsCategory.THERAPY -> TherapySettingsCategory(vm, journalVm, journal, onSelectCategory, modifier)
         SettingsCategory.ALARMS_POLL -> AlarmsAndPollSettings(vm, journal, onSelectCategory, modifier)
@@ -169,7 +169,7 @@ private fun SettingsHubList(
         Triple(
             SettingsCategory.ALARMS_POLL,
             (if (settings.backgroundEnabled) "Hintergrund aktiv (${settings.pollIntervalMin} min)" else "Hintergrund aus") +
-                (if (settings.alarmLowEnabled || settings.alarmHighEnabled) " · BZ-Alarme ein" else "") +
+                (if (settings.alarmLowEnabled || settings.alarmLowHintEnabled || settings.alarmHighEnabled) " · BZ-Alarme ein" else "") +
                 (if (settings.basalReminderEnabled) " · Basal-Wecker ein" else ""),
             "Abrufintervall, BZ-Alarme sowie Wecker & Erinnerungen für Basal/SEA/Split"
         ),
@@ -233,9 +233,14 @@ private fun SettingsHubList(
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
-private fun AccountDisplaySettings(vm: GlucoseViewModel, modifier: Modifier = Modifier) {
+private fun AccountDisplaySettings(
+    vm: GlucoseViewModel,
+    onSelectCategory: (SettingsCategory?) -> Unit,
+    modifier: Modifier = Modifier
+) {
     val settings by vm.settings.collectAsStateWithLifecycle()
     val ctx = LocalContext.current
+    val exportManager = remember { (ctx.applicationContext as GlucoBridgeApp).container.exportManager }
     Column(modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp)) {
         SectionTitle("Zielbereich")
         Text(
@@ -350,28 +355,50 @@ private fun AccountDisplaySettings(vm: GlucoseViewModel, modifier: Modifier = Mo
 
         Spacer(Modifier.height(24.dp))
         SectionTitle("Konto")
+        var storedCount by remember { mutableStateOf<Int?>(null) }
+        var confirmLogout by remember { mutableStateOf(false) }
+        LaunchedEffect(confirmLogout) {
+            storedCount = runCatching { exportManager.stored().count }.getOrNull()
+        }
         Text(
-            "Einstellungen werden sofort gespeichert. Abmelden entfernt die Sitzung und den gespeicherten Verlauf von diesem Gerät (lokale Tagebuch-/Katalogdaten bleiben).",
+            "Einstellungen werden sofort gespeichert. Abmelden löscht Libre-Sitzung, Glukoseverlauf und Tief-Bewertungen von diesem Gerät. Tagebuch, Lebensmittel, Favoriten, Fotos und App-Einstellungen bleiben erhalten.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
         Spacer(Modifier.height(8.dp))
-        var confirmLogout by remember { mutableStateOf(false) }
-        OutlinedButton(
-            onClick = { confirmLogout = true },
-            colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error)
-        ) { Text("Abmelden") }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(
+                onClick = { confirmLogout = true },
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error)
+            ) { Text("Abmelden") }
+            OutlinedButton(onClick = { onSelectCategory(SettingsCategory.DATA_BACKUP) }) {
+                Text("Zur Gesamtsicherung")
+            }
+        }
         if (confirmLogout) {
             AlertDialog(
                 onDismissRequest = { confirmLogout = false },
-                title = { Text("Abmelden?") },
-                text = { Text("Die Sitzung und der gespeicherte Glukoseverlauf werden gelöscht. Es werden keine Werte mehr abgerufen oder an die Uhr gesendet.") },
+                title = { Text("Wirklich abmelden?") },
+                text = {
+                    val countTxt = storedCount?.let { "$it gespeicherte Glukosewerte" } ?: "der gespeicherte Glukoseverlauf"
+                    Text(
+                        "Die Sitzung, $countTxt und Tief-Bewertungen werden gelöscht (LibreLinkUp liefert beim erneuten Login nur ca. 12 h Verlauf zurück). Tagebuch, Lebensmittel, Fotos & Einstellungen bleiben erhalten."
+                    )
+                },
                 confirmButton = {
                     TextButton(onClick = { confirmLogout = false; vm.logout() }) {
                         Text("Abmelden", color = MaterialTheme.colorScheme.error)
                     }
                 },
-                dismissButton = { TextButton(onClick = { confirmLogout = false }) { Text("Abbrechen") } }
+                dismissButton = {
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        TextButton(onClick = {
+                            confirmLogout = false
+                            onSelectCategory(SettingsCategory.DATA_BACKUP)
+                        }) { Text("Vorher sichern") }
+                        TextButton(onClick = { confirmLogout = false }) { Text("Abbrechen") }
+                    }
+                }
             )
         }
         Spacer(Modifier.height(16.dp))
@@ -525,7 +552,7 @@ private fun AlarmsAndPollSettings(
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
-        if (!settings.backgroundEnabled && (settings.alarmLowEnabled || settings.alarmHighEnabled)) {
+        if (!settings.backgroundEnabled && (settings.alarmLowEnabled || settings.alarmLowHintEnabled || settings.alarmHighEnabled)) {
             Spacer(Modifier.height(8.dp))
             Text(
                 "Der Hintergrund-Abruf ist aus – Alarme kommen dann nur bei geöffneter App.",
@@ -539,30 +566,78 @@ private fun AlarmsAndPollSettings(
         Spacer(Modifier.height(8.dp))
 
         SwitchRow(
-            title = "Unterzucker-Alarm",
-            description = "Am Handy mit Wecker-Lautstärke, auch wenn der Klingelton stumm ist.",
+            title = "Unterzucker-Hinweis (Vorwarnung)",
+            description = "Sanfter Hinweis mit normalem Benachrichtigungston, bevor die kritische Schwelle erreicht wird.",
+            checked = settings.alarmLowHintEnabled,
+            onChange = { on ->
+                vm.updateSettings { cur ->
+                    val adjustedHint = if (on && cur.alarmLowEnabled && cur.alarmLowHintMgDl <= cur.alarmLowMgDl) {
+                        (cur.alarmLowMgDl + 10).coerceAtMost(140)
+                    } else cur.alarmLowHintMgDl
+                    cur.copy(alarmLowHintEnabled = on, alarmLowHintMgDl = adjustedHint)
+                }
+                if (on && settings.alarmOnPhone) ensureNotificationPermission()
+            }
+        )
+        if (settings.alarmLowHintEnabled) {
+            Text(
+                "Hinweis bei ≤ ${formatGlucose(settings.alarmLowHintMgDl, settings.unit)} ${unitLabel(settings.unit)}",
+                style = MaterialTheme.typography.bodyLarge
+            )
+            Slider(
+                value = settings.alarmLowHintMgDl.toFloat(),
+                onValueChange = { v ->
+                    val stepped = (v / 5f).roundToInt() * 5
+                    vm.updateSettings { cur ->
+                        val minHint = if (cur.alarmLowEnabled) (cur.alarmLowMgDl + 5).coerceAtMost(140) else 50
+                        cur.copy(alarmLowHintMgDl = stepped.coerceIn(minHint, 140))
+                    }
+                },
+                valueRange = 50f..140f,
+                steps = ((140 - 50) / 5) - 1
+            )
+            OutlinedButton(onClick = { openChannel(GlucoseAlerter.CHANNEL_LOW_HINT) }) { Text("Ton & Vibration für Hinweis ändern") }
+            Spacer(Modifier.height(12.dp))
+        }
+
+        SwitchRow(
+            title = "Unterzucker-Warnung (kritisch)",
+            description = "Laut mit Wecker-Lautstärke, auch wenn der Klingelton stumm ist.",
             checked = settings.alarmLowEnabled,
             onChange = { on ->
-                vm.updateSettings { it.copy(alarmLowEnabled = on) }
+                vm.updateSettings { cur ->
+                    val adjustedHint = if (on && cur.alarmLowHintEnabled && cur.alarmLowHintMgDl <= cur.alarmLowMgDl) {
+                        (cur.alarmLowMgDl + 10).coerceAtMost(140)
+                    } else cur.alarmLowHintMgDl
+                    cur.copy(alarmLowEnabled = on, alarmLowHintMgDl = adjustedHint)
+                }
                 if (on && settings.alarmOnPhone) ensureNotificationPermission()
             }
         )
         if (settings.alarmLowEnabled) {
             Text(
-                "Auslösen bei ≤ ${formatGlucose(settings.alarmLowMgDl, settings.unit)} ${unitLabel(settings.unit)}",
+                "Warnung bei ≤ ${formatGlucose(settings.alarmLowMgDl, settings.unit)} ${unitLabel(settings.unit)}",
                 style = MaterialTheme.typography.bodyLarge
             )
             Slider(
                 value = settings.alarmLowMgDl.toFloat(),
-                onValueChange = { v -> vm.updateSettings { it.copy(alarmLowMgDl = (v / 5f).roundToInt() * 5) } },
+                onValueChange = { v ->
+                    val stepped = ((v / 5f).roundToInt() * 5).coerceIn(40, 120)
+                    vm.updateSettings { cur ->
+                        val nextHint = if (cur.alarmLowHintEnabled && cur.alarmLowHintMgDl <= stepped) {
+                            (stepped + 10).coerceAtMost(140)
+                        } else cur.alarmLowHintMgDl
+                        cur.copy(alarmLowMgDl = stepped, alarmLowHintMgDl = nextHint)
+                    }
+                },
                 valueRange = 40f..120f,
                 steps = ((120 - 40) / 5) - 1
             )
-            OutlinedButton(onClick = { openChannel(GlucoseAlerter.CHANNEL_LOW) }) { Text("Ton & Vibration am Handy ändern") }
+            OutlinedButton(onClick = { openChannel(GlucoseAlerter.CHANNEL_LOW) }) { Text("Ton & Vibration für Warnung ändern") }
             Spacer(Modifier.height(12.dp))
             SwitchRow(
                 title = "Alarm, wenn Werte ausbleiben",
-                description = "Kommen seit 5 Minuten keine Werte mehr, während der Wert fiel und Tief in Reichweite war, wird wie bei Unterzucker alarmiert.",
+                description = "Kommen seit 5 Minuten keine Werte mehr, während der Wert fiel und Tief in Reichweite war, wird wie bei Unterzucker-Warnung alarmiert.",
                 checked = settings.gapAlarmEnabled,
                 onChange = { on -> vm.updateSettings { it.copy(gapAlarmEnabled = on) } }
             )
@@ -904,7 +979,7 @@ private fun WatchAndAutoSettings(vm: GlucoseViewModel, modifier: Modifier = Modi
         )
         SwitchRow(
             title = "Alarm-Banner in Android Auto",
-            description = "Zeigt bei Unter-/Überzucker ein kurzes Hinweis-Banner im Auto-Display neben Maps/Spotify.",
+            description = "Zeigt bei Unter-/Überzucker ein kurzes Hinweis-Banner im Auto-Display neben Maps/Spotify – nur solange Android Auto aktiv verbunden ist (keine doppelte Handy-Benachrichtigung).",
             checked = settings.androidAutoAlerts,
             onChange = { on -> vm.updateSettings { it.copy(androidAutoAlerts = on) } }
         )
@@ -1121,7 +1196,14 @@ private fun DataAndBackupSettings(
 
         if (journal != null) {
             Spacer(Modifier.height(16.dp))
-            DataSection(journalVm, journal)
+            DataSection(
+                vm = journalVm,
+                j = journal,
+                onBackupRestored = {
+                    reload++
+                    cfg = store.load()
+                }
+            )
         }
 
         HorizontalDivider(Modifier.padding(vertical = 16.dp))
@@ -1135,7 +1217,7 @@ private fun DataAndBackupSettings(
             style = MaterialTheme.typography.bodyLarge
         )
         Text(
-            "Jeder abgerufene Glukosewert wird lokal gespeichert. Beim Abmelden wird der Verlauf gelöscht.",
+            "Jeder abgerufene Glukosewert wird lokal gespeichert. Beim Abmelden wird der Verlauf gelöscht — mit der Gesamtsicherung (.zip) oben kannst du ihn zuvor sichern und später wiederherstellen.",
             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant
         )
         Spacer(Modifier.height(12.dp))

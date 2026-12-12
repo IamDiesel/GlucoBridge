@@ -183,6 +183,9 @@ class MainActivity : ComponentActivity(), DataClient.OnDataChangedListener {
                     WatchEntryStore.PATH_CATALOG -> {
                         WatchEntryStore.saveCatalog(this, DataMapItem.fromDataItem(item).dataMap)
                     }
+                    WatchEntryStore.PATH_DRAFT_SYNC -> {
+                        WatchEntryStore.handleRemoteDraftDataMap(this, DataMapItem.fromDataItem(item).dataMap)
+                    }
                 }
             }
             buffer.release()
@@ -209,6 +212,9 @@ class MainActivity : ComponentActivity(), DataClient.OnDataChangedListener {
                 }
                 WatchEntryStore.PATH_CATALOG -> {
                     WatchEntryStore.saveCatalog(this, DataMapItem.fromDataItem(e.dataItem).dataMap)
+                }
+                WatchEntryStore.PATH_DRAFT_SYNC -> {
+                    WatchEntryStore.handleRemoteDraftDataMap(this, DataMapItem.fromDataItem(e.dataItem).dataMap)
                 }
             }
         }

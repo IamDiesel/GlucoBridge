@@ -47,7 +47,7 @@
             android:excludeFromRecents="true"
             android:launchMode="singleTop"
             android:showWhenLocked="true"
-            android:taskAffinity=""
+            android:taskAffinity="de.glucobridge.wear.alarm"
             android:theme="@style/AppTheme"
             android:turnScreenOn="true" />
 
@@ -58,7 +58,7 @@
             android:excludeFromRecents="true"
             android:launchMode="singleTop"
             android:showWhenLocked="true"
-            android:taskAffinity=""
+            android:taskAffinity="de.glucobridge.wear.timer"
             android:theme="@style/AppTheme"
             android:turnScreenOn="true" />
 
@@ -67,7 +67,7 @@
             android:name=".WatchEntryActivity"
             android:exported="true"
             android:launchMode="singleTop"
-            android:taskAffinity=""
+            android:taskAffinity="de.glucobridge.wear.entry"
             android:theme="@style/EntryTheme" />
 
         <!-- Nach App-Update: Kachel und Complications neu anfordern.
@@ -107,6 +107,10 @@
                 <action android:name="com.google.android.gms.wearable.DATA_CHANGED" />
                 <data android:scheme="wear" android:host="*" android:pathPrefix="/watch-voice-state" />
             </intent-filter>
+            <intent-filter>
+                <action android:name="com.google.android.gms.wearable.DATA_CHANGED" />
+                <data android:scheme="wear" android:host="*" android:pathPrefix="/watch-draft-sync" />
+            </intent-filter>
             <!-- Alarm-Nachricht vom Handy -->
             <intent-filter>
                 <action android:name="com.google.android.gms.wearable.MESSAGE_RECEIVED" />
@@ -131,6 +135,10 @@
             <intent-filter>
                 <action android:name="com.google.android.gms.wearable.MESSAGE_RECEIVED" />
                 <data android:scheme="wear" android:host="*" android:pathPrefix="/watch-entry-ack" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="com.google.android.gms.wearable.MESSAGE_RECEIVED" />
+                <data android:scheme="wear" android:host="*" android:pathPrefix="/watch-draft-sync" />
             </intent-filter>
         </service>
 

@@ -91,22 +91,32 @@ object VoiceMealAssistant {
         "der", "die", "das", "ein", "eine", "einen", "einem", "einer",
         "zum", "zur", "zu", "fuer", "aus", "von", "vom", "als", "beim", "bei"
     )
+    private val HEADER_TRAILING_FILLERS = setOf(
+        "mit", "und", "oder", "nur", "heute", "aber", "davon", "darin", "plus", "dazu", "bitte", "noch"
+    )
+    private val BARE_QUANTITY_ONLY = Regex(
+        """^\s*(?:ca\.?|circa|etwa|nur)?\s*(?:\d+(?:[.,]\d+)?|ein(?:e[mnrs]?)?|zwei|drei|vier|fünf|fuenf|sechs|sieben|acht|halb(?:e[rs]?)?)\s*(?:g|gr|gramm|ml|milliliter|l|kh|kohlenhydrate|scheiben?|stück(?:e)?|stueck(?:e)?|becher|gläser|glaeser|glas|tassen?|portion(?:en)?|teller|kugeln?|el|tl|löffel|loeffel)?\s*$""",
+        RegexOption.IGNORE_CASE
+    )
     private const val MAX_QUESTIONS = 4
     private const val AMBIGUOUS_CARB_SPREAD = 8.0
 
-    fun startSession(
-        sessionId: String,
-        spokenText: String,
-        journal: Journal,
-        blsFoods: List<BlsFood> = emptyList(),
-        aiFoods: List<RecognizedFood> = emptyList()
-    ): VoiceAssistantState {
-        var work = spokenText.trim()
-        if (work.isBlank()) {
-            return VoiceAssistantState(sessionId = sessionId, title = "Spracheingabe", rawUtterance = spokenText)
-        }
+    private data class TemplateScore(
+        val tpl: MealTemplate,
+        val score: Int,
+        val tMatched: Int,
+        val qMatched: Int,
+        val exact: Boolean,
+        val contentExact: Boolean,
+        val allQueryInTemplate: Boolean,
+        val allTemplateInQuery: Boolean
+    ) {
+        val isFullCoverage: Boolean
+            get() = exact || contentExact || (allQueryInTemplate && allTemplateInQuery)
+    }
 
-        // 1. Tageszeit & expliziten Favoriten-Wunsch aus der Sprache loesen
+    private fun extractTagsAndFavorite(spokenText: String): Triple<String, MealTag?, Boolean> {
+        var work = VoiceMealParser.normalizeSpokenNumbers(spokenText.trim())
         var detectedTag: MealTag? = null
         for ((rx, tag) in TAG_TOKENS) {
             if (rx.containsMatchIn(work)) {
@@ -119,6 +129,22 @@ object VoiceMealAssistant {
             work = work.replace(FAVORITE_WORD, " ")
         }
         work = work.replace(Regex("""\s+"""), " ").trim().trim(',', ';', ':')
+        return Triple(work, detectedTag, explicitFavorite)
+    }
+
+    fun startSession(
+        sessionId: String,
+        spokenText: String,
+        journal: Journal,
+        blsFoods: List<BlsFood> = emptyList(),
+        aiFoods: List<RecognizedFood> = emptyList()
+    ): VoiceAssistantState {
+        if (spokenText.isBlank()) {
+            return VoiceAssistantState(sessionId = sessionId, title = "Spracheingabe", rawUtterance = spokenText)
+        }
+
+        // 1. Tageszeit & expliziten Favoriten-Wunsch aus der Sprache loesen
+        val (work, detectedTag, explicitFavorite) = extractTagsAndFavorite(spokenText)
 
         // 2. Trenner ("darin", ":", ...) oder natuerlicher Uebergang zu Mengen/Zutaten -> Kopf + Aenderungen
         val (headerPart, overridesRaw) = splitHeaderAndOverrides(work, detectedTag, explicitFavorite, journal.templates)
@@ -135,9 +161,13 @@ object VoiceMealAssistant {
             val qContent = contentTokens(headerPart)
             val qPlain = plainContentTokens(headerPart)
             val tPlain = plainContentTokens(topName)
+            val mutualCoverage = qPlain.isNotEmpty() && tPlain.isNotEmpty() &&
+                qPlain.all { q -> tPlain.any { t -> tokenMatches(q, t) } } &&
+                tPlain.all { t -> qPlain.any { q -> tokenMatches(t, q) } }
             val exactTop = FoodSearch.fold(topName) == FoodSearch.fold(headerPart) ||
                 (qContent.isNotEmpty() && contentTokens(topName) == qContent) ||
-                (qPlain.isNotEmpty() && (tPlain == qPlain || tPlain.joinToString("") == qPlain.joinToString("")))
+                (qPlain.isNotEmpty() && (tPlain == qPlain || tPlain.joinToString("") == qPlain.joinToString(""))) ||
+                mutualCoverage
             if (!exactTop && top - second < 400) {
                 val q = VoiceQuestion(
                     id = "q_fav",
@@ -325,6 +355,65 @@ object VoiceMealAssistant {
         aiFoods: List<RecognizedFood> = emptyList()
     ): VoiceAssistantState = applySpokenClauses(state, spokenMod, journal, BlsIndex.of(blsFoods), aiFoods)
 
+    fun applyFollowUpToItems(
+        baseState: VoiceAssistantState,
+        spokenText: String,
+        journal: Journal,
+        blsFoods: List<BlsFood> = emptyList(),
+        aiFoods: List<RecognizedFood> = emptyList()
+    ): VoiceAssistantState {
+        if (baseState.items.isEmpty() && baseState.baseTemplateId.isBlank()) {
+            return startSession(baseState.sessionId, spokenText, journal, blsFoods, aiFoods)
+        }
+        val (work, detectedTag, explicitFavorite) = extractTagsAndFavorite(spokenText)
+        val (headerPart, overridesRaw) = splitHeaderAndOverrides(work, detectedTag, explicitFavorite, journal.templates)
+        val topMatch = if (headerPart.isNotBlank()) {
+            scoreTemplateMatches(headerPart, detectedTag, journal.templates).firstOrNull()
+        } else null
+
+        val existingMatchIdx = if (headerPart.isNotBlank()) {
+            findMatchingItemIndex(headerPart, baseState.items, journal.foods)
+        } else -1
+        val overridesIsBareQuantity = overridesRaw.isNotBlank() && BARE_QUANTITY_ONLY.matches(overridesRaw)
+        val isExistingItemQuantityEdit = !explicitFavorite && existingMatchIdx >= 0 && (
+            overridesIsBareQuantity ||
+                (baseState.baseTemplateId.isNotBlank() && topMatch?.tpl?.id != baseState.baseTemplateId && (topMatch?.tpl?.items?.size ?: 0) <= baseState.items.size)
+            )
+
+        if (!isExistingItemQuantityEdit && topMatch != null && topMatch.isFullCoverage && (
+                explicitFavorite ||
+                    topMatch.tpl.items.size >= 2 ||
+                    existingMatchIdx < 0
+                )
+        ) {
+            val tpl = topMatch.tpl
+            val blsIndex = BlsIndex.of(blsFoods)
+            if (baseState.baseTemplateId == tpl.id) {
+                return applySpokenClauses(baseState, overridesRaw, journal, blsIndex, aiFoods)
+            }
+            val mergedItems = baseState.items.toMutableList()
+            for (tplEntry in itemsFromTemplate(tpl, journal)) {
+                if (findMatchingItemIndex(tplEntry.item.name, mergedItems, journal.foods) < 0) {
+                    mergedItems += tplEntry.copy(id = nextItemId(mergedItems))
+                }
+            }
+            val preferTemplateMeta = baseState.baseTemplateId.isBlank() || tpl.items.size > baseState.items.size
+            val nextBase = baseState.copy(
+                rev = baseState.rev + 1,
+                title = if (preferTemplateMeta) tpl.name else baseState.title,
+                mealTag = baseState.mealTag ?: detectedTag ?: tpl.tags.firstOrNull(),
+                baseTemplateId = if (preferTemplateMeta) tpl.id else baseState.baseTemplateId,
+                baseTemplateName = if (preferTemplateMeta) tpl.name else baseState.baseTemplateName,
+                items = mergedItems,
+                defaultSeaMin = baseState.defaultSeaMin ?: tpl.defaultSeaMin,
+                defaultSplitSpec = baseState.defaultSplitSpec.ifBlank { tpl.defaultSplitSpec }
+            )
+            return applySpokenClauses(nextBase, overridesRaw, journal, blsIndex, aiFoods)
+        }
+
+        return applyFollowUpVoice(baseState, VoiceMealParser.normalizeSpokenNumbers(spokenText), journal, blsFoods, aiFoods)
+    }
+
     fun updateItemGrams(state: VoiceAssistantState, itemId: String, newGrams: Double): VoiceAssistantState {
         if (newGrams <= 0.0) return removeItem(state, itemId)
         val clamped = roundGrams(newGrams.coerceIn(1.0, 1500.0))
@@ -372,32 +461,44 @@ object VoiceMealAssistant {
                 continue
             }
 
-            // Bei aktivem Favoriten zuerst gegen vorhandene Zutaten abgleichen ("100g Banane", "2 Scheiben Brot")
-            if (state.baseTemplateId.isNotBlank()) {
+            // Gegen bereits vorhandene Zutaten auf Teller/Topf/Favorit abgleichen ("100g Banane" ersetzt, "noch 15g Müsli dazu" addiert)
+            if (items.isNotEmpty()) {
                 val idx = findMatchingItemIndex(seg.foodPhrase, items, journal.foods)
                 if (idx >= 0) {
                     val existing = items[idx]
                     val linkedFood = existing.item.foodId.takeIf { it.isNotBlank() }?.let { fid ->
                         journal.foods.firstOrNull { it.id == fid }
                     }
-                    val newGrams = when {
+                    val parsedGrams = when {
                         seg.explicitGrams != null -> seg.explicitGrams
                         seg.count != null -> {
-                            val unitBase = when {
-                                linkedFood != null && linkedFood.portionGrams > 0.0 &&
-                                    (seg.unitWord.isBlank() || linkedFood.portionName.isBlank() || VoiceMealParser.unitMatches(linkedFood.portionName, seg.unitWord) || seg.unitWord.startsWith("scheib")) ->
-                                    linkedFood.portionGrams
-                                seg.unitWord.isNotBlank() && seg.unitWord in VoiceMealParser.UNIT_PORTION_GRAMS ->
-                                    VoiceMealParser.UNIT_PORTION_GRAMS[seg.unitWord]!!
-                                else -> existing.item.grams
+                            if (seg.unitWord.isBlank() && seg.count >= 15.0) {
+                                // z. B. "80 Banane" nach verschlucktem "g" -> direkt als Gramm uebernehmen
+                                seg.count
+                            } else {
+                                val unitBase = when {
+                                    linkedFood != null && linkedFood.portionGrams > 0.0 &&
+                                        (seg.unitWord.isBlank() || linkedFood.portionName.isBlank() || VoiceMealParser.unitMatches(linkedFood.portionName, seg.unitWord) || seg.unitWord.startsWith("scheib")) ->
+                                        linkedFood.portionGrams
+                                    seg.unitWord.isNotBlank() && seg.unitWord in VoiceMealParser.UNIT_PORTION_GRAMS ->
+                                        VoiceMealParser.UNIT_PORTION_GRAMS[seg.unitWord]!!
+                                    else -> existing.item.grams
+                                }
+                                seg.count * unitBase
                             }
-                            seg.count * unitBase
                         }
                         else -> existing.item.grams
                     }
+                    val hasDelta = seg.explicitGrams != null || seg.count != null
+                    val finalGrams = if (seg.isAdditive && hasDelta && parsedGrams > 0.0) {
+                        existing.item.grams + parsedGrams
+                    } else {
+                        parsedGrams
+                    }
+                    val nextSrc = if (state.baseTemplateId.isNotBlank()) VoiceItemSource.FAVORITE_OVERRIDE else VoiceItemSource.SPOKEN_MATCH
                     items[idx] = existing.copy(
-                        item = existing.item.copy(grams = roundGrams(newGrams.coerceIn(1.0, 1500.0))),
-                        source = VoiceItemSource.FAVORITE_OVERRIDE
+                        item = existing.item.copy(grams = roundGrams(finalGrams.coerceIn(1.0, 1500.0))),
+                        source = nextSrc
                     )
                     addedAny = true
                     continue
@@ -506,6 +607,20 @@ object VoiceMealAssistant {
         }
     }
 
+    private fun stripTrailingHeaderFillers(raw: String): String {
+        var cur = raw.trim().trim(',', ';', ':', '.', '-')
+        while (cur.isNotEmpty()) {
+            val parts = cur.split(Regex("""\s+"""))
+            val lastWord = parts.lastOrNull()?.lowercase(Locale.GERMAN)?.trim(',', ';', ':', '.', '-') ?: break
+            if (lastWord in HEADER_TRAILING_FILLERS && parts.size >= 2) {
+                cur = cur.substring(0, cur.length - parts.last().length).trim().trim(',', ';', ':', '.', '-')
+            } else {
+                break
+            }
+        }
+        return cur
+    }
+
     private fun splitHeaderAndOverrides(
         work: String,
         detectedTag: MealTag?,
@@ -516,57 +631,79 @@ object VoiceMealAssistant {
 
         val splitMatch = OVERRIDE_SPLIT.find(work)
         if (splitMatch != null) {
-            val header = work.substring(0, splitMatch.range.first).trim().trim(',', ';', ':')
+            val header = stripTrailingHeaderFillers(work.substring(0, splitMatch.range.first))
             val overrides = work.substring(splitMatch.range.last + 1).trim()
             return header to overrides
         }
 
-        // Natuerliche Grenzen vor Mengenangabe ("120g ...", "2 Scheiben ...", "ohne ...") oder Komma/Semikolon
-        val candidateStarts = LinkedHashSet<Int>()
+        // Alle natuerlichen Grenzen (Mengenangaben, Interpunktion, Wortgrenzen) sammeln und den besten Split waehlen
+        val explicitSplits = LinkedHashSet<Int>()
         for (m in FIRST_OVERRIDE_BOUNDARY.findAll(work)) {
-            if (m.range.first > 0) candidateStarts += m.range.first
+            if (m.range.first > 0) explicitSplits += m.range.first
         }
-        val commaIdx = work.indexOfFirst { it == ',' || it == ';' }
-        if (commaIdx > 0) candidateStarts += commaIdx
-
-        for (idx in candidateStarts.sorted()) {
-            val prefix = work.substring(0, idx).trim().trim(',', ';', ':')
-            val rest = work.substring(idx).trim().trimStart(',', ';', ':', ' ')
-            if (prefix.isNotBlank() && rest.isNotBlank() && scoreTemplateCandidates(prefix, detectedTag, templates).isNotEmpty()) {
-                return prefix to rest
+        for (i in work.indices) {
+            val c = work[i]
+            if (c == ',' || c == ';' || c == '.') {
+                val betweenDigits = i > 0 && i + 1 < work.length && work[i - 1].isDigit() && work[i + 1].isDigit()
+                if (!betweenDigits && i > 0) explicitSplits += i
             }
         }
 
-        if (scoreTemplateCandidates(work, detectedTag, templates).isNotEmpty()) {
-            return work to ""
+        val candidatePositions = LinkedHashMap<Int, Boolean>() // pos -> isWordBoundaryOnly
+        for (pos in explicitSplits) {
+            candidatePositions[pos] = false
         }
-
-        // Fallback fuer kommalose Diktate ("Muesli mit Marmeladenbrot Banane 120g"): vollstaendiges Praefix gegen Favoriten pruefen
         val wordStarts = Regex("""\S+""").findAll(work).toList()
         if (wordStarts.size >= 2) {
             val maxWords = minOf(6, wordStarts.size - 1)
-            for (len in maxWords downTo 1) {
+            for (len in 1..maxWords) {
                 val endPos = wordStarts[len - 1].range.last + 1
-                val prefix = work.substring(0, endPos).trim().trim(',', ';', ':')
-                val rest = work.substring(endPos).trim().trimStart(',', ';', ':', ' ')
-                if (prefix.isBlank() || rest.isBlank()) continue
-                val qPlain = plainContentTokens(prefix)
-                if (qPlain.isEmpty()) continue
-                val fullMatch = scoreTemplateCandidates(prefix, detectedTag, templates).any { (tpl, _) ->
-                    val tPlain = plainContentTokens(tpl.name)
-                    tPlain.isNotEmpty() &&
-                        qPlain.all { q -> tPlain.any { t -> tokenMatches(q, t) } } &&
-                        tPlain.all { t -> qPlain.any { q -> tokenMatches(t, q) } }
-                }
-                if (fullMatch) return prefix to rest
+                candidatePositions.putIfAbsent(endPos, true)
             }
         }
 
+        var bestSplit: Pair<String, String>? = null
+        var bestSplitScore = Int.MIN_VALUE
+
+        for ((idx, isWordBoundaryOnly) in candidatePositions) {
+            val prefix = stripTrailingHeaderFillers(work.substring(0, idx))
+            val rest = work.substring(idx).trim().trimStart(',', ';', ':', '.', ' ')
+            if (prefix.isBlank() || rest.isBlank()) continue
+            val top = scoreTemplateMatches(prefix, detectedTag, templates).firstOrNull() ?: continue
+            if (isWordBoundaryOnly && !top.isFullCoverage) continue
+            val splitScore = top.score +
+                (if (top.isFullCoverage) 400 else 0) +
+                top.tMatched * 600 +
+                prefix.length.coerceAtMost(60)
+            if (splitScore > bestSplitScore) {
+                bestSplitScore = splitScore
+                bestSplit = prefix to rest
+            }
+        }
+
+        val fullPrefix = stripTrailingHeaderFillers(work)
+        val fullTop = if (fullPrefix.isNotBlank()) {
+            scoreTemplateMatches(fullPrefix, detectedTag, templates).firstOrNull()
+        } else null
+        if (fullTop != null) {
+            val fullScore = fullTop.score +
+                (if (fullTop.isFullCoverage) 400 else 0) +
+                fullTop.tMatched * 600 +
+                fullPrefix.length.coerceAtMost(60)
+            if (bestSplit == null || fullScore > bestSplitScore) {
+                return fullPrefix to ""
+            }
+        }
+
+        if (bestSplit != null) {
+            return bestSplit
+        }
+
         if (explicitFavorite) {
-            val firstNumOrOhne = candidateStarts.minOrNull()
+            val firstNumOrOhne = explicitSplits.minOrNull()
             if (firstNumOrOhne != null && firstNumOrOhne > 0) {
-                val prefix = work.substring(0, firstNumOrOhne).trim().trim(',', ';', ':')
-                val rest = work.substring(firstNumOrOhne).trim().trimStart(',', ';', ':', ' ')
+                val prefix = stripTrailingHeaderFillers(work.substring(0, firstNumOrOhne))
+                val rest = work.substring(firstNumOrOhne).trim().trimStart(',', ';', ':', '.', ' ')
                 if (prefix.isNotBlank()) return prefix to rest
             }
             if (!work.contains(',') && !work.contains(" und ", ignoreCase = true)) {
@@ -628,7 +765,14 @@ object VoiceMealAssistant {
         query: String,
         preferredTag: MealTag?,
         templates: List<MealTemplate>
-    ): List<Pair<MealTemplate, Int>> {
+    ): List<Pair<MealTemplate, Int>> =
+        scoreTemplateMatches(query, preferredTag, templates).map { it.tpl to it.score }
+
+    private fun scoreTemplateMatches(
+        query: String,
+        preferredTag: MealTag?,
+        templates: List<MealTemplate>
+    ): List<TemplateScore> {
         val qFold = FoodSearch.fold(query)
         val qPlainFold = plainFold(query)
         val qContent = contentTokens(query).ifEmpty { FoodSearch.tokens(qFold) }
@@ -648,34 +792,57 @@ object VoiceMealAssistant {
             val qMatched = qPlain.count { q -> tPlain.any { t -> tokenMatches(q, t) } }
             val tMatched = tPlain.count { t -> qPlain.any { q -> tokenMatches(t, q) } }
             val allQueryInTemplate = qMatched == qPlain.size
+            val allTemplateInQuery = tPlain.isNotEmpty() && tMatched == tPlain.size
             val highOverlap = qMatched >= 2 &&
                 qMatched * 100 >= qPlain.size * 75 &&
                 tMatched * 100 >= tPlain.size * 75
-            val substringMatch = tFold.contains(qFold) || qFold.contains(tFold) ||
-                tPlainFold.contains(qPlainFold) || qPlainFold.contains(tPlainFold)
+            val queryInTemplate = tFold.contains(qFold) || tPlainFold.contains(qPlainFold)
+            val templateInQuery = tPlain.size >= 2 && allTemplateInQuery &&
+                (qFold.contains(tFold) || qPlainFold.contains(tPlainFold)) &&
+                qPlain.size <= tPlain.size + 1
+            val substringMatch = queryInTemplate || templateInQuery
             val matches = exact || contentExact || allQueryInTemplate || highOverlap || substringMatch
             if (!matches) return@mapNotNull null
 
             var score = 0
             if (exact) score += 5000
             else if (contentExact) score += 4800
-            else if (allQueryInTemplate && tMatched == tPlain.size) score += 4500
+            else if (allQueryInTemplate && allTemplateInQuery) score += 4500
             else if (allQueryInTemplate) score += 2500
+            if (allTemplateInQuery) score += 900
             if (tpl.favorite) score += 800
             if (preferredTag != null && preferredTag in tpl.tags) score += 400
             score += (tpl.uses * 10).coerceAtMost(300)
             score += (qMatched + tMatched) * 120
+            score -= (qPlain.size - qMatched) * 600
             score -= abs(tPlain.size - qPlain.size) * 150
             score -= abs(tFold.length - qFold.length)
-            tpl to score
-        }.sortedByDescending { it.second }
+            TemplateScore(
+                tpl = tpl,
+                score = score,
+                tMatched = tMatched,
+                qMatched = qMatched,
+                exact = exact,
+                contentExact = contentExact,
+                allQueryInTemplate = allQueryInTemplate,
+                allTemplateInQuery = allTemplateInQuery
+            )
+        }.sortedByDescending { it.score }
     }
 
     private fun findMatchingItemIndex(phrase: String, items: List<VoiceResolvedItem>, foods: List<Food>): Int {
         val pFold = FoodSearch.fold(phrase)
         val pPlain = plainFold(phrase)
         if (pFold.isBlank() || pPlain.isBlank()) return -1
-        val pTokens = pPlain.split(SPLIT_TOKENS).filter { it.length >= 2 }
+        val rawPTokens = pPlain.split(SPLIT_TOKENS).filter { it.length >= 2 }
+        val pTokens = rawPTokens
+            .filter { it !in TEMPLATE_STOP_WORDS && it !in FoodSearch.MODIFIERS && it.any(Char::isLetter) }
+            .ifEmpty { rawPTokens }
+        val pExpandedTokens = pTokens.flatMap { pt ->
+            listOf(pt) + FoodSearch.synonyms(pt).flatMap { syn ->
+                plainFold(syn).split(SPLIT_TOKENS).filter { it.length >= 2 && it !in FoodSearch.MODIFIERS }
+            }
+        }.distinct()
 
         var bestIdx = -1
         var bestScore = Int.MIN_VALUE
@@ -683,7 +850,10 @@ object VoiceMealAssistant {
             val name = entry.item.name
             val nFold = FoodSearch.fold(name)
             val nPlain = plainFold(name)
-            val nWords = nPlain.split(SPLIT_TOKENS).filter { it.length >= 2 }
+            val rawNWords = nPlain.split(SPLIT_TOKENS).filter { it.length >= 2 }
+            val nWords = rawNWords
+                .filter { it !in TEMPLATE_STOP_WORDS && it !in FoodSearch.MODIFIERS && it.any(Char::isLetter) }
+                .ifEmpty { rawNWords }
             val foodName = entry.item.foodId.takeIf { it.isNotBlank() }?.let { fid ->
                 foods.firstOrNull { it.id == fid }?.name
             }.orEmpty()
@@ -694,12 +864,15 @@ object VoiceMealAssistant {
                 nFold == pFold || nPlain == pPlain ||
                     (fnFold.isNotEmpty() && fnFold == pFold) ||
                     (fnPlain.isNotEmpty() && fnPlain == pPlain) -> 1000
-                nWords.any { it == pPlain } ||
+                rawNWords.any { it == pPlain } ||
                     (pPlain.length >= 5 && (nPlain.endsWith(pPlain) || pPlain.endsWith(nPlain))) -> 900
                 FoodSearch.matches(name, phrase) || (foodName.isNotBlank() && FoodSearch.matches(foodName, phrase)) -> 800
                 nPlain.contains(pPlain) || pPlain.contains(nPlain) ||
                     (fnPlain.isNotEmpty() && (fnPlain.contains(pPlain) || pPlain.contains(fnPlain))) -> 700
-                pTokens.any { pt -> nWords.any { nw -> tokenMatches(pt, nw) } || nPlain.contains(pt) } -> 550
+                pExpandedTokens.any { pt ->
+                    nWords.any { nw -> tokenMatches(pt, nw) } ||
+                        (pt.length >= 4 && (nPlain.contains(pt) || (fnPlain.isNotEmpty() && fnPlain.contains(pt))))
+                } -> 550
                 else -> 0
             }
             if (baseScore > 0) {

@@ -86,6 +86,8 @@ data class Settings(
     /** Nicht pushen, solange keine Uhr verbunden ist. */
     val wearSkipWhenDisconnected: Boolean = false,
     // ===== ALARM (Handy-Benachrichtigung, optional auch auf der Uhr) =====
+    val alarmLowHintEnabled: Boolean = false,
+    val alarmLowHintMgDl: Int = 85,
     val alarmLowEnabled: Boolean = false,
     val alarmLowMgDl: Int = 70,
     val alarmHighEnabled: Boolean = false,
@@ -403,10 +405,18 @@ interface GlucoseRepository {
     suspend fun lowEvents(days: Int = 14): List<LowEvent> = emptyList()
     /** Entscheidung zu einem Tief: Fehlalarm / war echt; OPEN nimmt die Entscheidung zurueck. */
     suspend fun setLowVerdict(startTs: Long, endTs: Long, verdict: LowVerdict) {}
+    /** Exportiert alle lokal gespeicherten Glukosewerte und Tief-Bewertungen fuer das Voll-Backup. */
+    suspend fun exportHistoryBackup(): Pair<List<GlucoseReading>, List<LowDecision>> =
+        emptyList<GlucoseReading>() to emptyList()
+    /** Stellt Glukosewerte und Tief-Bewertungen aus einem Voll-Backup ohne Dubletten wieder her. */
+    suspend fun restoreHistoryBackup(
+        readings: List<GlucoseReading>,
+        lowDecisions: List<LowDecision>
+    ): Pair<Int, Int> = 0 to 0
 }
 
 /** NO_DATA: in riskanter Lage kommen keine Werte mehr (siehe [GapPolicy]). */
-enum class AlarmKind { LOW, HIGH, NO_DATA }
+enum class AlarmKind { LOW, LOW_HINT, HIGH, NO_DATA }
 
 /** ALARM: wann ein Unter-/Ueberzucker-Alarm ausgeloest wird (reine Logik, ohne Android). */
 object AlarmPolicy {
@@ -415,6 +425,7 @@ object AlarmPolicy {
         if (r.isStale(nowMillis, PollPolicy.staleThresholdMs(s))) return null
         return when {
             s.alarmLowEnabled && r.valueMgDl <= s.alarmLowMgDl -> AlarmKind.LOW
+            s.alarmLowHintEnabled && r.valueMgDl <= s.alarmLowHintMgDl -> AlarmKind.LOW_HINT
             s.alarmHighEnabled && r.valueMgDl >= s.alarmHighMgDl -> AlarmKind.HIGH
             else -> null
         }
@@ -427,12 +438,13 @@ object AlarmPolicy {
     fun gapKind(s: Settings, r: GlucoseReading, info: TrendInfo?, gap: SensorGap?, nowMillis: Long): AlarmKind? =
         if (GapPolicy.alarmDue(s, r, info, gap, nowMillis)) AlarmKind.NO_DATA else null
 
-    /** Hoerbar ausloesen? Neu aufgetreten (oder Art gewechselt) oder Wiederholzeit abgelaufen. */
+    /** Hoerbar ausloesen? Neu aufgetreten, Eskalation (Hinweis -> Warnung) oder Wiederholzeit abgelaufen. */
     fun shouldFire(
         s: Settings, kind: AlarmKind, activeKind: AlarmKind?,
         lastFiredAtMillis: Long, snoozed: Boolean, nowMillis: Long
     ): Boolean {
-        if (kind != activeKind) return true
+        val isDeescalation = (activeKind == AlarmKind.LOW || activeKind == AlarmKind.NO_DATA) && kind == AlarmKind.LOW_HINT
+        if (kind != activeKind && !isDeescalation) return true
         if (snoozed) return false
         return s.alarmRepeatMin > 0 && nowMillis - lastFiredAtMillis >= s.alarmRepeatMin * 60_000L
     }

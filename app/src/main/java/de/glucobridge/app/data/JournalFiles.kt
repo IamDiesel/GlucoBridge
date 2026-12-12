@@ -4,6 +4,11 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import androidx.core.content.FileProvider
+import de.glucobridge.app.wear.OpenPot
+import de.glucobridge.app.wear.PotVessel
+import de.glucobridge.app.wear.WatchDraftStore
+import de.glucobridge.core.model.GlucoseReading
+import de.glucobridge.core.model.Trend
 import de.glucobridge.data.repository.BlsFile
 import de.glucobridge.data.repository.SwissFile
 import de.glucobridge.data.repository.XlsxReader
@@ -15,6 +20,8 @@ import de.glucobridge.domain.Journal
 import de.glucobridge.domain.JournalCodec
 import de.glucobridge.domain.JournalExport
 import de.glucobridge.domain.JournalImport
+import de.glucobridge.domain.LowDecision
+import de.glucobridge.domain.LowVerdict
 import de.glucobridge.domain.PhotoAlias
 import de.glucobridge.domain.PhotoAliasCodec
 import de.glucobridge.domain.SwissDb
@@ -256,15 +263,53 @@ class JournalFiles(
         val photoAliases: List<PhotoAlias> = emptyList(),
         val bls: List<BlsFood> = emptyList(),
         val swiss: List<BlsFood> = emptyList(),
-        val searchCacheJson: String? = null
+        val searchCacheJson: String? = null,
+        val glucoseReadings: List<GlucoseReading> = emptyList(),
+        val lowDecisions: List<LowDecision> = emptyList(),
+        val appSettingsLines: List<String> = emptyList(),
+        val exportSettingsLines: List<String> = emptyList(),
+        val vessels: List<PotVessel> = emptyList(),
+        val openPots: List<OpenPot> = emptyList(),
+        val watchActivityLines: List<String> = emptyList(),
+        val libreSentText: String? = null,
+        val photoFiles: List<File> = emptyList(),
+        val photoCount: Int = 0,
+        val photoBytes: Long = 0L,
+        val formatVersion: Int = 2
     )
 
-    /** Vollstaendiges Backup aller Datenbanken (Lebensmittel, Garfaktoren, Gerichte, Tagebuch, Aliase, BLS/Schweiz, Suchcache) als ZIP. */
+    private val libreSentFile get() = File(File(appContext.filesDir, "journal"), "libre_sent.txt")
+
+    fun readLibreSentText(): String? = runCatching {
+        libreSentFile.takeIf { it.exists() && it.length() > 0L }?.readText(Charsets.UTF_8)
+    }.getOrNull()
+
+    fun mergeLibreSentText(raw: String?): Int {
+        if (raw.isNullOrBlank()) return 0
+        val existing = readLibreSentText()
+            ?.lineSequence()
+            ?.map { it.trim() }
+            ?.filter { it.isNotEmpty() }
+            ?.toMutableSet()
+            ?: LinkedHashSet()
+        var added = 0
+        for (line in raw.lineSequence()) {
+            val clean = line.trim()
+            if (clean.isNotEmpty() && existing.add(clean)) added++
+        }
+        if (added > 0) {
+            libreSentFile.parentFile?.mkdirs()
+            libreSentFile.writeText(existing.joinToString("\n", postfix = "\n"), Charsets.UTF_8)
+        }
+        return added
+    }
+
+    /** Vollstaendige Gesamtsicherung aller lokalen Daten als ZIP zum Teilen. */
     suspend fun shareFullBackupZip(data: FullBackupData): Intent = withContext(Dispatchers.IO) {
         val dir = File(appContext.cacheDir, "exports").apply { mkdirs() }
         dir.listFiles()?.forEach { runCatching { it.delete() } }
         val stamp = SimpleDateFormat("yyyyMMdd_HHmm", Locale.US).format(Date())
-        val file = File(dir, "glucobridge_backup_$stamp.zip")
+        val file = File(dir, "glucobridge_gesamtsicherung_$stamp.zip")
         file.outputStream().use { writeBackupZip(it, data) }
         val uri = FileProvider.getUriForFile(appContext, "${appContext.packageName}.fileprovider", file)
         Intent(Intent.ACTION_SEND).apply {
@@ -274,17 +319,44 @@ class JournalFiles(
         }
     }
 
-    /** Liest ein zuvor exportiertes GlucoBridge-Backup (.zip) ein. */
+    /** Schreibt die Gesamtsicherung direkt in eine vom Nutzer gewaehlte Zieldatei (CreateDocument). */
+    suspend fun writeFullBackupToUri(uri: Uri, data: FullBackupData) = withContext(Dispatchers.IO) {
+        val stream = appContext.contentResolver.openOutputStream(uri) ?: throw IOException("Zieldatei lässt sich nicht schreiben")
+        stream.use { writeBackupZip(it, data) }
+    }
+
+    /** Liest ein zuvor exportiertes GlucoBridge-Backup (.zip v1 oder v2) ein, ohne Fotos in den RAM zu laden. */
     suspend fun readFullBackupZip(uri: Uri): FullBackupData = withContext(Dispatchers.IO) {
         val stream = appContext.contentResolver.openInputStream(uri) ?: throw IOException("Datei lässt sich nicht öffnen")
         BufferedInputStream(stream).use { readBackupZipStream(it) }
+    }
+
+    /** Uebernimmt Foto-Dateien aus dem Backup streamend in den privaten App-Speicher. */
+    suspend fun restorePhotosFromBackupZip(uri: Uri, mealPhotos: MealPhotos): Int = withContext(Dispatchers.IO) {
+        val stream = appContext.contentResolver.openInputStream(uri) ?: throw IOException("Datei lässt sich nicht öffnen")
+        var imported = 0
+        BufferedInputStream(stream).use { input ->
+            val zip = ZipInputStream(input)
+            while (true) {
+                val entry = zip.nextEntry ?: break
+                val name = entry.name.replace('\\', '/').trimStart('/')
+                if (!entry.isDirectory && ".." !in name.split('/') && name.startsWith("photos/") && name.endsWith(".jpg")) {
+                    val fileName = name.removePrefix("photos/")
+                    if ('/' !in fileName && mealPhotos.importPhotoStream(fileName, zip)) {
+                        imported++
+                    }
+                }
+                zip.closeEntry()
+            }
+        }
+        imported
     }
 
     companion object {
         private const val MAX_BLS_DOWNLOAD = 300L * 1024 * 1024
         private const val MAX_SWISS_DOWNLOAD = 50L * 1024 * 1024
         private const val MAX_ZIP_ENTRY_BYTES = 150L * 1024 * 1024
-        private const val MAX_ZIP_TOTAL_BYTES = 250L * 1024 * 1024
+        private const val MAX_ZIP_TOTAL_BYTES = 512L * 1024 * 1024
 
         internal fun writeBackupZip(out: OutputStream, data: FullBackupData) {
             ZipOutputStream(out).use { zip ->
@@ -299,10 +371,13 @@ class JournalFiles(
                 }
 
                 val j = data.journal
+                val validPhotos = data.photoFiles.filter {
+                    it.isFile && it.length() > 0L && it.name.endsWith(".jpg") && !it.name.endsWith("_scan.jpg")
+                }
                 putText(
                     "manifest.txt",
                     buildString {
-                        append("format=glucobridge-backup-v1\n")
+                        append("format=glucobridge-backup-v2\n")
                         append("exported_at=${System.currentTimeMillis()}\n")
                         append("foods=${j.foods.size}\n")
                         append("templates=${j.templates.size}\n")
@@ -311,9 +386,20 @@ class JournalFiles(
                         append("activities=${j.activities.size}\n")
                         append("episodes=${j.episodes.size}\n")
                         append("notes=${j.notes.size}\n")
+                        append("planned_boluses=${j.plannedBoluses.size}\n")
                         append("photo_aliases=${data.photoAliases.size}\n")
                         append("bls=${data.bls.size}\n")
                         append("swiss=${data.swiss.size}\n")
+                        append("glucose_readings=${data.glucoseReadings.size}\n")
+                        append("low_decisions=${data.lowDecisions.size}\n")
+                        append("vessels=${data.vessels.size}\n")
+                        append("open_pots=${data.openPots.size}\n")
+                        append("photos=${validPhotos.size}\n")
+                        append("app_settings=${data.appSettingsLines.size}\n")
+                        append("export_settings=${data.exportSettingsLines.size}\n")
+                        append("watch_activity=${data.watchActivityLines.size}\n")
+                        append("libre_sent=${if (data.libreSentText.isNullOrBlank()) 0 else 1}\n")
+                        append("notes_scope=no_credentials_no_ai_model\n")
                     }
                 )
                 putLines("journal/foods.tsv", j.foods.map { JournalCodec.foodLine(it) })
@@ -323,9 +409,21 @@ class JournalFiles(
                 putLines("journal/activities.tsv", j.activities.map { JournalCodec.activityLine(it) })
                 putLines("journal/episodes.tsv", j.episodes.map { JournalCodec.episodeLine(it) })
                 putLines("journal/notes.tsv", j.notes.map { JournalCodec.noteLine(it) })
+                if (j.plannedBoluses.isNotEmpty()) {
+                    putLines("journal/planned.tsv", j.plannedBoluses.map { JournalCodec.plannedLine(it) })
+                }
                 putLines("journal/therapy.txt", JournalCodec.therapyLines(j.therapy))
                 if (data.photoAliases.isNotEmpty()) {
                     putLines("journal/photo_aliases.tsv", data.photoAliases.map { PhotoAliasCodec.line(it) })
+                }
+                if (!data.libreSentText.isNullOrBlank()) {
+                    putText("journal/libre_sent.txt", data.libreSentText)
+                }
+                if (data.vessels.isNotEmpty()) {
+                    putText("journal/watch_vessels.tsv", WatchDraftStore.encodeVessels(data.vessels))
+                }
+                if (data.openPots.isNotEmpty()) {
+                    putText("journal/watch_open_pots.tsv", WatchDraftStore.encodeOpenPots(data.openPots))
                 }
                 if (data.bls.isNotEmpty()) {
                     putLines("reference/bls.tsv", data.bls.map { Bls.line(it) })
@@ -336,6 +434,42 @@ class JournalFiles(
                 data.searchCacheJson?.takeIf { it.isNotBlank() }?.let { json ->
                     putText("cache/food_lookup_cache.json", json)
                 }
+                if (data.glucoseReadings.isNotEmpty()) {
+                    zip.putNextEntry(ZipEntry("glucose/readings.tsv"))
+                    val writer = zip.bufferedWriter(Charsets.UTF_8)
+                    for (r in data.glucoseReadings) {
+                        writer.write("${r.timestampEpochMillis}\t${r.valueMgDl}\t${r.trend.name}\n")
+                    }
+                    writer.flush()
+                    zip.closeEntry()
+                }
+                if (data.lowDecisions.isNotEmpty()) {
+                    putLines(
+                        "glucose/low_decisions.tsv",
+                        data.lowDecisions.map { "${it.startTs}\t${it.endTs}\t${it.verdict.name}" }
+                    )
+                }
+                if (data.watchActivityLines.isNotEmpty()) {
+                    putLines("health/watch_activity.txt", data.watchActivityLines)
+                }
+                if (data.appSettingsLines.isNotEmpty()) {
+                    putLines("settings/app_settings.txt", data.appSettingsLines)
+                }
+                if (data.exportSettingsLines.isNotEmpty()) {
+                    putLines("settings/export_settings.txt", data.exportSettingsLines)
+                }
+                val ioBuf = ByteArray(16 * 1024)
+                for (photo in validPhotos) {
+                    zip.putNextEntry(ZipEntry("photos/${photo.name}"))
+                    photo.inputStream().use { src ->
+                        while (true) {
+                            val n = src.read(ioBuf)
+                            if (n < 0) break
+                            zip.write(ioBuf, 0, n)
+                        }
+                    }
+                    zip.closeEntry()
+                }
             }
         }
 
@@ -345,6 +479,8 @@ class JournalFiles(
             var recognized = false
             val texts = HashMap<String, String>()
             val buf = ByteArray(32 * 1024)
+            var photoCount = 0
+            var photoBytes = 0L
 
             while (true) {
                 val entry = zip.nextEntry ?: break
@@ -353,7 +489,31 @@ class JournalFiles(
                     zip.closeEntry()
                     continue
                 }
-                if (name == "manifest.txt" || name.startsWith("journal/") || name.startsWith("reference/") || name.startsWith("cache/")) {
+                val isPhoto = name.startsWith("photos/") && name.endsWith(".jpg")
+                val isTextEntry = name == "manifest.txt" ||
+                    name.startsWith("journal/") ||
+                    name.startsWith("reference/") ||
+                    name.startsWith("cache/") ||
+                    name.startsWith("glucose/") ||
+                    name.startsWith("health/") ||
+                    name.startsWith("settings/")
+                if (isPhoto) {
+                    recognized = true
+                    var entryBytes = 0L
+                    while (true) {
+                        val n = zip.read(buf)
+                        if (n < 0) break
+                        entryBytes += n
+                        totalRead += n
+                        if (entryBytes > MAX_ZIP_ENTRY_BYTES || totalRead > MAX_ZIP_TOTAL_BYTES) {
+                            throw IOException("Backup-Datei überschreitet die maximale Größe.")
+                        }
+                    }
+                    if (entryBytes > 0L) {
+                        photoCount++
+                        photoBytes += entryBytes
+                    }
+                } else if (isTextEntry) {
                     recognized = true
                     val out = ByteArrayOutputStream()
                     var entryBytes = 0L
@@ -372,12 +532,19 @@ class JournalFiles(
                 zip.closeEntry()
             }
 
-            if (!recognized || "manifest.txt" !in texts && "journal/foods.tsv" !in texts && "journal/meals.tsv" !in texts) {
+            if (!recognized || ("manifest.txt" !in texts && "journal/foods.tsv" !in texts && "journal/meals.tsv" !in texts && "glucose/readings.tsv" !in texts)) {
                 throw IOException("Kein gültiges GlucoBridge-Backup (.zip).")
             }
 
             fun linesOf(key: String): List<String> =
                 texts[key]?.lineSequence()?.filter { it.isNotBlank() }?.toList().orEmpty()
+
+            val manifestFormat = linesOf("manifest.txt")
+                .firstOrNull { it.startsWith("format=") }
+                ?.substringAfter('=')
+                ?.trim()
+                .orEmpty()
+            val fmtVer = if (manifestFormat.endsWith("-v2") || "glucose/readings.tsv" in texts || "settings/app_settings.txt" in texts || photoCount > 0) 2 else 1
 
             val journal = Journal(
                 foods = linesOf("journal/foods.tsv").mapNotNull { JournalCodec.parseFood(it) },
@@ -387,19 +554,48 @@ class JournalFiles(
                 activities = linesOf("journal/activities.tsv").mapNotNull { JournalCodec.parseActivity(it) },
                 therapy = JournalCodec.parseTherapy(linesOf("journal/therapy.txt")),
                 episodes = linesOf("journal/episodes.tsv").mapNotNull { JournalCodec.parseEpisode(it) },
-                notes = linesOf("journal/notes.tsv").mapNotNull { JournalCodec.parseNote(it) }
+                notes = linesOf("journal/notes.tsv").mapNotNull { JournalCodec.parseNote(it) },
+                plannedBoluses = linesOf("journal/planned.tsv").mapNotNull { JournalCodec.parsePlanned(it) }
             )
             val aliases = linesOf("journal/photo_aliases.tsv").mapNotNull { PhotoAliasCodec.parseLine(it) }
             val bls = linesOf("reference/bls.tsv").mapNotNull { Bls.parseLine(it) }
             val swiss = linesOf("reference/swiss.tsv").mapNotNull { Bls.parseLine(it) }
             val cacheJson = texts["cache/food_lookup_cache.json"]?.takeIf { it.isNotBlank() }
 
+            val readings = linesOf("glucose/readings.tsv").mapNotNull { line ->
+                val p = line.split('\t')
+                if (p.size < 2) return@mapNotNull null
+                val ts = p[0].toLongOrNull() ?: return@mapNotNull null
+                val valMg = p[1].toIntOrNull() ?: return@mapNotNull null
+                val tr = p.getOrNull(2)?.let { raw -> runCatching { Trend.valueOf(raw) }.getOrNull() } ?: Trend.UNKNOWN
+                GlucoseReading(valueMgDl = valMg, trend = tr, timestampEpochMillis = ts)
+            }
+            val decisions = linesOf("glucose/low_decisions.tsv").mapNotNull { line ->
+                val p = line.split('\t')
+                if (p.size < 3) return@mapNotNull null
+                val s = p[0].toLongOrNull() ?: return@mapNotNull null
+                val e = p[1].toLongOrNull() ?: return@mapNotNull null
+                val v = runCatching { LowVerdict.valueOf(p[2]) }.getOrNull() ?: return@mapNotNull null
+                LowDecision(s, e, v)
+            }
+
             return FullBackupData(
                 journal = journal,
                 photoAliases = aliases,
                 bls = bls,
                 swiss = swiss,
-                searchCacheJson = cacheJson
+                searchCacheJson = cacheJson,
+                glucoseReadings = readings,
+                lowDecisions = decisions,
+                appSettingsLines = linesOf("settings/app_settings.txt"),
+                exportSettingsLines = linesOf("settings/export_settings.txt"),
+                vessels = WatchDraftStore.decodeVessels(texts["journal/watch_vessels.tsv"].orEmpty()),
+                openPots = WatchDraftStore.decodeOpenPots(texts["journal/watch_open_pots.tsv"].orEmpty()),
+                watchActivityLines = linesOf("health/watch_activity.txt"),
+                libreSentText = texts["journal/libre_sent.txt"]?.takeIf { it.isNotBlank() },
+                photoCount = photoCount,
+                photoBytes = photoBytes,
+                formatVersion = fmtVer
             )
         }
     }

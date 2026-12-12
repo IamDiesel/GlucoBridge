@@ -64,6 +64,7 @@ class QuickEntryTileService : TileService() {
     private fun buildTile(screenW: Int): TileBuilders.Tile {
         val scale = (screenW / 192f).coerceIn(1.0f, 1.22f)
         val gs = GlucoseStore(this)
+        val activeDraft = WatchEntryStore.loadDraft(this)?.takeIf { it.items.isNotEmpty() && !it.isStale() }
         val pinned = WatchEntryStore.loadPinnedSlots(this)
         val headerTxt: String
         val headerColor: Int
@@ -110,8 +111,27 @@ class QuickEntryTileService : TileService() {
             col.addContent(headerTextEl)
         }
 
-        val btnH = 40f * scale
-        col.addContent(LayoutElementBuilders.Spacer.Builder().setHeight(DimensionBuilders.dp(6f)).build())
+        if (activeDraft != null) {
+            val draftLabel = "Mahlzeit offen · ${activeDraft.items.size} · ${formatCarbs(activeDraft.totalCarbs)}g"
+            col.addContent(LayoutElementBuilders.Spacer.Builder().setHeight(DimensionBuilders.dp(5f)).build())
+            col.addContent(
+                slotPill(
+                    label = draftLabel,
+                    widthDp = 166f * scale,
+                    heightDp = 34f,
+                    bgColor = 0xFF1967B2.toInt(),
+                    borderColor = 0xFF64B5F6.toInt(),
+                    textColor = 0xFFFFFFFF.toInt(),
+                    mode = WatchEntryActivity.MODE_DRAFT,
+                    favId = null,
+                    clickId = "open_draft_${activeDraft.rev}",
+                    typography = Typography.TYPOGRAPHY_CAPTION1
+                )
+            )
+        }
+
+        val btnH = if (activeDraft != null) 36f * scale else 40f * scale
+        col.addContent(LayoutElementBuilders.Spacer.Builder().setHeight(DimensionBuilders.dp(5f)).build())
             .addContent(
                 LayoutElementBuilders.Row.Builder()
                     .addContent(
@@ -152,8 +172,38 @@ class QuickEntryTileService : TileService() {
                     .build()
             )
 
-        when (pinned.size) {
-            0 -> {
+        val visiblePinned = if (activeDraft != null) pinned.take(2) else pinned
+        when {
+            activeDraft != null && visiblePinned.isEmpty() -> Unit
+            activeDraft != null && visiblePinned.size == 1 -> {
+                val slot = visiblePinned[0]
+                col.addContent(LayoutElementBuilders.Spacer.Builder().setHeight(DimensionBuilders.dp(5f)).build())
+                col.addContent(
+                    slotPill(
+                        label = "${slot.name.take(15)} · ${formatCarbs(slot.carbs)}g",
+                        widthDp = 156f * scale,
+                        heightDp = 34f,
+                        bgColor = 0xFF232E3C.toInt(),
+                        borderColor = 0xFF566B85.toInt(),
+                        textColor = 0xFFFFFFFF.toInt(),
+                        mode = WatchEntryActivity.MODE_FAVORITES,
+                        favId = slot.id,
+                        clickId = "slot_0_${slot.id}",
+                        typography = Typography.TYPOGRAPHY_CAPTION1
+                    )
+                )
+            }
+            activeDraft != null -> {
+                col.addContent(LayoutElementBuilders.Spacer.Builder().setHeight(DimensionBuilders.dp(5f)).build())
+                col.addContent(
+                    LayoutElementBuilders.Row.Builder()
+                        .addContent(twoLineSlotCard(visiblePinned[0], 0, 72f * scale, 36f))
+                        .addContent(LayoutElementBuilders.Spacer.Builder().setWidth(DimensionBuilders.dp(5f)).build())
+                        .addContent(twoLineSlotCard(visiblePinned[1], 1, 72f * scale, 36f))
+                        .build()
+                )
+            }
+            visiblePinned.isEmpty() -> {
                 col.addContent(LayoutElementBuilders.Spacer.Builder().setHeight(DimensionBuilders.dp(6f)).build())
                 col.addContent(
                     slotPill(
@@ -170,8 +220,8 @@ class QuickEntryTileService : TileService() {
                     )
                 )
             }
-            1 -> {
-                val slot = pinned[0]
+            visiblePinned.size == 1 -> {
+                val slot = visiblePinned[0]
                 val cStr = formatCarbs(slot.carbs)
                 col.addContent(LayoutElementBuilders.Spacer.Builder().setHeight(DimensionBuilders.dp(6f)).build())
                 col.addContent(
@@ -204,13 +254,13 @@ class QuickEntryTileService : TileService() {
                     )
                 )
             }
-            2 -> {
+            visiblePinned.size == 2 -> {
                 col.addContent(LayoutElementBuilders.Spacer.Builder().setHeight(DimensionBuilders.dp(6f)).build())
                 col.addContent(
                     LayoutElementBuilders.Row.Builder()
-                        .addContent(twoLineSlotCard(pinned[0], 0, 80f * scale, 42f))
+                        .addContent(twoLineSlotCard(visiblePinned[0], 0, 80f * scale, 42f))
                         .addContent(LayoutElementBuilders.Spacer.Builder().setWidth(DimensionBuilders.dp(5f)).build())
-                        .addContent(twoLineSlotCard(pinned[1], 1, 80f * scale, 42f))
+                        .addContent(twoLineSlotCard(visiblePinned[1], 1, 80f * scale, 42f))
                         .build()
                 )
                 col.addContent(LayoutElementBuilders.Spacer.Builder().setHeight(DimensionBuilders.dp(5f)).build())
@@ -230,7 +280,7 @@ class QuickEntryTileService : TileService() {
                 )
             }
             else -> {
-                val first = pinned[0]
+                val first = visiblePinned[0]
                 col.addContent(LayoutElementBuilders.Spacer.Builder().setHeight(DimensionBuilders.dp(6f)).build())
                 col.addContent(
                     slotPill(
@@ -249,9 +299,9 @@ class QuickEntryTileService : TileService() {
                 col.addContent(LayoutElementBuilders.Spacer.Builder().setHeight(DimensionBuilders.dp(5f)).build())
                 col.addContent(
                     LayoutElementBuilders.Row.Builder()
-                        .addContent(twoLineSlotCard(pinned[1], 1, 66f * scale, 38f))
+                        .addContent(twoLineSlotCard(visiblePinned[1], 1, 66f * scale, 38f))
                         .addContent(LayoutElementBuilders.Spacer.Builder().setWidth(DimensionBuilders.dp(5f)).build())
-                        .addContent(twoLineSlotCard(pinned[2], 2, 66f * scale, 38f))
+                        .addContent(twoLineSlotCard(visiblePinned[2], 2, 66f * scale, 38f))
                         .build()
                 )
             }
@@ -269,7 +319,7 @@ class QuickEntryTileService : TileService() {
             .setLayout(LayoutElementBuilders.Layout.Builder().setRoot(root).build())
             .build()
 
-        val versionSig = "${screenW}_${gs.ts}_${pinned.joinToString(",") { it.id }}"
+        val versionSig = "${screenW}_${gs.ts}_${activeDraft?.draftId}_${activeDraft?.rev}_${activeDraft?.items?.size}_${pinned.joinToString(",") { it.id }}"
         return TileBuilders.Tile.Builder()
             .setResourcesVersion("qe_${versionSig.hashCode()}")
             .setFreshnessIntervalMillis(0L)

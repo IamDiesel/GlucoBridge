@@ -65,5 +65,53 @@ class WatchActivityLog(context: Context) {
         prefs.edit().clear().apply()
     }
 
+    /** Exportiert das aktuelle Uhr-Bewegungsprotokoll zeilenweise fuer das Voll-Backup. */
+    fun exportLines(): List<String> {
+        val receivedAt = prefs.getLong("receivedAt", 0L)
+        if (receivedAt <= 0L) return emptyList()
+        return listOf(
+            "state=${prefs.getString("state", "").orEmpty().replace('\n', ' ')}",
+            "since=${prefs.getLong("since", 0L)}",
+            "exercise=${prefs.getString("exercise", "").orEmpty().replace('\n', ' ')}",
+            "hr=${prefs.getInt("hr", 0)}",
+            "hrAt=${prefs.getLong("hrAt", 0L)}",
+            "steps=${prefs.getLong("steps", -1L)}",
+            "stepsAt=${prefs.getLong("stepsAt", 0L)}",
+            "receivedAt=$receivedAt",
+            "sentAt=${prefs.getLong("sentAt", 0L)}",
+            "events=${prefs.getString("events", "").orEmpty().replace('\n', ' ')}",
+            "total=${prefs.getInt("total", 0)}",
+            "firstAt=${prefs.getLong("firstAt", 0L)}"
+        )
+    }
+
+    /** Uebernimmt ein gesichertes Uhr-Protokoll, sofern lokal leer oder das Backup neuer ist. */
+    @Synchronized
+    fun importLines(lines: List<String>): Boolean {
+        val map = lines.mapNotNull { line ->
+            val eq = line.indexOf('=')
+            if (eq <= 0) null else line.substring(0, eq).trim() to line.substring(eq + 1)
+        }.toMap()
+        val incReceived = map["receivedAt"]?.toLongOrNull() ?: 0L
+        if (incReceived <= 0L) return false
+        val localReceived = prefs.getLong("receivedAt", 0L)
+        if (localReceived >= incReceived) return false
+        prefs.edit()
+            .putString("state", map["state"].orEmpty())
+            .putLong("since", map["since"]?.toLongOrNull() ?: 0L)
+            .putString("exercise", map["exercise"].orEmpty())
+            .putInt("hr", map["hr"]?.toIntOrNull() ?: 0)
+            .putLong("hrAt", map["hrAt"]?.toLongOrNull() ?: 0L)
+            .putLong("steps", map["steps"]?.toLongOrNull() ?: -1L)
+            .putLong("stepsAt", map["stepsAt"]?.toLongOrNull() ?: 0L)
+            .putLong("receivedAt", incReceived)
+            .putLong("sentAt", map["sentAt"]?.toLongOrNull() ?: 0L)
+            .putString("events", map["events"].orEmpty())
+            .putInt("total", map["total"]?.toIntOrNull() ?: 0)
+            .putLong("firstAt", map["firstAt"]?.toLongOrNull() ?: incReceived)
+            .apply()
+        return true
+    }
+
     private companion object { const val MAX_EVENTS = 60 }
 }

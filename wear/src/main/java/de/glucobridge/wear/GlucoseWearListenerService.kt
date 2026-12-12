@@ -19,7 +19,8 @@ class GlucoseWearListenerService : WearableListenerService() {
             WatchEntryStore.PATH_DOSE_REPLY,
             WatchEntryStore.PATH_VOICE_REPLY,
             WatchEntryStore.PATH_VOICE_STATE,
-            WatchEntryStore.PATH_WATCH_ENTRY_ACK -> WatchEntryStore.handleMessage(this, event.path, event.data)
+            WatchEntryStore.PATH_WATCH_ENTRY_ACK,
+            WatchEntryStore.PATH_DRAFT_SYNC -> WatchEntryStore.handleMessage(this, event.path, event.data)
         }
     }
 
@@ -34,6 +35,10 @@ class GlucoseWearListenerService : WearableListenerService() {
             }
             if (path == WatchEntryStore.PATH_VOICE_STATE) {
                 WatchEntryStore.handleVoiceStateDataMap(this, DataMapItem.fromDataItem(e.dataItem).dataMap)
+                continue
+            }
+            if (path == WatchEntryStore.PATH_DRAFT_SYNC) {
+                WatchEntryStore.handleRemoteDraftDataMap(this, DataMapItem.fromDataItem(e.dataItem).dataMap)
                 continue
             }
             if (path == WatchBolusTimer.PATH_TIMERS) {

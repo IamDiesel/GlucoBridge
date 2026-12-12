@@ -123,6 +123,8 @@ internal class MealDraft(val edit: Editing.MealEdit) {
     var potSourceItems by mutableStateOf<List<MealItem>?>(null)
     /** Naehrwertdichten einmalig geteilter Töpfe (ohne gespeichertes Rezept), geschluesselt per FoodSearch.fold(name). */
     var potYields by mutableStateOf<Map<String, PotYieldNutrition>>(emptyMap())
+    var syncedDraftId by mutableStateOf("")
+    var syncedRev by mutableStateOf(0)
     /** Ist das Mahlzeit-Blatt aufgeklappt? Und welcher Schritt: 0 = Liste, 1 = Abschluss. */
     var sheet by mutableStateOf(!edit.isNew)
     var step by mutableStateOf(0)
@@ -250,8 +252,42 @@ internal fun NewTab(
         while (true) { value = System.currentTimeMillis(); delay(30_000L) }
     }
     val time = if (draft.timeIsNow) nowTick else draft.pickedTime
+    val sharedDraft by vm.sharedDraft.collectAsStateWithLifecycle()
 
     LaunchedEffect(Unit) { vm.warmupPhoto() }
+
+    // Live-Uebernahme von Watch-Entwuerfen (z. B. beim schrittweisen Einsprechen/Wiegen in der Kueche)
+    LaunchedEffect(sharedDraft, editing) {
+        if (editing) return@LaunchedEffect
+        val sd = sharedDraft
+        if (sd == null) {
+            if (draft.syncedDraftId.isNotBlank()) {
+                draft.items = emptyList()
+                draft.syncedDraftId = ""
+                draft.syncedRev = 0
+                draft.sheet = false
+                onClose()
+            }
+            return@LaunchedEffect
+        }
+        if (sd.origin == "PHONE") return@LaunchedEffect
+        if (sd.draftId != draft.syncedDraftId || sd.rev > draft.syncedRev) {
+            draft.syncedDraftId = sd.draftId
+            draft.syncedRev = sd.rev
+            draft.items = sd.items.map {
+                MealItem(it.name, it.grams, it.carbsPer100g, it.foodId, cooked = it.cooked)
+            }
+            draft.scale = 1f
+            if (sd.title.isNotBlank()) draft.mealName = sd.title
+            if (sd.templateId.isNotBlank()) draft.templateId = sd.templateId
+        }
+    }
+
+    LaunchedEffect(draft.items, draft.scale, draft.mealName, draft.templateId, editing) {
+        if (!editing && draft.edit.isNew && draft.items.isNotEmpty()) {
+            vm.publishPhoneDraft(draft)
+        }
+    }
 
     fun pick(food: Food) {
         val useCooked = food.hasCookConversion() && food.defaultCooked
@@ -360,6 +396,34 @@ internal fun NewTab(
             }
 
             // --- Mahlzeit ---
+            if (!editing && draft.syncedDraftId.isNotBlank() && draft.items.isNotEmpty()) {
+                Surface(
+                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp)
+                ) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                draft.title,
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                "${draft.items.size} Zutaten · ${num(draft.scaled.sumOf { it.carbs })} g KH (mit Uhr synchron)",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = muted
+                            )
+                        }
+                        TextButton(onClick = { draft.step = 0; draft.sheet = true }) { Text("Öffnen") }
+                        TextButton(onClick = { vm.clearSharedDraft(); onClose() }) { Text("Verwerfen") }
+                    }
+                }
+            }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("Mahlzeit", style = MaterialTheme.typography.titleSmall, color = muted, modifier = Modifier.weight(1f))
                 TextButton(onClick = {
@@ -613,7 +677,20 @@ internal fun NewTab(
         )
     }
 
-    if (draft.sheet) MealSheet(vm, journal, draft, onSaved = onSaved, onDiscard = onClose, onRepeat = onRepeat)
+    if (draft.sheet) MealSheet(
+        vm = vm,
+        journal = journal,
+        draft = draft,
+        onSaved = {
+            if (!editing) vm.clearSharedDraft()
+            onSaved()
+        },
+        onDiscard = {
+            if (!editing) vm.clearSharedDraft()
+            onClose()
+        },
+        onRepeat = onRepeat
+    )
 
     doseEdit?.let { e -> DoseSheet(vm, journal, e) { changed -> doseEdit = null; if (changed) onSaved() } }
     noteDialog?.let { note ->
@@ -1095,9 +1172,22 @@ private fun MealList(vm: JournalViewModel, journal: Journal, draft: MealDraft, o
                         draft.templateName = ""
                         draft.templateTags = null
                         draft.updateTemplateId = null
+                        vm.recordFinishedPot(
+                            name = portionItem.name.ifBlank { savedTpl.name },
+                            carbsPer100g = yieldNut.carbsPer100g,
+                            netGrams = yieldNut.yieldGrams,
+                            scoopedGrams = portionItem.grams,
+                            templateId = savedTpl.id
+                        )
                         portionItem.copy(foodId = MealItem.potRef(savedTpl.id))
                     } else {
                         draft.potYields = draft.potYields + (FoodSearch.fold(portionItem.name) to yieldNut)
+                        vm.recordFinishedPot(
+                            name = portionItem.name.ifBlank { "Topf" },
+                            carbsPer100g = yieldNut.carbsPer100g,
+                            netGrams = yieldNut.yieldGrams,
+                            scoopedGrams = portionItem.grams
+                        )
                         portionItem
                     }
                     draft.potSourceItems = sourceItems

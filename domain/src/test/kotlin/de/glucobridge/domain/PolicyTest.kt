@@ -141,6 +141,28 @@ class PolicyTest {
         assertNull(AlarmPolicy.kindFor(s, reading(40, ageMin = 60), now))      // veraltet
     }
 
+    @Test fun alarm_twoTierLowHint_precedenceAndEscalation() {
+        val s = Settings(
+            alarmLowHintEnabled = true,
+            alarmLowHintMgDl = 85,
+            alarmLowEnabled = true,
+            alarmLowMgDl = 70,
+            alarmRepeatMin = 15
+        )
+        assertEquals(AlarmKind.LOW_HINT, AlarmPolicy.kindFor(s, reading(85), now))
+        assertEquals(AlarmKind.LOW_HINT, AlarmPolicy.kindFor(s, reading(71), now))
+        assertEquals(AlarmKind.LOW, AlarmPolicy.kindFor(s, reading(70), now))
+        assertNull(AlarmPolicy.kindFor(s, reading(86), now))
+
+        // Eskalation Hinweis -> kritische Warnung loest auch bei aktiver Stummschaltung sofort aus
+        assertTrue(AlarmPolicy.shouldFire(s, AlarmKind.LOW, AlarmKind.LOW_HINT, now - 1 * min, snoozed = true, now))
+
+        // Deeskalation Warnung -> Hinweis (Erholung 68 -> 75) loest NICHT sofort neu aus und respektiert Snooze
+        assertFalse(AlarmPolicy.shouldFire(s, AlarmKind.LOW_HINT, AlarmKind.LOW, now - 2 * min, snoozed = false, now))
+        assertFalse(AlarmPolicy.shouldFire(s, AlarmKind.LOW_HINT, AlarmKind.LOW, now - 30 * min, snoozed = true, now))
+        assertTrue(AlarmPolicy.shouldFire(s, AlarmKind.LOW_HINT, AlarmKind.LOW, now - 15 * min, snoozed = false, now))
+    }
+
     @Test fun alarm_firesOnceThenRepeats() {
         val s = Settings(alarmLowEnabled = true, alarmRepeatMin = 15)
         assertTrue(AlarmPolicy.shouldFire(s, AlarmKind.LOW, null, 0L, false, now))

@@ -25,8 +25,10 @@ import de.glucobridge.domain.PhotoRecognizer
 import de.glucobridge.domain.PlannedBolus
 import de.glucobridge.domain.PlannedBolusKind
 import de.glucobridge.domain.VoiceAssistantState
+import de.glucobridge.domain.VoiceItemSource
 import de.glucobridge.domain.VoiceMealAssistant
 import de.glucobridge.domain.VoiceMealParser
+import de.glucobridge.domain.VoiceResolvedItem
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -39,6 +41,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.Calendar
 import java.util.Locale
+import java.util.UUID
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -57,6 +60,7 @@ class WatchEntryBridge(
     private val blsStore: BlsStore,
     private val photoRecognizer: PhotoRecognizer?,
     private val bolusTimerManager: BolusTimerManager,
+    private val draftStore: WatchDraftStore,
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 ) {
     private val app = context.applicationContext
@@ -71,21 +75,45 @@ class WatchEntryBridge(
     init {
         scope.launch {
             var lastHash = 0
-            combine(journalRepo.journal.filterNotNull(), glucoseRepo.state) { j, st -> j to st }
-                .collect { (j, st) ->
-                    val hash = pushCatalogIfChanged(j, lastHash, st)
+            combine(
+                journalRepo.journal.filterNotNull(),
+                glucoseRepo.state,
+                draftStore.vessels,
+                draftStore.openPots
+            ) { j, st, vessels, openPots -> Triple(j, st, vessels to openPots) }
+                .collect { (j, st, potState) ->
+                    val hash = pushCatalogIfChanged(j, lastHash, st, potState.first, potState.second)
                     lastHash = hash
                 }
         }
+        scope.launch {
+            draftStore.draftSyncEvent.collect { (origin, snapshot) ->
+                if (origin == "PHONE") {
+                    pushDraftToWatch(snapshot)
+                }
+            }
+        }
     }
 
-    private fun pushCatalogIfChanged(j: Journal, prevHash: Int, @Suppress("UNUSED_PARAMETER") st: GlucoseState): Int {
+    private fun pushCatalogIfChanged(
+        j: Journal,
+        prevHash: Int,
+        @Suppress("UNUSED_PARAMETER") st: GlucoseState,
+        storedVessels: List<PotVessel>,
+        openPots: List<OpenPot>
+    ): Int {
         val favs = collectFavorites(j)
         val recs = collectRecents(j)
+        val quickFoods = collectQuickFoods(j)
+        val vessels = mergeVessels(storedVessels, j)
+        val pots = openPots.filterNot { it.isExpired() }
         val suggestionOn = doseSuggester != null && j.therapy.suggestionEnabled
         val iob = ((j.therapy.bolusCurve().active(j.doses, System.currentTimeMillis())) * 10.0).roundToInt() / 10.0
         val hash = favs.hashCode() * 31 +
             recs.hashCode() * 19 +
+            quickFoods.hashCode() * 13 +
+            vessels.hashCode() * 11 +
+            pots.hashCode() * 7 +
             (j.therapy.penStep.hashCode() * 17) +
             (if (suggestionOn) 7 else 0) +
             iob.hashCode() +
@@ -111,6 +139,7 @@ class WatchEntryBridge(
                 dataMap.putStringArrayList("splitSpecs", ArrayList(favs.map { it.splitSpec }))
                 dataMap.putIntegerArrayList("uses", ArrayList(favs.map { it.uses }))
                 dataMap.putStringArrayList("lastUsed", ArrayList(favs.map { it.lastUsed.toString() }))
+                dataMap.putStringArrayList("favItems", ArrayList(favs.map { it.itemsEncoded }))
 
                 dataMap.putStringArrayList("rIds", ArrayList(recs.map { it.id }))
                 dataMap.putStringArrayList("rNames", ArrayList(recs.map { it.name }))
@@ -121,7 +150,21 @@ class WatchEntryBridge(
                 dataMap.putStringArrayList("rSplitSpecs", ArrayList(recs.map { it.splitSpec }))
                 dataMap.putIntegerArrayList("rUses", ArrayList(recs.map { it.uses }))
                 dataMap.putStringArrayList("rTimes", ArrayList(recs.map { it.lastUsed.toString() }))
+                dataMap.putStringArrayList("rItems", ArrayList(recs.map { it.itemsEncoded }))
 
+                dataMap.putStringArrayList("foodIds", ArrayList(quickFoods.map { it.id }))
+                dataMap.putStringArrayList("foodNames", ArrayList(quickFoods.map { it.name }))
+                dataMap.putStringArrayList("foodCarbs100", ArrayList(quickFoods.map { String.format(Locale.US, "%.2f", it.carbsPer100g) }))
+                dataMap.putStringArrayList("foodPortions", ArrayList(quickFoods.map { String.format(Locale.US, "%.1f", it.portionGrams) }))
+                dataMap.putStringArrayList("foodCookedCarbs100", ArrayList(quickFoods.map {
+                    if (it.hasCookConversion()) String.format(Locale.US, "%.2f", it.effectiveCarbsPer100g(cooked = true)) else "0"
+                }))
+                dataMap.putIntegerArrayList("foodDefaultCooked", ArrayList(quickFoods.map {
+                    if (it.hasCookConversion() && it.defaultCooked) 1 else 0
+                }))
+
+                dataMap.putString("vesselsEncoded", WatchDraftStore.encodeVessels(vessels))
+                dataMap.putString("openPotsEncoded", WatchDraftStore.encodeOpenPots(pots))
                 dataMap.putLong("nonce", System.currentTimeMillis())
             }.asPutDataRequest().setUrgent()
             dataClient.putDataItem(req)
@@ -139,12 +182,36 @@ class WatchEntryBridge(
         val seaMin: Int,
         val splitSpec: String,
         val uses: Int,
-        val lastUsed: Long
+        val lastUsed: Long,
+        val itemsEncoded: String = ""
     )
+
+    private fun altCarbsFor(food: de.glucobridge.domain.Food?, cooked: Boolean): Double =
+        if (food != null && food.hasCookConversion()) {
+            if (cooked) food.carbsPer100g else food.effectiveCarbsPer100g(cooked = true)
+        } else 0.0
+
+    private fun encodeMealItemsCompact(
+        items: List<MealItem>,
+        foodsById: Map<String, de.glucobridge.domain.Food> = emptyMap()
+    ): String =
+        items.take(14).mapIndexed { idx, mi ->
+            SharedDraftItem(
+                id = "fi_${idx + 1}",
+                name = mi.name,
+                grams = mi.grams,
+                carbsPer100g = mi.carbsPer100g,
+                foodId = mi.foodId,
+                source = "FAVORITE_DEFAULT",
+                cooked = mi.cooked,
+                altCarbsPer100g = altCarbsFor(foodsById[mi.foodId], mi.cooked)
+            )
+        }.let { WatchDraftStore.encodeItems(it) }
 
     private fun collectFavorites(j: Journal): List<CompactCatalogRow> {
         val rows = ArrayList<CompactCatalogRow>(MAX_CATALOG_ITEMS)
         val seenKeys = HashSet<String>()
+        val foodsById = j.foods.associateBy { it.id }
 
         for (fav in Favorites.all(j).sortedWith(
             compareByDescending<de.glucobridge.domain.FavoriteEntry> { it.dish?.uses ?: it.food?.uses ?: 0 }
@@ -158,6 +225,20 @@ class WatchEntryBridge(
             if (!seenKeys.add(id)) continue
             val uses = tpl?.uses ?: food?.uses ?: 0
             val lastUsed = tpl?.lastUsed ?: food?.lastUsed ?: 0L
+            val itemsEnc = when {
+                tpl != null && tpl.items.isNotEmpty() -> {
+                    val base = if (tpl.isPotRecipe && tpl.carbs > 0.0 && tpl.displayCarbs > 0.0) {
+                        VoiceMealParser.scaleItemsToCarbs(tpl.items, tpl.displayCarbs)
+                    } else tpl.items
+                    encodeMealItemsCompact(base, foodsById)
+                }
+                food != null -> {
+                    val g = if (food.portionGrams > 0.0) food.portionGrams else 100.0
+                    val useCooked = food.hasCookConversion() && food.defaultCooked
+                    encodeMealItemsCompact(listOf(MealItem(food.name, g, food.effectiveCarbsPer100g(useCooked), food.id, cooked = useCooked)), foodsById)
+                }
+                else -> ""
+            }
             rows += CompactCatalogRow(
                 id = id,
                 kind = if (tpl != null) "DISH" else "FOOD",
@@ -168,7 +249,8 @@ class WatchEntryBridge(
                 seaMin = tpl?.defaultSeaMin ?: -1,
                 splitSpec = tpl?.defaultSplitSpec.orEmpty(),
                 uses = uses,
-                lastUsed = lastUsed
+                lastUsed = lastUsed,
+                itemsEncoded = itemsEnc
             )
         }
         return rows
@@ -177,6 +259,7 @@ class WatchEntryBridge(
     private fun collectRecents(j: Journal): List<CompactCatalogRow> {
         val rows = ArrayList<CompactCatalogRow>(MAX_RECENT_ITEMS)
         val seenKeys = HashSet<String>()
+        val foodsById = j.foods.associateBy { it.id }
         for (rec in Favorites.recent(j, limit = MAX_RECENT_ITEMS)) {
             val sigKey = "r:${Favorites.signature(rec.meal.items)}"
             if (!seenKeys.add(sigKey)) continue
@@ -191,10 +274,84 @@ class WatchEntryBridge(
                 seaMin = recDish?.defaultSeaMin ?: -1,
                 splitSpec = recDish?.defaultSplitSpec.orEmpty(),
                 uses = rec.times,
-                lastUsed = rec.meal.time
+                lastUsed = rec.meal.time,
+                itemsEncoded = encodeMealItemsCompact(rec.meal.items, foodsById)
             )
         }
         return rows
+    }
+
+    private fun collectQuickFoods(j: Journal): List<de.glucobridge.domain.Food> =
+        j.foods
+            .sortedWith(
+                compareByDescending<de.glucobridge.domain.Food> { it.uses }
+                    .thenByDescending { it.lastUsed }
+                    .thenBy { it.name.lowercase(Locale.GERMAN) }
+            )
+            .take(MAX_QUICK_FOODS)
+
+    private fun mergeVessels(stored: List<PotVessel>, j: Journal): List<PotVessel> {
+        val out = ArrayList<PotVessel>(stored)
+        for (tpl in j.templates) {
+            val tare = tpl.potTareGrams ?: continue
+            if (tare <= 0.0) continue
+            if (out.none { abs(it.tareGrams - tare) < 1.0 }) {
+                out += PotVessel("tpl_${tpl.id}", "Topf (${tpl.name.take(12)})", tare)
+            }
+        }
+        return out.take(16)
+    }
+
+    private fun pushDraftToWatch(snapshot: SharedDraftSnapshot?) {
+        val now = System.currentTimeMillis()
+        runCatching {
+            val req = PutDataMapRequest.create(PATH_DRAFT_SYNC).apply {
+                if (snapshot == null) {
+                    dataMap.putBoolean("cleared", true)
+                    dataMap.putString("origin", "PHONE")
+                    dataMap.putLong("updatedAt", now)
+                    dataMap.putLong("nonce", now)
+                } else {
+                    dataMap.putBoolean("cleared", false)
+                    dataMap.putString("draftId", snapshot.draftId)
+                    dataMap.putInt("rev", snapshot.rev)
+                    dataMap.putLong("updatedAt", snapshot.updatedAt)
+                    dataMap.putString("origin", "PHONE")
+                    dataMap.putString("mode", snapshot.mode)
+                    dataMap.putString("title", snapshot.title)
+                    dataMap.putString("templateId", snapshot.templateId)
+                    dataMap.putBoolean("saveAsFavorite", snapshot.saveAsFavorite)
+                    dataMap.putInt("defaultSeaMin", snapshot.defaultSeaMin ?: -1)
+                    dataMap.putString("defaultSplitSpec", snapshot.defaultSplitSpec)
+                    dataMap.putString("items", WatchDraftStore.encodeItems(snapshot.items))
+                    dataMap.putLong("nonce", now)
+                }
+            }.asPutDataRequest().setUrgent()
+            dataClient.putDataItem(req)
+        }
+        val bytes = if (snapshot == null) {
+            "cleared=true\norigin=PHONE\nupdatedAt=$now\nnonce=$now".toByteArray(Charsets.UTF_8)
+        } else {
+            listOf(
+                "cleared=false",
+                "draftId=${clean(snapshot.draftId)}",
+                "rev=${snapshot.rev}",
+                "updatedAt=${snapshot.updatedAt}",
+                "origin=PHONE",
+                "mode=${clean(snapshot.mode)}",
+                "title=${clean(snapshot.title)}",
+                "templateId=${clean(snapshot.templateId)}",
+                "saveAsFavorite=${snapshot.saveAsFavorite}",
+                "defaultSeaMin=${snapshot.defaultSeaMin ?: -1}",
+                "defaultSplitSpec=${clean(snapshot.defaultSplitSpec)}",
+                "items=${WatchDraftStore.encodeItems(snapshot.items)}"
+            ).joinToString("\n").toByteArray(Charsets.UTF_8)
+        }
+        runCatching {
+            nodeClient.connectedNodes.addOnSuccessListener { nodes ->
+                for (n in nodes) runCatching { messageClient.sendMessage(n.id, PATH_DRAFT_SYNC, bytes) }
+            }
+        }
     }
 
     suspend fun handleDoseSuggest(nodeId: String, payload: ByteArray) {
@@ -262,11 +419,26 @@ class WatchEntryBridge(
         val map = parseLines(payload)
         val sessionId = map["sessionId"].orEmpty().trim()
         val text = map["text"].orEmpty().trim()
+        val alts = map["alts"].orEmpty().split("||").map { it.trim() }.filter { it.isNotBlank() }
         if (sessionId.isBlank()) return
         val j = withTimeoutOrNull(4_000L) { journalRepo.journal.filterNotNull().first() } ?: return
         val bls = runCatching { blsStore.foods() }.getOrDefault(emptyList())
 
         var next = VoiceMealAssistant.startSession(sessionId, text, j, bls)
+        if ((next.baseTemplateId.isBlank() || next.items.isEmpty()) && alts.isNotEmpty()) {
+            for (alt in alts) {
+                val altState = VoiceMealAssistant.startSession(sessionId, alt, j, bls)
+                val betterTemplate = next.baseTemplateId.isBlank() &&
+                    altState.baseTemplateId.isNotBlank() &&
+                    altState.questions.isEmpty()
+                val rescuesEmpty = next.items.isEmpty() && next.questions.isEmpty() &&
+                    (altState.items.isNotEmpty() || altState.questions.isNotEmpty())
+                if (betterTemplate || rescuesEmpty) {
+                    next = altState
+                    break
+                }
+            }
+        }
         val recognizer = photoRecognizer
         if (next.items.isEmpty() && next.questions.isEmpty() && text.isNotBlank() && recognizer != null) {
             val aiRes = runCatching { recognizer.parseSpokenMeal(text) }.getOrNull()
@@ -373,13 +545,18 @@ class WatchEntryBridge(
             Triple(null, j.therapy.bolusCurve().active(j.doses, now), null)
         }
 
+        val foodsById = j.foods.associateBy { it.id }
         val itemsEncoded = state.items.take(16).joinToString(";;") { vi ->
             listOf(
                 cleanCell(vi.id),
                 cleanCell(vi.item.name),
                 String.format(Locale.US, "%.1f", vi.item.grams),
                 String.format(Locale.US, "%.1f", vi.item.carbs),
-                vi.source.name
+                vi.source.name,
+                if (vi.item.cooked) "1" else "0",
+                String.format(Locale.US, "%.2f", altCarbsFor(foodsById[vi.item.foodId], vi.item.cooked)),
+                cleanCell(vi.item.foodId),
+                String.format(Locale.US, "%.2f", vi.item.carbsPer100g)
             ).joinToString("|")
         }
         val q = state.currentQuestion
@@ -498,6 +675,9 @@ class WatchEntryBridge(
             var templateId = map["templateId"].orEmpty().trim()
             val voiceText = map["voiceText"].orEmpty().trim()
             val voiceSessionId = map["voiceSessionId"].orEmpty().trim()
+            val itemsEncoded = map["itemsEncoded"].orEmpty().trim()
+            val consumedPotId = map["potId"].orEmpty().trim()
+            val consumedPotGrams = (map["potScoopGrams"]?.toDoubleOrNull() ?: 0.0).coerceAtLeast(0.0)
             val saveAsFavorite = map["saveAsFavorite"] == "true"
             val bolusUnits = (map["bolusUnits"]?.toDoubleOrNull() ?: 0.0).coerceAtLeast(0.0)
             val calculatedUnits = map["calculatedUnits"]?.toDoubleOrNull()?.takeIf { it >= 0.0 }
@@ -510,7 +690,9 @@ class WatchEntryBridge(
                 voiceMutex.withLock { voiceSessions[voiceSessionId]?.second }
             } else null
 
-            val hasMeal = carbs > 0.0 || mealTitle.isNotBlank() || (sessionState?.items?.isNotEmpty() == true)
+            val explicitWatchItems = WatchDraftStore.decodeItems(itemsEncoded)
+            val hasMeal = carbs > 0.0 || mealTitle.isNotBlank() ||
+                explicitWatchItems.isNotEmpty() || (sessionState?.items?.isNotEmpty() == true)
             val mealTimeMs = if (hasMeal && bolusUnits > 0.0 && seaMin > 0 && forwardSea) {
                 entryTimeMs + seaMin * 60_000L
             } else {
@@ -519,6 +701,17 @@ class WatchEntryBridge(
 
             if (hasMeal) {
                 val baseItems: List<MealItem> = when {
+                    explicitWatchItems.isNotEmpty() -> {
+                        val rawItems = explicitWatchItems.map {
+                            MealItem(it.name, it.grams, it.carbsPer100g, it.foodId, cooked = it.cooked)
+                        }
+                        val rawSum = rawItems.sumOf { it.carbs }
+                        if (carbs > 0.0 && rawSum > 0.0 && abs(carbs - rawSum) > 0.6) {
+                            VoiceMealParser.scaleItemsToCarbs(rawItems, carbs)
+                        } else {
+                            rawItems
+                        }
+                    }
                     sessionState != null && sessionState.items.isNotEmpty() -> {
                         val sessionItems = sessionState.items.map { it.item }
                         if (carbs > 0.0 && abs(carbs - sessionState.totalCarbs) > 0.5) {
@@ -588,6 +781,13 @@ class WatchEntryBridge(
                     templateId = templateId
                 )
                 journalRepo.saveMeal(meal)
+                if (consumedPotId.isNotBlank() && consumedPotGrams > 0.0) {
+                    draftStore.consumeOpenPot(consumedPotId, consumedPotGrams)
+                }
+                if (map["clearDraft"] == "true" || explicitWatchItems.isNotEmpty()) {
+                    draftStore.clearDraft(origin = "WATCH")
+                    pushDraftToWatch(null)
+                }
             }
 
             if (bolusUnits > 0.0) {
@@ -668,6 +868,227 @@ class WatchEntryBridge(
             }
 
             sendAck(entryId, replyNodeId)
+        }
+    }
+
+    suspend fun handleDraftSync(payload: ByteArray) {
+        handleDraftSyncMap(parseLines(payload))
+    }
+
+    fun handleDraftSync(m: DataMap) {
+        val map = hashMapOf<String, String>()
+        for (k in m.keySet()) {
+            map[k] = m.get<Any>(k)?.toString().orEmpty()
+        }
+        handleDraftSyncMap(map)
+    }
+
+    private fun handleDraftSyncMap(map: Map<String, String>) {
+        if (map["origin"] == "PHONE") return
+        val cleared = map["cleared"] == "true"
+        if (cleared) {
+            val clearedAt = map["updatedAt"]?.toLongOrNull() ?: System.currentTimeMillis()
+            draftStore.clearDraft(origin = "WATCH", clearedAtMs = clearedAt)
+            // Phone-eigenes DataItem ebenfalls auf cleared=true setzen, damit es auf der Uhr nicht reaktiviert wird.
+            pushDraftToWatch(null)
+            return
+        }
+        val draftId = map["draftId"].orEmpty().trim().ifBlank { return }
+        val snap = SharedDraftSnapshot(
+            draftId = draftId,
+            rev = map["rev"]?.toIntOrNull() ?: 1,
+            updatedAt = map["updatedAt"]?.toLongOrNull() ?: System.currentTimeMillis(),
+            origin = "WATCH",
+            mode = map["mode"].orEmpty().ifBlank { "PLATE" },
+            title = map["title"].orEmpty(),
+            templateId = map["templateId"].orEmpty(),
+            saveAsFavorite = map["saveAsFavorite"] == "true",
+            defaultSeaMin = map["defaultSeaMin"]?.toIntOrNull()?.takeIf { it > 0 },
+            defaultSplitSpec = map["defaultSplitSpec"].orEmpty(),
+            items = WatchDraftStore.decodeItems(map["items"].orEmpty())
+        )
+        draftStore.updateDraft(snap)
+    }
+
+    suspend fun handleDraftVoice(nodeId: String, payload: ByteArray) {
+        val map = parseLines(payload)
+        val sessionId = map["sessionId"].orEmpty().trim()
+        val draftId = map["draftId"].orEmpty().trim()
+        val text = map["text"].orEmpty().trim()
+        val alts = map["alts"].orEmpty().split("||").map { it.trim() }.filter { it.isNotBlank() }
+        val mode = map["mode"].orEmpty().ifBlank { "PLATE" }
+        if (sessionId.isBlank()) return
+        val j = withTimeoutOrNull(4_000L) { journalRepo.journal.filterNotNull().first() } ?: return
+        val bls = runCatching { blsStore.foods() }.getOrDefault(emptyList())
+
+        val incomingItems = WatchDraftStore.decodeItems(map["items"].orEmpty())
+        val storedDraft = draftStore.draft.value?.takeIf { it.draftId == draftId }
+        val baseItemsRaw = if (incomingItems.isNotEmpty()) incomingItems else storedDraft?.items.orEmpty()
+        val existingVoiceItems = baseItemsRaw.mapIndexed { idx, it ->
+            val src = when (it.source) {
+                "FAVORITE_DEFAULT" -> VoiceItemSource.FAVORITE_DEFAULT
+                "FAVORITE_OVERRIDE" -> VoiceItemSource.FAVORITE_OVERRIDE
+                "AI_ESTIMATED" -> VoiceItemSource.AI_ESTIMATED
+                else -> VoiceItemSource.SPOKEN_MATCH
+            }
+            VoiceResolvedItem(
+                id = it.id.ifBlank { "it_${idx + 1}" },
+                item = MealItem(
+                    name = it.name,
+                    grams = it.grams,
+                    carbsPer100g = it.carbsPer100g,
+                    foodId = it.foodId,
+                    cooked = if (mode == "POT") false else it.cooked
+                ),
+                source = src
+            )
+        }
+        val baseTitle = map["title"].orEmpty().ifBlank { storedDraft?.title.orEmpty() }
+        val baseTplId = map["templateId"].orEmpty().ifBlank { storedDraft?.templateId.orEmpty() }
+        val baseState = VoiceAssistantState(
+            sessionId = sessionId,
+            rev = storedDraft?.rev ?: 1,
+            title = baseTitle.ifBlank { if (mode == "POT") "Topf" else "Teller" },
+            baseTemplateId = baseTplId,
+            baseTemplateName = baseTitle,
+            saveAsFavorite = storedDraft?.saveAsFavorite ?: false,
+            items = existingVoiceItems,
+            defaultSeaMin = storedDraft?.defaultSeaMin,
+            defaultSplitSpec = storedDraft?.defaultSplitSpec.orEmpty()
+        )
+
+        var next = VoiceMealAssistant.applyFollowUpToItems(baseState, text, j, bls)
+        if ((next.baseTemplateId.isBlank() || next.items == baseState.items) && alts.isNotEmpty()) {
+            for (alt in alts) {
+                val altState = VoiceMealAssistant.applyFollowUpToItems(baseState, alt, j, bls)
+                val betterTemplate = next.baseTemplateId.isBlank() &&
+                    altState.baseTemplateId.isNotBlank() &&
+                    altState.questions.isEmpty()
+                val rescuesNoChange = next.items == baseState.items && next.questions.isEmpty() &&
+                    (altState.items != baseState.items || altState.questions.isNotEmpty())
+                if (betterTemplate || rescuesNoChange) {
+                    next = altState
+                    break
+                }
+            }
+        }
+        val recognizer = photoRecognizer
+        if (next.items == baseState.items && next.questions.isEmpty() && text.isNotBlank() && recognizer != null) {
+            val aiRes = runCatching { recognizer.parseSpokenMeal(text) }.getOrNull()
+            if (aiRes != null && aiRes.foods.isNotEmpty()) {
+                next = VoiceMealAssistant.applyFollowUpToItems(baseState, text, j, bls, aiFoods = aiRes.foods)
+            }
+        }
+
+        val stored = voiceMutex.withLock {
+            putVoiceSession(sessionId, next)
+            next
+        }
+        if (stored.questions.isEmpty() && stored.items.isNotEmpty() && draftId.isNotBlank()) {
+            val foodsById = j.foods.associateBy { it.id }
+            val updatedSnap = SharedDraftSnapshot(
+                draftId = draftId,
+                rev = (storedDraft?.rev ?: 0) + 1,
+                updatedAt = System.currentTimeMillis(),
+                origin = "WATCH_VOICE",
+                mode = mode,
+                title = stored.title,
+                templateId = stored.baseTemplateId,
+                saveAsFavorite = stored.saveAsFavorite,
+                defaultSeaMin = stored.defaultSeaMin,
+                defaultSplitSpec = stored.defaultSplitSpec,
+                items = stored.items.map { vi ->
+                    SharedDraftItem(
+                        id = vi.id,
+                        name = vi.item.name,
+                        grams = vi.item.grams,
+                        carbsPer100g = vi.item.carbsPer100g,
+                        foodId = vi.item.foodId,
+                        source = vi.source.name,
+                        cooked = vi.item.cooked,
+                        altCarbsPer100g = altCarbsFor(foodsById[vi.item.foodId], vi.item.cooked)
+                    )
+                }
+            )
+            draftStore.updateDraft(updatedSnap)
+        }
+        pushVoiceState(nodeId, stored, j)
+    }
+
+    suspend fun handlePotFinish(payload: ByteArray) {
+        val map = parseLines(payload)
+        val potName = map["potName"].orEmpty().trim().ifBlank { "Topf" }
+        val totalCarbs = (map["totalCarbs"]?.toDoubleOrNull() ?: 0.0).coerceAtLeast(0.0)
+        val netGrams = (map["netGrams"]?.toDoubleOrNull() ?: 0.0).coerceAtLeast(1.0)
+        val tareGrams = (map["tareGrams"]?.toDoubleOrNull() ?: 0.0).coerceAtLeast(0.0)
+        val saveVesselName = map["saveVesselName"].orEmpty().trim()
+        val scoopGrams = (map["scoopGrams"]?.toDoubleOrNull() ?: 0.0).coerceAtLeast(0.0)
+        val saveAsRecipe = map["saveAsRecipe"] == "true"
+        val items = WatchDraftStore.decodeItems(map["itemsEncoded"].orEmpty())
+
+        if (saveVesselName.isNotBlank() && tareGrams > 0.0) {
+            draftStore.saveVessel(saveVesselName, tareGrams)
+        }
+
+        var savedTemplateId = map["templateId"].orEmpty().trim()
+        if (saveAsRecipe && items.isNotEmpty()) {
+            val j = withTimeoutOrNull(4_000L) { journalRepo.journal.filterNotNull().first() }
+            if (j != null) {
+                val mealItems = items.map { MealItem(it.name, it.grams, it.carbsPer100g, it.foodId, cooked = it.cooked) }
+                val existing = savedTemplateId.takeIf { it.isNotBlank() }?.let { tid ->
+                    j.templates.firstOrNull { it.id == tid }
+                }
+                if (existing != null) {
+                    journalRepo.saveTemplate(
+                        existing.copy(
+                            name = potName,
+                            items = mealItems,
+                            favorite = true,
+                            yieldGrams = netGrams,
+                            potTareGrams = tareGrams.takeIf { it > 0.0 } ?: existing.potTareGrams,
+                            defaultPortionGrams = scoopGrams.takeIf { it > 0.0 } ?: existing.defaultPortionGrams,
+                            lastUsed = System.currentTimeMillis()
+                        )
+                    )
+                } else {
+                    val newId = journalRepo.newId()
+                    journalRepo.saveTemplate(
+                        MealTemplate(
+                            id = newId,
+                            name = potName,
+                            items = mealItems,
+                            uses = 1,
+                            lastUsed = System.currentTimeMillis(),
+                            favorite = true,
+                            yieldGrams = netGrams,
+                            potTareGrams = tareGrams.takeIf { it > 0.0 },
+                            defaultPortionGrams = scoopGrams.takeIf { it > 0.0 }
+                        )
+                    )
+                    savedTemplateId = newId
+                }
+            }
+        }
+
+        val carbsPer100g = if (netGrams > 0.0) (totalCarbs / netGrams) * 100.0 else 0.0
+        draftStore.recordOpenPot(
+            name = potName,
+            carbsPer100g = carbsPer100g,
+            netGrams = netGrams,
+            scoopedGrams = scoopGrams,
+            templateId = savedTemplateId
+        )
+        if (map["clearDraft"] == "true") {
+            draftStore.clearDraft(origin = "WATCH")
+        }
+    }
+
+    fun handlePotScoop(payload: ByteArray) {
+        val map = parseLines(payload)
+        val potId = map["potId"].orEmpty().trim()
+        val grams = (map["grams"]?.toDoubleOrNull() ?: 0.0).coerceAtLeast(0.0)
+        if (potId.isNotBlank() && grams > 0.0) {
+            draftStore.consumeOpenPot(potId, grams)
         }
     }
 
@@ -787,9 +1208,14 @@ class WatchEntryBridge(
         const val PATH_WATCH_ENTRY = "/watch-entry"
         const val PATH_WATCH_UNDO = "/watch-entry-undo"
         const val PATH_WATCH_ENTRY_ACK = "/watch-entry-ack"
+        const val PATH_DRAFT_SYNC = "/watch-draft-sync"
+        const val PATH_DRAFT_VOICE = "/watch-draft-voice"
+        const val PATH_POT_FINISH = "/watch-pot-finish"
+        const val PATH_POT_SCOOP = "/watch-pot-scoop"
 
         private const val MAX_CATALOG_ITEMS = 24
         private const val MAX_RECENT_ITEMS = 16
+        private const val MAX_QUICK_FOODS = 24
         private const val NOW_WINDOW_MS = 10L * 60_000L
         private const val FRESH_MS = 5L * 60_000L
         private const val RECENT_DOSES_MS = 8L * 60 * 60_000L

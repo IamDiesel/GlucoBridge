@@ -5,9 +5,11 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.app.UiModeManager
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.res.Configuration
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.Person
@@ -83,6 +85,11 @@ object AndroidAutoNotifier {
         )
         runCatching { NotificationManagerCompat.from(app).notify(NOTIF_ID, notification) }
     }
+
+    fun isCarModeActive(context: Context): Boolean = runCatching {
+        val ui = context.applicationContext.getSystemService(UiModeManager::class.java)
+        ui?.currentModeType == Configuration.UI_MODE_TYPE_CAR
+    }.getOrDefault(false)
 
     fun cancel(context: Context) {
         runCatching { NotificationManagerCompat.from(context).cancel(NOTIF_ID) }
