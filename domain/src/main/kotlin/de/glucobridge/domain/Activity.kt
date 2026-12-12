@@ -10,7 +10,7 @@ import kotlin.math.roundToInt
  *   Training - solange die Uhr "Training" meldet (ein Sportprogramm laeuft)
  *   Schlaf   - solange sie "schlaeft" meldet
  *   Gehen    - aus dem Schrittzaehler: zuegiges Gehen ueber mindestens zehn Minuten, auch ohne Sportprogramm
- * Ein laufender Eintrag hat end = 0. Nur beschreibend: Alarme und Vorschau nutzen das hier noch nicht.
+ * Ein laufender Eintrag hat end = 0. Die Vorschau nutzt diese Daten inzwischen (LiveWatchSignal, ForecastContext in Trend.kt).
  */
 
 /** Ein Paket der Uhr, wie es am Handy ankommt. [prevSteps]/[prevStepsAt] = Schrittstand des Pakets davor (-1 = keiner). */
